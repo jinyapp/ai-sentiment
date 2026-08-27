@@ -1,0 +1,36 @@
+# 监测主题配置 —— 太原舆情
+# 规则：命中 = (必含词任一) 且 (匹配词任一)；match_any 留空则表示只要必含词
+topics:
+  - name: 太原·民生
+    required_any: [太原]
+    match_any: [民生, 就业, 教育, 学校, 医疗, 医院, 住房, 房价, 物业, 供暖, 社保, 医保, 养老金, 低保, 物价, 菜价, 交通, 地铁, 公交, 停车, 环保, 空气质量, 停水, 停电, 食品安全, 建设, 施工]
+    priority: high
+
+  - name: 太原·经济高质量发展
+    required_any: [太原]
+    match_any: [经济, GDP, 高质量发展, 招商引资, 项目, 开工, 签约, 产业链, 制造业, 能源转型, 新能源, 数字经济, 开发区, 营商环境, 民营经济, 消费, 文旅, 景区, 夜经济, 企业, 用工, 裁员, 产业园]
+    priority: high
+
+  - name: 太原·政务与突发
+    required_any: [太原]
+    match_any: [市政府, 市委, 通报, 政策, 规划, 投诉, 维权, 曝光, 事故, 火灾, 坍塌, 群体, 聚集, 罢工, 烂尾, 欠薪, 征地, 拆迁]
+    priority: high
+
+  - name: 太原·城市形象
+    required_any: [太原]
+    match_any: [旅游, 美食, 打卡, 古城, 汾河, 晋祠, 双塔, 演唱会, 赛事, 马拉松, 网红]
+    priority: normal
+
+# 全局设置
+settings:
+  city_focus: 太原
+  # 社媒采集平台（MediaCrawler --platform 短名）
+  platforms: [wb, xhs, dy]
+  # 晨报全网热点过滤：命中 topics 任一组即入晨报；另附全网 TOP10 不受关键词限制
+  morning_top_n: 10
+  # 晚报社媒分析：每个主题最多分析帖子数 / 每帖最多评论数
+  max_posts_per_topic: 50
+  max_comments_per_post: 30
+  # 负面预警阈值：负面概率 >= 该值 且 热度分 >= heat_min 才告警
+  negative_threshold: 0.6
+  heat_min: 1000

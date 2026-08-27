@@ -1,0 +1,308 @@
+"""驱动 MediaCrawler 采集微博/小红书/抖音 帖子+评论，并把 jsonl 落盘数据入库。
+
+用法:
+  python pipeline/collect_social.py                  # 采集 topics.yaml 配置的全部平台并入库
+  python pipeline/collect_social.py --platforms wb   # 只采微博
+  python pipeline/collect_social.py --ingest-only    # 跳过爬取，仅把已有 jsonl 入库
+  python pipeline/collect_social.py --platforms wb --keywords "太原,晋源区"
+                                                  # 指定关键词（运行时覆盖，不改 base_config）
+
+首次运行每个平台会弹出浏览器要求扫码登录（小号！）；登录态保存在
+vendor/MediaCrawler/{platform}_user_data_dir，之后定时任务可无人值守复用。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from db import get_conn, insert_post, insert_comment, log_run  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+MC_DIR = ROOT / "vendor" / "MediaCrawler"
+RAW_DIR = ROOT / "data" / "social_raw"
+UV_EXE = r"E:\miniconda3\Scripts\uv.exe"
+# MediaCrawler venv 的 python：直接用它跑 main.py，绕开 `uv run`。
+# 原因（2026-08-27 实测，DSH workspace-write 沙箱）：
+#   1) uv 查询解释器要走 uv→python 管道，被沙箱拒绝（os error 5 拒绝访问）→ `uv run` 必挂；
+#   2) uv 默认缓存 C:\Users\Administrator\AppData\Local\uv\cache 在工作区外，初始化同样被拒；
+#   3) python 级 subprocess（文件重定向子进程）与直接启动 venv python 均正常。
+# 若 venv 损坏，请在 vendor/MediaCrawler 下手动 `uv sync`（沙箱外/管理员终端执行）。
+MC_PY = MC_DIR / ".venv" / "Scripts" / "python.exe"
+TOPICS_YAML = ROOT / "config" / "topics.yaml"
+
+# MediaCrawler 单次运行的看门狗超时（秒）。
+# 无人值守场景（03:00 全量等）若某平台登录态过期，--lt qrcode 会弹出二维码
+# 无限等待扫码，进程挂死 → 互斥锁阻塞后续批次 → 级联故障。
+# 正常平台全量耗时约 2~4 小时（2026-08-27 实测 wb ≈ 4h），6 小时留足余量；
+# 超时强杀后该平台记 rc=-1、简报标注失败，其余平台继续（部分 jsonl 可入库，
+# 去重安全）。注意：强杀只杀直接子进程（python），playwright 浏览器孙进程
+# 可能残留，不影响下次运行（profile 锁由浏览器自身管理，退出即释放）。
+MC_RUN_TIMEOUT = 6 * 3600
+
+# --platform 短名 -> jsonl 目录名（AsyncFileWriter 的 platform 字符串）
+PLATFORM_DIR = {"wb": "weibo", "xhs": "xhs", "dy": "douyin"}
+
+
+def _int(v) -> int:
+    try:
+        return int(str(v).replace(",", "").strip() or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _norm_ts(v) -> str | None:
+    """把各平台发布时间统一归一化为本地时间 'YYYY-MM-DD HH:MM:SS'，无法解析返回 None。
+
+    兼容来源：微博 create_date_time（ISO 带时区）、微博/抖音 create_time（epoch 秒）、
+    小红书 time（epoch 毫秒）；数值 >1e12 视为毫秒。
+    """
+    if v is None or v == "":
+        return None
+    if isinstance(v, (int, float)):
+        num = float(v)
+    else:
+        s = str(v).strip()
+        if s.isdigit():
+            num = float(s)
+        else:
+            try:
+                dt = datetime.fromisoformat(s)
+            except ValueError:
+                return None
+            if dt.tzinfo is not None:
+                dt = dt.astimezone()
+            return dt.strftime("%Y-%m-%d %H:%M:%S")
+    if num > 1e12:  # 毫秒
+        num /= 1000.0
+    try:
+        return datetime.fromtimestamp(num).strftime("%Y-%m-%d %H:%M:%S")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def load_platforms() -> list[str]:
+    cfg = yaml.safe_load(TOPICS_YAML.read_text(encoding="utf-8"))
+    return cfg.get("settings", {}).get("platforms", ["wb", "xhs", "dy"])
+
+
+def _build_cmd(platform: str, keywords=None, crawl_type: str = "search",
+               specified_id=None, max_comments: int | None = None) -> list:
+    """构造 MediaCrawler 命令。
+
+    keywords 给定时（list 或逗号分隔字符串）追加 --keywords 覆盖 base_config.KEYWORDS
+    （arg.py L193/L353，运行时覆盖、不落盘）；None 时走 base_config 默认 14 词，
+    现役 20:30 晚报路径行为完全不变。
+    crawl_type: search（关键词搜索，默认）| detail（--specified_id 直采，热帖评论刷新用）；
+    specified_id: 帖子 ID 列表（wb/dy 传裸 note_id；xhs 必须传完整笔记 URL）；
+    max_comments: 单帖评论上限 → --max_comments_count_singlenotes（None=base_config 默认 10）。
+    """
+    if MC_PY.exists():
+        runner = [str(MC_PY), "main.py"]
+    else:
+        runner = [UV_EXE, "run", "main.py"]
+    cmd = runner + ["--platform", platform,
+                    "--lt", "qrcode", "--type", crawl_type]
+    if crawl_type == "search" and keywords:
+        kws = ([k.strip() for k in keywords.split(",")] if isinstance(keywords, str)
+               else [str(k).strip() for k in keywords])
+        kws = [k for k in kws if k]
+        if kws:
+            cmd += ["--keywords", ",".join(kws)]
+    if specified_id:
+        ids = [str(x).strip() for x in specified_id if str(x).strip()]
+        if ids:
+            cmd += ["--specified_id", ",".join(ids)]
+    if max_comments:
+        cmd += ["--max_comments_count_singlenotes", str(int(max_comments))]
+    return cmd
+
+
+def crawl(platform: str, keywords=None, max_comments: int | None = None) -> int:
+    """采集单平台；MediaCrawler 详细日志重定向到文件，屏幕只留极简结果。
+    这样详细日志不进入会话上下文（省 token），但仍存盘可排查。
+    keywords 见 _build_cmd；抓取层脚本（crawl_full/crawl_incremental）传属地词表。
+    max_comments: 单帖评论上限（03:00 全量用 topics.yaml 的 max_comments_per_post=30）。"""
+    cmd = _build_cmd(platform, keywords, max_comments=max_comments)
+    log_dir = ROOT / "logs"
+    log_dir.mkdir(exist_ok=True)
+    log_path = log_dir / f"{platform}_crawl.log"
+    print(f"[crawl] 平台={platform}: 开始（详细日志 -> {log_path}）")
+    with open(log_path, "a", encoding="utf-8") as lf:
+        lf.write(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} crawl {platform} =====\n")
+        lf.flush()
+        try:
+            r = subprocess.run(cmd, cwd=MC_DIR, stdout=lf, stderr=subprocess.STDOUT,
+                                timeout=MC_RUN_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            lf.write(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} "
+                     f"crawl {platform} TIMEOUT {MC_RUN_TIMEOUT}s killed =====\n")
+            print(f"[crawl] 平台={platform} 超时（>{MC_RUN_TIMEOUT // 3600}h，可能卡在二维码扫码），已强杀，"
+                  f"该平台本批次记为失败")
+            return -1
+    if r.returncode != 0:
+        print(f"[crawl] 平台={platform} 退出码 {r.returncode}（详情见 {log_path}）")
+    else:
+        print(f"[crawl] 平台={platform}: 完成")
+    return r.returncode
+
+
+def crawl_by_ids(platform: str, id_or_urls: list[str],
+                 max_comments: int | None = None) -> int:
+    """detail 模式按指定 ID 直采帖子+评论，用于 03:00 全量爬取的 7 天热帖评论增量刷新。
+
+    wb/dy 传裸帖子 ID（posts.id 去掉平台前缀）；xhs 必须传完整笔记 URL（posts.url）。
+    已有帖子的新评论按评论 id INSERT OR IGNORE 去重入库，旧评论永不删除
+    （铁律 #2/#8: 按帖子 ID 去重保留首个，评论跟随帖子且只增不删）。
+    ID 过多时分批（每批 50 条）避免命令行超长。
+    """
+    ids = [str(x).strip() for x in id_or_urls if str(x).strip()]
+    if not ids:
+        return 0
+    CH = 50
+    log_dir = ROOT / "logs"
+    log_dir.mkdir(exist_ok=True)
+    log_path = log_dir / f"{platform}_crawl_detail.log"
+    worst = 0
+    for i in range(0, len(ids), CH):
+        chunk = ids[i:i + CH]
+        cmd = _build_cmd(platform, None, crawl_type="detail",
+                         specified_id=chunk, max_comments=max_comments)
+        print(f"[crawl-byids] {platform}: 批次 {i // CH + 1}（{len(chunk)} 条）开始"
+              f"（详细日志 -> {log_path}）")
+        with open(log_path, "a", encoding="utf-8") as lf:
+            lf.write(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} detail {platform} x{len(chunk)} =====\n")
+            lf.flush()
+            try:
+                r = subprocess.run(cmd, cwd=MC_DIR, stdout=lf, stderr=subprocess.STDOUT,
+                                    timeout=MC_RUN_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                lf.write(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} "
+                         f"detail {platform} x{len(chunk)} TIMEOUT killed =====\n")
+                print(f"[crawl-byids] {platform}: 批次 {i // CH + 1} 超时（>{MC_RUN_TIMEOUT // 3600}h），"
+                      f"已强杀并跳过剩余批次")
+                return -1
+        if r.returncode != 0:
+            print(f"[crawl-byids] {platform}: 批次 {i // CH + 1} 退出码 {r.returncode}")
+            worst = r.returncode
+    if worst == 0:
+        print(f"[crawl-byids] {platform}: 共 {len(ids)} 条完成")
+    return worst
+
+
+def _map_post(platform: str, d: dict) -> dict | None:
+    """微博/小红书用 note_id，抖音用 aweme_id；无 ID 返回 None（跳过）。"""
+    pid = str(d.get("note_id") or d.get("aweme_id") or d.get("id") or "").strip()
+    if not pid:
+        return None
+    content = (d.get("content") or d.get("desc") or d.get("text") or "").strip()
+    title = (d.get("title") or "").strip()
+    if title and title != content:
+        content = f"{title}\n{content}".strip()
+    return {
+        "id": f"{platform}:{pid}",
+        "platform": platform,
+        "keyword": d.get("source_keyword"),
+        "content": content,
+        "nickname": d.get("nickname"),
+        "author_hash": d.get("creator_hash") or d.get("user_id"),
+        "url": d.get("note_url") or d.get("aweme_url") or d.get("url") or d.get("source"),
+        "liked_count": _int(d.get("liked_count", d.get("like_count", d.get("attitudes_count", 0)))),
+        "comment_count": _int(d.get("comments_count", d.get("comment_count", 0))),
+        "share_count": _int(d.get("shared_count", d.get("share_count", d.get("reposts_count", 0)))),
+        "published_at": _norm_ts(d.get("create_date_time") or d.get("create_time") or d.get("time") or d.get("publish_time")),
+        "raw_json": json.dumps(d, ensure_ascii=False),
+    }
+
+
+def _map_comment(platform: str, d: dict) -> dict | None:
+    cid = str(d.get("comment_id") or d.get("id") or "").strip()
+    # 微博/小红书用 note_id 关联帖子，抖音用 aweme_id
+    note_id = str(d.get("note_id") or d.get("aweme_id") or "").strip()
+    if not cid or not note_id:
+        return None
+    return {
+        "id": f"{platform}:{cid}",
+        "post_id": f"{platform}:{note_id}",
+        "platform": platform,
+        "content": (d.get("content") or d.get("text") or "").strip(),
+        "nickname": d.get("nickname"),
+        "liked_count": _int(d.get("comment_like_count", d.get("like_count", d.get("liked_count", 0)))),
+        "parent_id": d.get("parent_comment_id") or None,
+        "published_at": _norm_ts(d.get("create_date_time") or d.get("create_time") or d.get("time") or d.get("publish_time")),
+        "raw_json": json.dumps(d, ensure_ascii=False),
+    }
+
+
+def ingest_platform(conn, platform: str) -> tuple[int, int]:
+    jsonl_dir = RAW_DIR / PLATFORM_DIR[platform] / "jsonl"
+    if not jsonl_dir.exists():
+        print(f"[ingest] {platform}: 目录不存在 {jsonl_dir}")
+        return 0, 0
+    new_posts = new_comments = 0
+    for f in sorted(jsonl_dir.glob("*.jsonl")):
+        is_comment = "_comments_" in f.name
+        is_content = "_contents_" in f.name
+        if not (is_comment or is_content):
+            continue
+        for line in f.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if is_content:
+                p = _map_post(platform, d)
+                if p and insert_post(conn, p):
+                    new_posts += 1
+            else:
+                c = _map_comment(platform, d)
+                if c and insert_comment(conn, c):
+                    new_comments += 1
+    conn.commit()
+    print(f"[ingest] {platform}: 新增帖子 {new_posts} / 新增评论 {new_comments}")
+    return new_posts, new_comments
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--platforms", help="逗号分隔，如 wb,xhs,dy；默认读 topics.yaml")
+    ap.add_argument("--ingest-only", action="store_true", help="跳过爬取，仅入库")
+    ap.add_argument("--keywords", default=None,
+                    help="覆盖 MediaCrawler 关键词（逗号分隔，运行时不写 base_config）；"
+                         "缺省用 base_config.py 的 14 词（现役路径不变）")
+    args = ap.parse_args()
+
+    platforms = args.platforms.split(",") if args.platforms else load_platforms()
+    conn = get_conn()
+    failures: list[str] = []
+    total = [0, 0]
+    for pf in platforms:
+        pf = pf.strip()
+        if pf not in PLATFORM_DIR:
+            print(f"[warn] 未知平台 {pf}，跳过")
+            continue
+        if not args.ingest_only:
+            rc = crawl(pf, keywords=args.keywords)
+            if rc != 0:
+                failures.append(pf)
+        np_, nc_ = ingest_platform(conn, pf)
+        total[0] += np_
+        total[1] += nc_
+
+    detail = f"platforms={','.join(platforms)} new_posts={total[0]} new_comments={total[1]} failures={','.join(failures) or '-'}"
+    log_run(conn, "crawl", detail)
+    print(f"[done] {detail}")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

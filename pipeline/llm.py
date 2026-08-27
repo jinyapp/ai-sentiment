@@ -1,0 +1,94 @@
+"""本地 vLLM 客户端封装：自动唤醒 WSL 并等待服务就绪。
+
+服务: http://localhost:8000/v1 (Qwen3.8-27B-NVFP4, OpenAI 兼容)
+冷启动约 2–5 分钟（模型在 D 盘）。
+"""
+from __future__ import annotations
+
+import subprocess
+import time
+
+import requests
+
+VLLM_URL = "http://localhost:8000/v1"
+MODEL = "Qwen3.8-27B-NVFP4"
+
+
+def _probe() -> bool:
+    try:
+        r = requests.get(f"{VLLM_URL}/models", timeout=5)
+        return r.status_code == 200
+    except Exception:
+        return False
+
+
+def ensure_vllm(timeout: int = 420) -> bool:
+    """确保 vLLM 就绪：唤醒 WSL → 若服务被停则拉起 → 轮询端口等待。"""
+    if _probe():
+        return True
+    print("[llm] vLLM 未就绪，尝试唤醒 WSL ...")
+    try:
+        subprocess.run(["wsl.exe", "-d", "Ubuntu-22.04", "--", "true"],
+                       check=False, timeout=30)
+    except Exception as e:
+        print(f"[llm] 唤醒命令异常: {e}")
+    # 服务可能处于停机状态（如用户白天手动停过），显式拉起
+    try:
+        active = subprocess.run(
+            ["wsl.exe", "-d", "Ubuntu-22.04", "-u", "root", "--",
+             "systemctl", "is-active", "vllm"],
+            capture_output=True, text=True, timeout=30).stdout.strip()
+        if active != "active":
+            print(f"[llm] vllm.service 状态={active}，执行 systemctl start ...")
+            subprocess.run(
+                ["wsl.exe", "-d", "Ubuntu-22.04", "-u", "root", "--",
+                 "systemctl", "start", "vllm"],
+                check=False, timeout=60)
+    except Exception as e:
+        print(f"[llm] 服务状态检查异常: {e}")
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if _probe():
+            print(f"[llm] vLLM 就绪（等待 {int(time.time() - t0)}s）")
+            return True
+        time.sleep(10)
+    raise RuntimeError(f"vLLM 在 {timeout}s 内未就绪")
+
+
+def _trim_messages(messages: list[dict], max_chars_per_msg: int = 2000) -> list[dict]:
+    """上下文超限兜底：把每条消息正文截断到 max_chars_per_msg 字（保留尾部，防丢关键信息）。"""
+    out = []
+    for m in messages:
+        c = m.get("content", "")
+        if isinstance(c, str) and len(c) > max_chars_per_msg:
+            c = c[:max_chars_per_msg] + f"\n...[上下文超限已截断，保留前 {max_chars_per_msg} 字]...\n" + c[-300:]
+        out.append({**m, "content": c})
+    return out
+
+
+def chat(messages: list[dict], temperature: float = 0.3, max_tokens: int = 2000) -> str:
+    """单轮对话，返回模型文本。
+
+    直接用 requests 调 OpenAI 兼容接口：实测 openai SDK 的 httpx2 传输层
+    与 WSL2 localhost 中继不兼容（502），requests 稳定可用。
+    400「上下文超限」错误自动截断重试一次，避免任务因超长 prompt 直接中断。
+    """
+    ensure_vllm()
+    msgs = messages
+    for attempt in (0, 1):
+        payload = {"model": MODEL, "messages": msgs,
+                   "temperature": temperature, "max_tokens": max_tokens,
+                   # Qwen3.8: 关闭思考模式，直接输出结果（否则会先输出大段推理文本）
+                   "chat_template_kwargs": {"enable_thinking": False}}
+        r = requests.post(f"{VLLM_URL}/chat/completions", json=payload, timeout=300)
+        if r.status_code == 200:
+            data = r.json()
+            return data["choices"][0]["message"]["content"] or ""
+        err = r.text[:400]
+        if r.status_code == 400 and ("context" in err.lower() or "max" in err.lower()
+                                     or "token" in err.lower()):
+            # 上下文超限：截断单条正文后重试一次（不无限重试，避免死循环）
+            msgs = _trim_messages(messages)
+            continue
+        raise RuntimeError(f"vLLM HTTP {r.status_code}: {r.text[:200]}")
+    raise RuntimeError(f"vLLM HTTP 400（上下文超限，截断重试仍失败）: {r.text[:200]}")

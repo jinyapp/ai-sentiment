@@ -1,0 +1,13 @@
+﻿# 高频增量爬取 - 每日16:00执行
+$ErrorActionPreference = "Continue"
+$root = "E:\workspace\ai-sentiment"
+$py   = Join-Path $root ".venv\Scripts\python.exe"
+$stamp   = Get-Date -Format "yyyy-MM-dd_HHmm"
+$logFile = Join-Path ($root + "\logs") "inc_16_$stamp.log"
+
+"=== 高频增量(16:00)开始 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Out-File -FilePath $logFile -Encoding utf8
+
+# 高频增量：过去6小时四大主题专项抓取（入口：顶层 crawl_incremental.py）
+& $py (Join-Path $root "crawl_incremental.py") --batch 16 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
+
+"=== 高频增量(16:00)结束 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Out-File -Append -FilePath $logFile -Encoding utf8

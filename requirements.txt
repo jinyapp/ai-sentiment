@@ -1,0 +1,5 @@
+# 自研编排层依赖（pipeline/）
+# 注：不用 openai SDK —— 其 httpx2 传输层与 WSL2 localhost 中继不兼容(502)，llm.py 用 requests 直连
+pyyaml>=6.0
+requests>=2.31
+jinja2>=3.1

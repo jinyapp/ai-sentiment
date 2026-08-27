@@ -1,0 +1,35 @@
+# 凭据与运行数据，绝不入库
+config/push.yaml
+# vendor/
+data/
+reports/
+*.db
+*.sqlite3
+.env
+__pycache__/
+*.pyc
+browser_data/
+logs/
+report/
+
+*.mp4
+# 缓存、日志
+*.log
+__pycache__/
+*.pyc
+# 爬虫Cookie、账号配置、密钥（绝对不能上传！）
+config.json
+cookie/
+token/
+.env
+# 爬虫代理、账号池敏感文件
+account_pool.txt
+# 数据库、缓存文件
+*.db
+*.sqlite
+# 系统、IDE文件
+.idea/
+.vscode/
+.DS_Store
+# 安装依赖目录
+node_modules/
