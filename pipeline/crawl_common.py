@@ -125,6 +125,38 @@ def post_content(row: dict) -> str:
     return row.get("content") or ""
 
 
+# 弱信号属地词：单独出现不足以判定太原属地（高频别称/地标，如足球圈「双塔」、
+# 外地「龙城」等），仅命中这些词的帖子不视为属地相关（展示/预警层，不动抓取词库）。
+# 注：「晋阳」是太原古称，属强信号，不入此集合。
+_SHUDI_WEAK = {"双塔", "龙城"}
+
+_SHDI_CI: list[str] | None = None
+
+
+def _shudi_ci() -> list[str]:
+    """属地词小写去重（懒加载），供正文属地命中判定。"""
+    global _SHDI_CI
+    if _SHDI_CI is None:
+        _SHDI_CI = sorted({w.strip().lower() for w in shudi_words() if w and w.strip()})
+    return _SHDI_CI
+
+
+def is_shudi_text(text: str) -> bool:
+    """帖子正文是否属地相关：命中属地词，且命中词不全在弱信号集内。
+
+    与 report.py 的展示口径一致（正文 content 判属地、搜索词不作证据）；
+    供批次简报负面预警等展示层过滤非太原噪音（2026-08-28 核查：医保/社保/
+    12345 等全国性帖因命中场景+负面词混入批次简报预警）。
+    """
+    if not text:
+        return False
+    t = text.lower()
+    hits = [w for w in _shudi_ci() if w in t]
+    if not hits:
+        return False
+    return any(w not in _SHUDI_WEAK for w in hits)
+
+
 def heat_of(row: dict) -> int:
     """热度 = 点赞 + 评论 + 转发（posts 表字段口径，与 get_hot_articles 一致）。"""
     return (int(row.get("liked_count") or 0) + int(row.get("comment_count") or 0)
@@ -245,20 +277,32 @@ def window_stats(conn, start: datetime, end: datetime) -> dict:
 
 
 def top_warnings(conn, start: datetime, end: datetime, limit: int = 10) -> list[dict]:
-    """窗口内负面预警（warnings ∧ 窗口帖）Top N，按热度降序。"""
+    """窗口内负面预警（warnings ∧ 窗口帖）Top N，按热度降序。
+
+    只保留「正文命中属地词」的帖（is_shudi_text，与晚报 _is_shudi 口径一致），
+    避免全国性帖因命中场景+负面词混入批次简报的负面预警（2026-08-28 核查发现）。
+    """
     s = start.strftime("%Y-%m-%d %H:%M:%S")
     e = end.strftime("%Y-%m-%d %H:%M:%S")
-    return conn.execute(
+    rows = conn.execute(
         """SELECT w.scene_word, w.neg_word, w.scene_category, w.neg_category,
-                   p.id, p.platform,
-                  substr(p.content, 1, 40) AS content, p.url,
-                  (COALESCE(p.liked_count,0)+COALESCE(p.comment_count,0)
-                   +COALESCE(p.share_count,0)) AS heat
+                   p.id, p.platform, p.content, p.url,
+                   (COALESCE(p.liked_count,0)+COALESCE(p.comment_count,0)
+                    +COALESCE(p.share_count,0)) AS heat
            FROM warnings w JOIN posts p ON p.id = w.post_id
            WHERE p.published_at >= ? AND p.published_at < ?
-           ORDER BY heat DESC, p.published_at DESC
-           LIMIT ?""",
-        (s, e, limit)).fetchall()
+           ORDER BY heat DESC, p.published_at DESC""",
+        (s, e)).fetchall()
+    out = []
+    for r in rows:
+        if not is_shudi_text(r["content"] or ""):
+            continue
+        d = dict(r)
+        d["content"] = (r["content"] or "")[:40]
+        out.append(d)
+        if len(out) >= limit:
+            break
+    return out
 
 
 # ---------------- 事件聚合（事件维度，LLM 语义归组） ----------------

@@ -25,7 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from db import get_conn, log_run  # noqa: E402
-from keyword_utils import load_wordlist  # noqa: E402
+from crawl_common import is_shudi_text  # noqa: E402  (属地判定与批次简报共用一套口径)
 
 ROOT = Path(__file__).resolve().parent.parent
 REPORT_DIR = ROOT / "reports"
@@ -52,36 +52,6 @@ def _heat(p) -> int:
 def _ev_heat(e) -> int:
     """事件综合热度 = 互动热度（e['heat'] 已含）+ 报道加权（(帖数-1)×REPORT_WEIGHT）。"""
     return e["heat"] + max(0, e["post_count"] - 1) * REPORT_WEIGHT
-
-
-_SHDI_CI: list[str] | None = None
-# 弱信号属地词：单独出现不足以判定太原属地（高频别称/地标，如足球圈「双塔」、
-# 外地「龙城」等），仅命中这些词的帖子不视为属地相关（报告展示层，不动抓取词库）。
-# 注：「晋阳」是太原古称，属强信号，不入此集合。
-_SHUDI_WEAK = {"双塔", "龙城"}
-
-
-def _shudi_ci() -> list[str]:
-    """属地词小写去重（懒加载），用于「正文属地命中」判定。"""
-    global _SHDI_CI
-    if _SHDI_CI is None:
-        _SHDI_CI = sorted({w.strip().lower() for w in load_wordlist("shudi")
-                           if w and w.strip()})
-    return _SHDI_CI
-
-
-def _is_shudi(p) -> bool:
-    """帖子是否属地相关：只看正文 content 是否命中属地词。
-
-    关键：搜索关键词（p['keyword']，如「太原曝光」「太原」）只是搜索词，
-    不是帖子本身属地证据——否则全国性热帖会被误判为太原属地（历史噪声来源）。
-    另：仅命中 _SHUDI_WEAK 弱信号词（如足球「双塔」）不判属地，避免误报。
-    """
-    text = (p["content"] or "").lower()
-    hits = [w for w in _shudi_ci() if w in text]
-    if not hits:
-        return False
-    return any(w not in _SHUDI_WEAK for w in hits)
 
 
 def _ts_disp(ts) -> str:
@@ -228,7 +198,7 @@ def build_report(conn, day: str, now: datetime | None = None) -> str:
     # ---- 属地过滤：报告只聚焦「太原属地相关」帖子（正文命中属地词）----
     # 搜索关键词（keyword）不作为属地证据——否则「太原曝光/太原」等搜索词会把
     # 全国性热帖误判为太原属地（历史噪声来源，见 2026-08-27 用户反馈）。
-    ty_posts = [p for p in posts if _is_shudi(p)]
+    ty_posts = [p for p in posts if is_shudi_text(p["content"] or "")]
     non_ty = len(posts) - len(ty_posts)
 
     # 事件聚类（events.json 同窗口产物；缺失/过旧/为空 → evs_ok=False，逐帖降级）

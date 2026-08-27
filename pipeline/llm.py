@@ -71,16 +71,27 @@ def chat(messages: list[dict], temperature: float = 0.3, max_tokens: int = 2000)
 
     直接用 requests 调 OpenAI 兼容接口：实测 openai SDK 的 httpx2 传输层
     与 WSL2 localhost 中继不兼容（502），requests 稳定可用。
-    400「上下文超限」错误自动截断重试一次，避免任务因超长 prompt 直接中断。
+    容错（2026-08-28 增强）：
+    - 400「上下文超限」错误自动截断重试一次；
+    - 5xx（502/503/504 等）与网络层异常（超时/连接失败）自动重试 2 次退避，
+      避免无人值守任务因瞬时抖动直接中断。
     """
     ensure_vllm()
     msgs = messages
-    for attempt in (0, 1):
+    for attempt in (0, 1, 2):
         payload = {"model": MODEL, "messages": msgs,
                    "temperature": temperature, "max_tokens": max_tokens,
                    # Qwen3.8: 关闭思考模式，直接输出结果（否则会先输出大段推理文本）
                    "chat_template_kwargs": {"enable_thinking": False}}
-        r = requests.post(f"{VLLM_URL}/chat/completions", json=payload, timeout=300)
+        try:
+            r = requests.post(f"{VLLM_URL}/chat/completions", json=payload, timeout=300)
+        except requests.RequestException as e:
+            if attempt < 2:
+                wait = 3 * (attempt + 1)
+                print(f"[llm] 请求异常（{e}），{wait}s 后重试（{attempt + 1}/2）")
+                time.sleep(wait)
+                continue
+            raise RuntimeError(f"vLLM 请求失败: {e}") from e
         if r.status_code == 200:
             data = r.json()
             return data["choices"][0]["message"]["content"] or ""
@@ -89,6 +100,11 @@ def chat(messages: list[dict], temperature: float = 0.3, max_tokens: int = 2000)
                                      or "token" in err.lower()):
             # 上下文超限：截断单条正文后重试一次（不无限重试，避免死循环）
             msgs = _trim_messages(messages)
+            continue
+        if r.status_code >= 500 and attempt < 2:
+            wait = 3 * (attempt + 1)
+            print(f"[llm] vLLM HTTP {r.status_code}（{err[:120]}），{wait}s 后重试（{attempt + 1}/2）")
+            time.sleep(wait)
             continue
         raise RuntimeError(f"vLLM HTTP {r.status_code}: {r.text[:200]}")
     raise RuntimeError(f"vLLM HTTP 400（上下文超限，截断重试仍失败）: {r.text[:200]}")

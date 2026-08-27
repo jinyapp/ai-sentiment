@@ -55,13 +55,22 @@ def _extract_json(text: str) -> dict | None:
         return None
 
 
-def fetch_unanalyzed(conn, limit: int) -> list:
-    return conn.execute(
+def fetch_unanalyzed(conn, limit: int | None = None) -> list:
+    """待分析帖子（热度优先）。
+
+    limit <= 0 / None 时不限制条数（不加 LIMIT 子句）。修复事故：此前把
+    --limit 0 直接拼成 LIMIT 0 → 返回 0 行 → crawl_full / crawl_incremental /
+    run_daily 的 `analyze.py --limit 0`（本意"不限条数"）全部静默分析 0 条，
+    08-27 起积压 2648 帖未分析（见 run_log 连续 3 次 "no pending posts"）。
+    """
+    sql = (
         """SELECT p.* FROM posts p
            LEFT JOIN analyses a ON a.post_id = p.id
            WHERE a.post_id IS NULL AND length(coalesce(p.content,'')) > 0
-           ORDER BY (p.liked_count + p.comment_count + p.share_count) DESC
-           LIMIT ?""", (limit,)).fetchall()
+           ORDER BY (p.liked_count + p.comment_count + p.share_count) DESC""")
+    if limit and limit > 0:
+        return conn.execute(sql + " LIMIT ?", (limit,)).fetchall()
+    return conn.execute(sql).fetchall()
 
 
 def top_comments(conn, post_id: str, n: int = 8) -> list:
@@ -108,11 +117,17 @@ def analyze_post(conn, post) -> bool:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--limit", type=int, default=60, help="本次最多分析帖子数（热度优先）")
+    ap.add_argument("--limit", type=int, default=60,
+                    help="本次最多分析帖子数（热度优先）；0=不限条数（受 --max-run 兜底）")
+    ap.add_argument("--max-run", type=int, default=500,
+                    help="--limit 0（不限条数）时的单次运行上限：防止无人值守单轮跑数小时"
+                         "（2026-08-28 起积压 2600+ 帖，缺此上限单轮可达 ~10h）；"
+                         "默认 500，按需调大/调小")
     args = ap.parse_args()
 
+    effective = args.limit if args.limit and args.limit > 0 else args.max_run
     conn = get_conn()
-    posts = fetch_unanalyzed(conn, args.limit)
+    posts = fetch_unanalyzed(conn, effective)
     if not posts:
         print("[analyze] 没有待分析帖子")
         log_run(conn, "analyze", "no pending posts")

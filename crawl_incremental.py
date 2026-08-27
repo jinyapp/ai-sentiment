@@ -103,7 +103,8 @@ def _run(args, start: datetime, end: datetime) -> int:
     themes = cfg.get("themes", []) or []
     theme_ids = [t.strip() for t in args.themes.split(",") if t.strip()] \
         if args.themes else None
-    themes = [t for t in themes if not theme_ids or t.get("theme_id") in theme_ids]
+    themes = [t for t in themes
+              if not theme_ids or (t.get("id") or t.get("theme_id")) in theme_ids]
     if not themes:
         print(f"[inc] 没有匹配的主题（--themes {args.themes}）")
         return 2
@@ -115,7 +116,7 @@ def _run(args, start: datetime, end: datetime) -> int:
         if not (bool(t.get("proxy")) or not t.get("keywords")):
             kw_union.extend(t.get("keywords") or [])
 
-    print(f"[inc] 主题 {[t.get('theme_id') for t in themes]} | 热度阈值 ≥{heat_min} | "
+    print(f"[inc] 主题 {[t.get('id') or t.get('theme_id') for t in themes]} | 热度阈值 ≥{heat_min} | "
           f"单帖评论 ≤{max_c} | 属地词 {len(shudi)} 个 | 主题词并集 {len(_ci(kw_union))} 个")
 
     conn = get_conn()
@@ -124,7 +125,7 @@ def _run(args, start: datetime, end: datetime) -> int:
     # ---- 1-2. 逐主题逐平台搜索 + 入库（抓取层零过滤） ----
     crawl_stats: dict[str, dict] = {}
     for t in themes:
-        tid = t.get("theme_id", "?")
+        tid = t.get("id") or t.get("theme_id") or "?"
         name = t.get("name", "")
         kws = t.get("keywords") or []
         proxy = bool(t.get("proxy")) or not kws
@@ -142,8 +143,12 @@ def _run(args, start: datetime, end: datetime) -> int:
             rc_worst = max(rc_worst, rc)
             np_sum += np_
             nc_sum += nc_
-        key = f"{tid} {name} ({'+'.join(pfs)})"
-        crawl_stats[key] = {"rc": rc_worst, "new_posts": np_sum, "new_comments": nc_sum}
+            # 简报「爬取与入库」表按平台聚合（与 crawl_full 一致）——
+            # 不能以主题名作 key，否则表格会把主题名渲染成"平台"列。
+            st = crawl_stats.setdefault(pf, {"rc": 0, "new_posts": 0, "new_comments": 0})
+            st["rc"] = max(st["rc"], rc)
+            st["new_posts"] += np_
+            st["new_comments"] += nc_
         log_run(conn, "crawl_inc",
                 f"batch={args.batch} {tid} platforms={pfs} "
                 f"words={len(words)} proxy={proxy} rc={rc_worst} "

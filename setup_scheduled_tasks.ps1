@@ -159,6 +159,19 @@ Write-Host "✅ 已创建任务：$taskName (每日 15:00 执行)" -ForegroundCo
 # Write-Host "✅ 已创建任务：$taskName (每日 22:00 执行)" -ForegroundColor Green
 
 
+# ============================================
+# 5. 每周一 09:00 - 每周复盘（周度统计 + 关键词增删建议，报告落盘 reports/）
+# ============================================
+$taskName = "ai-sentiment-weekly"
+$scriptPath = Join-Path $root "run_weekly_review.ps1"
+
+$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-ExecutionPolicy Bypass -File `"$scriptPath`""
+$trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday -At 09:00
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Description "太原舆情系统 - 每周一09:00周复盘（统计+关键词建议，报告落盘 reports/）" -RunLevel Highest -Force
+Write-Host "✅ 已创建任务：$taskName (每周一 09:00 执行)" -ForegroundColor Green
+
+
 Write-Host ""
 Write-Host "🎉 所有任务计划创建完成！" -ForegroundColor Cyan
 Write-Host ""

@@ -40,6 +40,9 @@ CREATE TABLE IF NOT EXISTS comments (
 );
 CREATE INDEX IF NOT EXISTS idx_comments_post ON comments(post_id);
 CREATE INDEX IF NOT EXISTS idx_posts_ct ON posts(platform, collected_at);
+-- 窗口统计/剪枝/热帖/报告全部按 published_at 过滤，必须建索引（2026-08-28 补）
+CREATE INDEX IF NOT EXISTS idx_posts_published ON posts(published_at);
+CREATE INDEX IF NOT EXISTS idx_comments_published ON comments(published_at);
 CREATE TABLE IF NOT EXISTS analyses (
   post_id     TEXT PRIMARY KEY,
   sentiment   TEXT,                      -- pos | neg | neu
@@ -89,6 +92,10 @@ def get_conn() -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
+    # 并发读（爬取写入期间跑 report/events/analyze）不再 "database is locked"：
+    # WAL 模式 + busy_timeout 30s（2026-08-28 补，防 03:00 全量 ingest 与晚报读写互锁）
+    conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
     _migrate(conn)
     return conn

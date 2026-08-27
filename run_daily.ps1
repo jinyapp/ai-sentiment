@@ -19,7 +19,9 @@ $logFile = Join-Path $logDir "daily_$stamp.log"
 
 & $py (Join-Path $root "pipeline\analyze.py") --limit 0 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
 # 事件聚类窗口 = 晚报窗口 [前一日 00:00, now]（本地时间字符串，与 posts.published_at 直接比较）
-$ws = (Get-Date).AddDays(-1).ToString("yyyy-MM-dd HH:mm:ss")
+# 注意：必须 .Date 归零到 00:00，不能用 AddDays(-1)（那是"昨日同一时刻"，会把
+# 昨日 00:00~同一时刻 的帖子排除在事件聚类外，导致它们只能降级成单帖事件）。
+$ws = (Get-Date).Date.AddDays(-1).ToString("yyyy-MM-dd HH:mm:ss")
 & $py (Join-Path $root "pipeline\events.py") --limit 300 --window-start $ws 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
 & $py (Join-Path $root "pipeline\report.py") 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
 

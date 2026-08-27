@@ -28,7 +28,7 @@ import re
 import sqlite3
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -71,7 +71,10 @@ def load_posts(days: int, limit: int, window_start: str | None = None):
     if window_start:
         where, params = "WHERE p.published_at >= ?", (window_start, limit)
     else:
-        where, params = "WHERE p.published_at > datetime('now', ?)", (f"-{days} day", limit)
+        # 本地时间口径：SQLite datetime('now') 是 UTC，与库内本地时间字符串比较偏 8h
+        # （2026-08-28 修，见运维笔记 #27「窗口统计一律用 localtime」）
+        cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+        where, params = "WHERE p.published_at > ?", (cutoff, limit)
     rows = conn.execute(
         f"""
         SELECT p.id, p.platform, p.keyword, p.content, p.comment_count,

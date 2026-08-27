@@ -79,18 +79,27 @@ class ApplicationLayer:
 
     def process_all(self, conn: sqlite3.Connection,
                     dry_run: bool = False,
-                    limit: Optional[int] = None) -> dict:
-        """单遍处理全部帖子：热点/场景/内容分类打标 + 负面预警（AND）。
+                    limit: Optional[int] = None,
+                    since: Optional[str] = None) -> dict:
+        """单遍处理帖子打标 + 负面预警（AND）。
 
         幂等：对处理到的帖子先 DELETE 旧行再重建；limit 仅抽样验证用。
+        since（本地时间串，来自 state app_layer.last_run）非 None 时只处理：
+          - collected_at >= since 的新帖（本批/本日新增）；
+          - 尚无任何 tag 的帖（历史遗留/中断自愈兜底）；
+        否则全表处理（手动 --dry-run / --limit 抽样用）。
         返回 stats: {posts, hot_topic, scene, category, warnings, warn_posts}
         """
         sql = "SELECT id, content, platform FROM posts"
+        params: List = []
+        if since:
+            sql += (" WHERE collected_at >= ? "
+                    " OR id NOT IN (SELECT post_id FROM post_tags)")
+            params.append(since)
         if limit:
             sql += " LIMIT ?"
-            rows = conn.execute(sql, (limit,)).fetchall()
-        else:
-            rows = conn.execute(sql).fetchall()
+            params.append(limit)
+        rows = conn.execute(sql, params).fetchall()
 
         stats = {"posts": len(rows), "hot_topic": 0, "scene": 0,
                  "category": 0, "warnings": 0, "warn_posts": 0}
@@ -163,12 +172,18 @@ def set_state(conn: sqlite3.Connection, key: str, value: str) -> None:
 def run_application_layer(conn: Optional[sqlite3.Connection] = None,
                           dry_run: bool = False,
                           limit: Optional[int] = None) -> dict:
-    """入口：供定时任务 / 爬取脚本在入库后调用。dry_run 只统计不落库。"""
+    """入口：供定时任务 / 爬取脚本在入库后调用。dry_run 只统计不落库。
+
+    增量口径：since = 上次运行时间（state app_layer.last_run）→ 只处理
+    [since 之后采集] 或 [尚无 tag] 的帖，避免每批全表 DELETE+重建
+    （2026-08-28 优化：此前全表处理，帖子涨到上万后每批明显变慢）。
+    """
     own = conn is None
     if own:
         conn = get_db()
     al = ApplicationLayer()
-    stats = al.process_all(conn, dry_run=dry_run, limit=limit)
+    since = None if dry_run else get_state(conn, "app_layer.last_run")
+    stats = al.process_all(conn, dry_run=dry_run, limit=limit, since=since)
     if not dry_run:
         set_state(conn, "app_layer.last_run", now_iso())
         log_run(conn, "app_layer",
