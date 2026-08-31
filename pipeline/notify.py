@@ -15,12 +15,15 @@ import smtplib
 import socket
 import time
 from email.header import Header
+from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formataddr, formatdate
 from pathlib import Path
 
 import requests
 import yaml
+
+import render  # 多渠道自适应渲染（邮件 HTML / 企业微信 markdown），见 render.py
 
 ROOT = Path(__file__).resolve().parent.parent
 CFG_PATH = ROOT / "config" / "push.yaml"
@@ -40,15 +43,38 @@ def send_email(cfg: dict, subject: str, markdown: str) -> None:
     if "待填" in pwd or any("\u4e00" <= ch <= "\u9fff" for ch in pwd):
         raise RuntimeError("config/push.yaml 的 email.password 仍是占位符——"
                            "请填入 163 客户端授权码（不是登录密码）")
-    msg = MIMEText(markdown, "plain", "utf-8")
+    # multipart/alternative：纯文本降级 + 响应式 HTML（PC/手机都友好，见 render.py）
+    msg = MIMEMultipart("alternative")
     msg["Subject"] = Header(subject, "utf-8")
     msg["From"] = formataddr((str(Header("舆情简报", "utf-8")), c["from_addr"]))
     msg["To"] = ", ".join(c["to_addrs"])
     msg["Date"] = formatdate(localtime=True)
+    msg.attach(MIMEText(markdown, "plain", "utf-8"))
+    msg.attach(MIMEText(render.md_to_email_html(markdown, subject), "html", "utf-8"))
     with smtplib.SMTP_SSL(c["smtp_host"], int(c["smtp_port"]), timeout=30) as s:
         s.login(c["username"], c["password"])
         s.sendmail(c["from_addr"], c["to_addrs"], msg.as_string())
     print(f"[email] sent -> {c['to_addrs']}")
+
+
+# ---------------------------------------------------------------- 企业微信群机器人
+def send_wecom(cfg: dict, subject: str, markdown: str) -> None:
+    """企业微信群机器人 webhook 推送（markdown 子集，微信不支持表格→render 转列表）。
+
+    机器人入口：企业微信 → 群聊 → 右上角… → 群机器人 → 添加 → 复制 Webhook 地址。
+    """
+    c = cfg["wecom"]
+    webhook = str(c.get("webhook") or "")
+    if "待填" in webhook or not webhook.startswith("https://qyapi.weixin.qq.com"):
+        raise RuntimeError("config/push.yaml 的 wecom.webhook 仍是占位符——"
+                           "请填企业微信群机器人 Webhook 地址（https://qyapi.weixin.qq.com/...）")
+    content = render.md_to_wecom(markdown)
+    payload = {"msgtype": "markdown", "markdown": {"content": content}}
+    r = requests.post(webhook, json=payload, timeout=15)
+    data = r.json()
+    if data.get("errcode", 0) != 0:
+        raise RuntimeError(f"企业微信推送失败: {data}")
+    print("[wecom] sent")
 
 
 # ---------------------------------------------------------------- 飞书
@@ -94,6 +120,11 @@ def send_report(subject: str, markdown: str) -> None:
             send_feishu(cfg, subject, markdown)
         except Exception as e:  # noqa: BLE001
             errors.append(f"feishu: {e}")
+    if cfg.get("wecom", {}).get("enabled"):
+        try:
+            send_wecom(cfg, subject, markdown)
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"wecom: {e}")
     if errors:
         raise RuntimeError("; ".join(errors))
 

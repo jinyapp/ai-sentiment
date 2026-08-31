@@ -1,8 +1,16 @@
-xhs 会话 24–25h 过期 + 每日人工扫码（仍待解决；**08-31 已再次重登 pong=True，见运维笔记#45**）：按已定方向推进：账号密码登录可行性 / cookie 持久化+定时保活 / 小号分级 / xhs 失败不影响 wb/dy 的降级（后者当前已基本做到，需确认日志与简报会明确标注）
+xhs 会话 24–25h 过期（**08-31 方案 A cookie 登录已落地，见运维笔记#47**：`config/xhs_cookies.txt` 填 `web_session` 即用 cookie 登录替代扫码，`python scripts\xhs_check_cookie.py` 验证；08-31 已重登 pong=True，见#45）。**08-31 方案 B CDP 连真实 Chrome 已落地（运维笔记#48）**：`config/cdp.yaml` enabled + `ensure_chrome_cdp.ps1` + 计划任务 `ai-sentiment-chrome-cdp`（登录时+每15分钟保活）→ Chrome 常开带 `--remote-debugging-port=9222`；MediaCrawler CDP env 化 + cleanup patch 不关用户 Chrome；`scripts/cdp_check.py` 验证 PASS。仍待办：①首次在专用 Chrome 窗口登录三平台（小号）一次（启动即开三平台首页）；②观察 CDP 态 xhs 会话实际寿命（是否真比 Playwright ~24h 长）；③IP 代理落地（等用户提供代理）；④xhs 失败不影响 wb/dy 已做到（简报带风控标记）
 2. 风控统一退避与熔断（**08-29 #41 已部分落地**：请求间距 2→5s、评论量 30→10、属地词隔天半量轮换、`risk_cooldown.json` 自适应冷却 461→4h / 216→当日停 / blocked→2h）。仍剩：平台级请求节流统一 + 失败熔断（连续 N 次 461/blocked 即跳过该平台剩余词）+ 把「评论抓取」与「搜索/详情」彻底解耦（评论失败不丢帖子）
 3.计划任务 GBK 控制台编码守卫未全覆盖。events.py 已加 reconfigure(errors="replace")，但 analyze/report/application_layer/crawl_common 等计划路径脚本未统一加。建议：统一在计划路径脚本模块头部加 stdout/stderr.reconfigure(errors="replace") 守卫，固化为模板
 4.~~无自动健康监控/告警~~ **✅ 已完成（2026-08-28 上线，运维笔记#40；08-31 去重 A+B 优化 #45）**：`pipeline/health_check.py` 每 30 分钟（计划任务 `ai-sentiment-health`，**已注册并运行**）；检项：积压/锁残留/vLLM 探活/三平台采集新鲜度/xhs 会话过期/run_log 尾部（批次失败 `failures=wb,xhs` + 近 14h 无 push/brief → 邮件推送停摆）；**去重 = 稳定指纹 `_fingerprint()` + 按类别窗口（xhs 会话/登录 12h、常规 3h）**（state 表 `health_last_alerts` 指纹→首次发现 ts，窗口内不重发）+ 恢复通知（`__RECOVERY__`）；告警/恢复邮件走 `notify.py` 163 SMTP；详见运维笔记#40/#45
-4.邮件正文是纯文本 Markdown（MIMEText(..., "plain")），表格/emoji 在 163 邮箱可读性差。建议：改 text/html alternative 或 HTML 模板渲染，报告体量已 ~360 行，纯文本几乎不可读
+4.~~邮件正文是纯文本 Markdown（MIMEText(..., "plain")）~~ **✅ 已解决（2026-08-31，运维笔记#46）**：`notify.send_email` 改 `multipart/alternative`（纯文本+响应式 HTML，PC/手机友好）；新增 `pipeline/render.py`（md→email html / md→wecom markdown）；**企业微信群机器人已接入**（`config/push.yaml` 的 wecom 段，填 webhook 并 `enabled: true` 即启用）。**待办**：可选 Playwright 长图统一各端观感
+
+5. **企业微信群机器人上线（待办，代码已就绪，只差账号）**：用户暂无企业微信 → 待注册后操作：
+   ① 注册企业微信（work.weixin.qq.com / 手机 App）→ 建一个群（可只有自己+机器人）；
+   ② 群聊 → 右上角"…" → 群机器人 → 添加 → 复制 Webhook 地址；
+   ③ 填到 `config/push.yaml` 的 `wecom.webhook`，`enabled` 改 `true`（该文件已 .gitignore，密钥不入库）；
+   ④ `python pipeline\notify.py --test` 验证企业微信收到测试消息；
+   ⑤ 此后 20:30 晚报 / 15:00 批次简报自动邮件+企业微信双发。
+   代码侧无需再改（render.py / notify.py 均已就绪，见运维笔记#46）。
 
 周报复盘（指令 #19）部分接线：weekly_review.py 统计框架已具备（噪音率/命中率/漏抓率），计划任务 `ai-sentiment-weekly`（周一 09:00）**已注册**（`setup_scheduled_tasks.ps1`）；**报告仅落盘 `reports/`、无邮件推送**——如需推送在 `weekly_review.run_weekly_review` 后调 `notify.send_report`
 配置 5 处重复漂移：关键词散落 base_config.py(14词)、themes.yaml(T1–T4)、topics.yaml(4主题)、frequency_words.txt(热榜)、config/word_libs 5 词库 txt(547词)

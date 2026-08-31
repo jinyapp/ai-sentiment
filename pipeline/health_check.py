@@ -118,6 +118,43 @@ def _vllm_ok() -> bool:
         return False
 
 
+# ---- CDP 连真实 Chrome（2026-08-31 方案 B，运维笔记 #48）----
+CDP_YAML = ROOT / "config" / "cdp.yaml"
+
+
+def _cdp_config() -> dict:
+    """读取 config/cdp.yaml → {'enabled': bool, 'debug_port': int}。"""
+    try:
+        import yaml
+        cfg = yaml.safe_load(CDP_YAML.read_text(encoding="utf-8")) or {}
+    except Exception:
+        return {"enabled": False, "debug_port": 9222}
+    return {
+        "enabled": bool(cfg.get("enabled", False)),
+        "debug_port": int(cfg.get("debug_port", 9222) or 9222),
+    }
+
+
+def _cdp_alive(port: int) -> bool:
+    """CDP Chrome 调试端口是否在监听（socket 快速探测）。"""
+    import socket
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def _cdp_state() -> dict:
+    """CDP 状态：{'enabled': bool, 'alive': bool, 'port': int}。"""
+    cfg = _cdp_config()
+    return {
+        "enabled": cfg["enabled"],
+        "alive": _cdp_alive(cfg["debug_port"]) if cfg["enabled"] else False,
+        "port": cfg["debug_port"],
+    }
+
+
 def _crawl_log_freshness() -> dict:
     out = {}
     for pf in ("wb", "xhs", "dy"):
@@ -301,11 +338,16 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
     lock["stale"] = lock.get("stale", False)
     vllm = _vllm_ok()
     fresh = _crawl_log_freshness()
+    cdp = _cdp_state()  # 方案 B：CDP 连真实 Chrome（运维笔记 #48）
 
     if s["backlog"] > BACKLOG_ALERT:
         alerts.append(f"分析积压 {s['backlog']} 帖（阈值 {BACKLOG_ALERT}），覆盖不足，报告情感口径失真")
     if not vllm:
         alerts.append("本地 vLLM 未就绪（localhost:8000 不可达），分析/聚类/研判将全部降级")
+    if cdp["enabled"] and not cdp["alive"]:
+        alerts.append(f"CDP 真实 Chrome 未运行（端口 {cdp['port']} 未监听）：采集将回落标准 Playwright "
+                      f"（cookie/qrcode）模式，xhs 会话寿命可能缩短；请执行 "
+                      f"scripts\\ensure_chrome_cdp.ps1 或查计划任务 ai-sentiment-chrome-cdp")
     if lock.get("stale"):
         alerts.append(f"爬取锁残留（{lock['age_h']}h 前写入，>{LOCK_STALE_HOURS}h 且无心跳）："
                       f"将阻塞下一批次，确认无进程后删除 logs/.crawl.lock")
@@ -317,9 +359,13 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
         alerts.append(msg)
     if _xhs_login_expired():
         alerts.append("xhs 登录已过期（需人工扫码重登，会话寿命 ~24-25h）")
-    xhs_exp = _xhs_session_expiring()
-    if xhs_exp:
-        alerts.append(xhs_exp)
+    # 2026-08-31 方案 B：CDP 模式下登录态在真实 Chrome 里，旧 profile 目录（xhs_user_data_dir）
+    # 不再更新 → 按 mtime 判会话过期的告警会误报，故 CDP 存活时抑制该检项
+    # （真实会话是否失效由 CDP 存活 + 爬取日志的 登录已过期 兜底）。
+    if not (cdp["enabled"] and cdp["alive"]):
+        xhs_exp = _xhs_session_expiring()
+        if xhs_exp:
+            alerts.append(xhs_exp)
     if s["last_run"][1]:
         try:
             last_ts = datetime.fromisoformat(s["last_run"][1])
@@ -337,12 +383,13 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
         lock = {"exists": False, "stale": False}
         vllm = True
         fresh = {"wb": 0, "xhs": 0, "dy": 0}
+        cdp = {"enabled": False, "alive": False, "port": 9222}
 
     # 告警去重（2026-08-28 用户确认）：--send 时同指纹窗口内不重发；恢复时发一次。
     # 2026-08-31 优化：去重改走稳定指纹（_fingerprint 抹平动态数值），
     # 且 xhs 会话/登录类告警用 12h 长窗口，避免"每 3h 一封"垃圾邮件。
     # --send=False 返回 send_alerts=None（调试/打印按原始告警处理）。
-    info = {"db": s, "lock": lock, "vllm": vllm, "crawl_logs": fresh}
+    info = {"db": s, "lock": lock, "vllm": vllm, "crawl_logs": fresh, "cdp": cdp}
     if not send:
         return info, alerts, None
 
@@ -363,12 +410,17 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
 def _render(info: dict, alerts: list[str]) -> str:
     s = info["db"]
     lock = info["lock"]
+    cdp = info.get("cdp", {})
+    cdp_txt = ("CDP 真实 Chrome ✅ 在线" if cdp.get("enabled") and cdp.get("alive")
+               else ("CDP Chrome ❌ 未运行（端口 " + str(cdp.get("port")) + "）" if cdp.get("enabled")
+                     else "CDP 关闭（标准 Playwright）"))
     L = ["# ai-sentiment 健康检查", "",
          f"生成 {datetime.now():%Y-%m-%d %H:%M:%S}",
          f"- DB: posts {s['posts']} / comments {s['comments']} / analyses {s['analyses']} "
          f"/ warnings {s['warnings']} / **积压 {s['backlog']}**",
          f"- vLLM: {'✅ 就绪' if info['vllm'] else '❌ 不可达'}",
          f"- 锁: {('存在 ' + str(lock['age_h']) + 'h（' + lock['content'] + '）') if lock['exists'] else '无'}",
+         f"- CDP: {cdp_txt}",
          f"- 采集日志新鲜度(h): " + " | ".join(f"{k}={v or '-'}h" for k, v in info["crawl_logs"].items()),
          f"- run_log 末条: {s['last_run'][1]} {s['last_run'][0]}", ""]
     if alerts:

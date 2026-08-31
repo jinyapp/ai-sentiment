@@ -1,5 +1,6 @@
 # ===== 凭据 / 敏感配置（绝不入库） =====
 config/push.yaml
+config/xhs_cookies.txt
 .env
 config.json
 cookie/

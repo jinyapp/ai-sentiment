@@ -1,4 +1,4 @@
-﻿# 太原舆情系统 - 双层爬取任务计划配置脚本
+# 太原舆情系统 - 双层爬取任务计划配置脚本
 # 以管理员身份运行：右键 -> 使用PowerShell运行（管理员）
 # 按照Excel配置要求创建四个抓取层任务 + 保留原有晚报任务
 
@@ -250,6 +250,26 @@ $trigger.Repetition = $rep
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Description "太原舆情系统 - 每30分钟健康检查（积压/锁/vLLM/xhs/run_log 尾部，3h 去重告警邮件）" -RunLevel Highest -Force
 Write-Host "✅ 已创建任务：$taskName (每 30 分钟 执行)" -ForegroundColor Green
+
+
+# ============================================
+# 8. CDP 真实 Chrome 保活（2026-08-31 方案 B，运维笔记 #48）
+#    触发器：登录时 + 每 15 分钟（CIM 重复模式）
+#    作用：确保专用 profile 的真实 Chrome 带 --remote-debugging-port=9222 常开；
+#         MediaCrawler 经 CDP_CONNECT_EXISTING 连它（真实指纹 + 登录态 → 免每日扫码）。
+#    幂等：ensure_chrome_cdp.ps1 检测端口已监听则直接退出，Chrome 挂了才拉起。
+# ============================================
+$taskName = "ai-sentiment-chrome-cdp"
+$scriptPath = Join-Path $root "scripts\ensure_chrome_cdp.ps1"
+
+$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$scriptPath`""
+$triggerLogon = New-ScheduledTaskTrigger -AtLogOn
+$triggerKeep = New-ScheduledTaskTrigger -Daily -At 00:00
+$repKeep = New-CimInstance -ClassName "MSFT_TaskRepetitionPattern" -Namespace "Root/Microsoft/Windows/TaskScheduler" -Property @{ Interval = "PT15M" } -ClientOnly
+$triggerKeep.Repetition = $repKeep
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($triggerLogon, $triggerKeep) -Settings $settings -Description "太原舆情系统 - CDP 专用真实 Chrome 保活（--remote-debugging-port=9222 常开，方案 B 运维笔记 #48）" -RunLevel Highest -Force
+Write-Host "✅ 已创建任务：$taskName (登录时 + 每 15 分钟保活)" -ForegroundColor Green
 
 
 Write-Host ""

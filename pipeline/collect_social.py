@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import socket
 import subprocess
 import sys
 from datetime import datetime, timedelta
@@ -37,6 +39,76 @@ UV_EXE = r"E:\miniconda3\Scripts\uv.exe"
 # 若 venv 损坏，请在 vendor/MediaCrawler 下手动 `uv sync`（沙箱外/管理员终端执行）。
 MC_PY = MC_DIR / ".venv" / "Scripts" / "python.exe"
 TOPICS_YAML = ROOT / "config" / "topics.yaml"
+
+# CDP 连真实 Chrome（2026-08-31 方案 B，运维笔记 #48）
+# 原理：config/cdp.yaml enabled=true 时，MediaCrawler 用 CDP_CONNECT_EXISTING 连
+# 「常开的真实 Chrome」（专用 profile + --remote-debugging-port=9222，由计划任务
+# ai-sentiment-chrome-cdp 保活）。登录态在真实 Chrome 里、走真实浏览器指纹 →
+# xhs 会话寿命远长于 Playwright 内置 Chromium 的 ~24-25h，免每天扫码。
+# Chrome 未运行 → 回落标准 Playwright（cookie/qrcode，老行为）。
+CDP_YAML = ROOT / "config" / "cdp.yaml"
+
+
+def _cdp_config() -> dict:
+    """读取 config/cdp.yaml；缺省关闭。返回 {'enabled': bool, 'debug_port': int}。"""
+    try:
+        cfg = yaml.safe_load(CDP_YAML.read_text(encoding="utf-8")) or {}
+    except OSError:
+        return {"enabled": False, "debug_port": 9222}
+    return {
+        "enabled": bool(cfg.get("enabled", False)),
+        "debug_port": int(cfg.get("debug_port", 9222) or 9222),
+    }
+
+
+CDP = _cdp_config()  # 模块加载时读取；collect_social --no-cdp 运行时置 False
+
+
+def _cdp_alive() -> bool:
+    """CDP Chrome 是否在监听调试端口（socket 快速探测，300ms）。"""
+    if not CDP["enabled"]:
+        return False
+    try:
+        with socket.create_connection(("127.0.0.1", CDP["debug_port"]), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def _cdp_env(platform: str) -> dict | None:
+    """CDP 模式注入 MediaCrawler 的环境变量；关闭/Chrome 不在 → 返回 None（标准模式）。"""
+    if not CDP["enabled"]:
+        return None
+    if not _cdp_alive():
+        print(f"[cdp] {platform}: CDP Chrome 未运行（端口 {CDP['debug_port']}）→ "
+              f"回落标准 Playwright 模式（cookie/qrcode）")
+        return None
+    print(f"[cdp] {platform}: 连真实 Chrome（端口 {CDP['debug_port']}）")
+    return {
+        "MC_ENABLE_CDP_MODE": "1",
+        "MC_CDP_CONNECT_EXISTING": "1",
+        "MC_CDP_DEBUG_PORT": str(CDP["debug_port"]),
+    }
+
+# xhs 登录 cookie（2026-08-31 方案 A，见运维笔记 #47）
+# 作用：把「每天在 MediaCrawler 窗口扫码」换成「从自己浏览器复制 web_session cookie」——
+# 刷新更省事、真实浏览器会话寿命更长；cookie 失效时自动回落 qrcode 扫码。
+# 文件格式（config/xhs_cookies.txt，已 .gitignore）：每行一个 k=v，# 开头为注释。
+#   获取：自己的 Chrome 登录 www.xiaohongshu.com → F12 → Application → Cookies →
+#         https://www.xiaohongshu.com → 复制 web_session 的值 → 写一行 web_session=你的值
+XHS_COOKIE_FILE = ROOT / "config" / "xhs_cookies.txt"
+
+
+def _xhs_cookie() -> str | None:
+    """读取 xhs 登录 cookie 字符串；文件缺失/未填/仅注释 → None（回落 qrcode）。"""
+    if not XHS_COOKIE_FILE.exists():
+        return None
+    lines = [ln.strip() for ln in XHS_COOKIE_FILE.read_text(encoding="utf-8").splitlines()]
+    parts = [ln for ln in lines if ln and not ln.startswith("#")]
+    ck = "; ".join(parts).strip("; ").strip()
+    if not ck or "待填" in ck:
+        return None
+    return ck
 
 # MediaCrawler 单次运行的看门狗超时（秒）。
 # 无人值守场景（03:00 全量等）若某平台登录态过期，--lt qrcode 会弹出二维码
@@ -108,8 +180,14 @@ def _build_cmd(platform: str, keywords=None, crawl_type: str = "search",
         runner = [str(MC_PY), "main.py"]
     else:
         runner = [UV_EXE, "run", "main.py"]
-    cmd = runner + ["--platform", platform,
-                    "--lt", "qrcode", "--type", crawl_type]
+    # 2026-08-31 方案 A：xhs 若配置了 cookie（config/xhs_cookies.txt），用 cookie 登录
+    # 替代 qrcode；否则回落 qrcode（原行为）。cookie 失效时 search 会报登录过期并记风控标记。
+    lt_args = ["--lt", "qrcode"]
+    if platform == "xhs":
+        ck = _xhs_cookie()
+        if ck:
+            lt_args = ["--lt", "cookie", "--cookies", ck]
+    cmd = runner + ["--platform", platform, *lt_args, "--type", crawl_type]
     if crawl_type == "search" and keywords:
         kws = ([k.strip() for k in keywords.split(",")] if isinstance(keywords, str)
                else [str(k).strip() for k in keywords])
@@ -146,9 +224,13 @@ def crawl(platform: str, keywords=None, max_comments: int | None = None) -> int:
     with open(log_path, "a", encoding="utf-8") as lf:
         lf.write(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} crawl {platform} =====\n")
         lf.flush()
+        env = os.environ.copy()
+        cdp_env = _cdp_env(platform)
+        if cdp_env:
+            env.update(cdp_env)
         try:
             r = subprocess.run(cmd, cwd=MC_DIR, stdout=lf, stderr=subprocess.STDOUT,
-                                timeout=MC_RUN_TIMEOUT)
+                                timeout=MC_RUN_TIMEOUT, env=env)
         except subprocess.TimeoutExpired:
             lf.write(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} "
                      f"crawl {platform} TIMEOUT {MC_RUN_TIMEOUT}s killed =====\n")
@@ -292,9 +374,13 @@ def crawl_by_ids(platform: str, id_or_urls: list[str],
         with open(log_path, "a", encoding="utf-8") as lf:
             lf.write(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} detail {platform} x{len(chunk)} =====\n")
             lf.flush()
+            env = os.environ.copy()
+            cdp_env = _cdp_env(platform)
+            if cdp_env:
+                env.update(cdp_env)
             try:
                 r = subprocess.run(cmd, cwd=MC_DIR, stdout=lf, stderr=subprocess.STDOUT,
-                                    timeout=MC_RUN_TIMEOUT)
+                                    timeout=MC_RUN_TIMEOUT, env=env)
             except subprocess.TimeoutExpired:
                 lf.write(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} "
                          f"detail {platform} x{len(chunk)} TIMEOUT killed =====\n")
@@ -393,10 +479,17 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--platforms", help="逗号分隔，如 wb,xhs,dy；默认读 topics.yaml")
     ap.add_argument("--ingest-only", action="store_true", help="跳过爬取，仅入库")
+    ap.add_argument("--no-cdp", action="store_true",
+                    help="关闭 CDP 连真实 Chrome（回落标准 Playwright cookie/qrcode 模式，调试用）")
     ap.add_argument("--keywords", default=None,
                     help="覆盖 MediaCrawler 关键词（逗号分隔，运行时不写 base_config）；"
                          "缺省用 base_config.py 的 14 词（现役路径不变）")
     args = ap.parse_args()
+
+    if args.no_cdp:
+        global CDP
+        CDP = {"enabled": False, "debug_port": 9222}
+        print("[cdp] --no-cdp：本次回落标准 Playwright 模式")
 
     platforms = args.platforms.split(",") if args.platforms else load_platforms()
     conn = get_conn()
