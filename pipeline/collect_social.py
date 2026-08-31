@@ -18,6 +18,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -119,8 +120,9 @@ def _xhs_cookie() -> str | None:
 # 可能残留，不影响下次运行（profile 锁由浏览器自身管理，退出即释放）。
 MC_RUN_TIMEOUT = 6 * 3600
 
-# --platform 短名 -> jsonl 目录名（AsyncFileWriter 的 platform 字符串）
-PLATFORM_DIR = {"wb": "weibo", "xhs": "xhs", "dy": "douyin"}
+# --platform 短名 -> jsonl 目录名（MediaCrawler AsyncFileWriter 的 platform 字符串；
+# tt=今日头条走自带 pipeline/toutiao.py 无登录搜索，目录名与短名一致）
+PLATFORM_DIR = {"wb": "weibo", "xhs": "xhs", "dy": "douyin", "tt": "tt"}
 
 
 def _int(v) -> int:
@@ -134,7 +136,8 @@ def _norm_ts(v) -> str | None:
     """把各平台发布时间统一归一化为本地时间 'YYYY-MM-DD HH:MM:SS'，无法解析返回 None。
 
     兼容来源：微博 create_date_time（ISO 带时区）、微博/抖音 create_time（epoch 秒）、
-    小红书 time（epoch 毫秒）；数值 >1e12 视为毫秒。
+    小红书 time（epoch 毫秒）、头条 create_time（"YYYY-MM-DD HH:MM:SS" 字符串）；
+    数值 >1e12 视为毫秒。
     """
     if v is None or v == "":
         return None
@@ -145,9 +148,17 @@ def _norm_ts(v) -> str | None:
         if s.isdigit():
             num = float(s)
         else:
+            # 尝试 ISO 格式（含 'T' 分隔符和可选时区）
             try:
-                dt = datetime.fromisoformat(s)
+                dt = datetime.fromisoformat(s.replace(" ", "T") if " " in s and "T" not in s else s)
             except ValueError:
+                # 兜底：常见中文日期格式 "YYYY-MM-DD HH:MM:SS"
+                for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+                    try:
+                        dt = datetime.strptime(s[:len(fmt) + (6 if " " in fmt else 0)], fmt)
+                        return dt.strftime("%Y-%m-%d %H:%M:%S")
+                    except (ValueError, TypeError):
+                        continue
                 return None
             if dt.tzinfo is not None:
                 dt = dt.astimezone()
@@ -207,7 +218,34 @@ def crawl(platform: str, keywords=None, max_comments: int | None = None) -> int:
     """采集单平台；MediaCrawler 详细日志重定向到文件，屏幕只留极简结果。
     这样详细日志不进入会话上下文（省 token），但仍存盘可排查。
     keywords 见 _build_cmd；抓取层脚本（crawl_full/crawl_incremental）传属地词表。
-    max_comments: 单帖评论上限（03:00 全量用 topics.yaml 的 max_comments_per_post=30）。"""
+    max_comments: 单帖评论上限（03:00 全量用 topics.yaml 的 max_comments_per_post=30）。
+    platform=tt（今日头条）不走 MediaCrawler（无该平台支持），改走自带 pipeline/toutiao.py
+    的 so.toutiao.com 无登录网页搜索，产物同样是 data/social_raw/tt/{kw}.jsonl。"""
+    if platform == "tt":
+        # crawl_full/crawl_incremental 把 pipeline/ 注入 sys.path（无包），直接绝对导入
+        from toutiao import crawl_toutiao, crawl_trendradar_toutiao
+        kws = ([k.strip() for k in keywords.split(",")] if isinstance(keywords, str)
+               else [str(k).strip() for k in (keywords or [])])
+        kws = [k for k in kws if k]
+        t0 = time.time()
+        n_search = 0
+        if kws:
+            print(f"[crawl] 平台=tt: 搜索采集开始（头条无登录搜索，{len(kws)} 词）")
+            try:
+                n_search = crawl_toutiao(kws)
+            except Exception as e:
+                print(f"[crawl] 平台=tt 搜索异常: {e}")
+        else:
+            print("[crawl] 平台=tt: 无关键词，跳过搜索")
+        # 补充：TrendRadar 热榜头条条目（当日 news db 存在则读，不存在静默跳过）
+        n_tr = 0
+        try:
+            n_tr = crawl_trendradar_toutiao()
+        except Exception as e:
+            print(f"[crawl] 平台=tt TrendRadar 热榜异常: {e}")
+        total = n_search + n_tr
+        print(f"[crawl] 平台=tt: 完成（搜索 {n_search} + 热榜 {n_tr} = {total} 条，{(time.time() - t0) / 60:.1f} min）")
+        return 0
     cmd = _build_cmd(platform, keywords, max_comments=max_comments)
     if in_risk_cooldown(platform):
         return 4   # 冷却中：跳过本次运行（rc=4 表示风控冷却跳过，非爬取失败）
@@ -450,8 +488,8 @@ def ingest_platform(conn, platform: str) -> tuple[int, int]:
         return 0, 0
     new_posts = new_comments = 0
     for f in sorted(jsonl_dir.glob("*.jsonl")):
-        is_comment = "_comments_" in f.name
-        is_content = "_contents_" in f.name
+        is_comment = "comments." in f.name
+        is_content = "contents." in f.name
         if not (is_comment or is_content):
             continue
         for line in f.read_text(encoding="utf-8").splitlines():

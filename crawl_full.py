@@ -9,6 +9,10 @@
   3. 剪枝出窗新帖（连同其评论）—— MediaCrawler 无时间过滤，窗口后置生效。
   4. 7 天热帖评论增量刷新：每平台热度 Top 30，detail 模式（--specified_id）直采帖+评论；
      已有帖的新评论按评论 ID 去重入库，旧评论永不删除（铁律 #2/#8）。
+  平台（2026-08-31 起）：wb/xhs/dy 走 MediaCrawler 浏览器爬取（评论端点有 461/216/blocked
+  风控风险）；tt（今日头条）走自带 pipeline/toutiao.py 无登录 so.toutiao.com 网页搜索
+  （轻量、无评论、不支持 detail 热帖刷新，第 4 步对 tt 自动跳过）。
+
   5. analyze（仅本批新入库帖：--mode new 6h 采集窗；积压由独立任务 ai-sentiment-backlog 消化）
      → 应用层（打标 + AND 预警）→ 批次简报写 reports/ 并邮件推送。
 
@@ -110,7 +114,10 @@ def _run(args, start: datetime, end: datetime) -> int:
                         keep_filter=lambda row: is_shudi_text(row.get("content") or ""))
 
     # ---- 4. 7 天热帖评论增量刷新（detail 直采） ----
-    hot = hot_items_by_platform(conn, per_platform=args.hot_top)
+    # tt（今日头条）不支持 detail 直采（无指定 ID 接口，自带搜索器只走关键词搜索），
+    # 直接跳过；其增量覆盖完全由 03:00 属地词搜索 + 15:00 增量批承担。
+    hot = {k: v for k, v in hot_items_by_platform(conn, per_platform=args.hot_top).items()
+           if k != "tt"}
     hot_stats: dict[str, dict] = {}
     for pf, ids in hot.items():
         if pf not in platforms:

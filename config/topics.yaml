@@ -24,8 +24,8 @@ topics:
 # 全局设置
 settings:
   city_focus: 太原
-  # 社媒采集平台（MediaCrawler --platform 短名）
-  platforms: [wb, xhs, dy]
+  # 社媒采集平台（MediaCrawler --platform 短名；tt=今日头条走自带无登录搜索 pipeline/toutiao.py）
+  platforms: [wb, xhs, dy, tt]
   # 晨报全网热点过滤：命中 topics 任一组即入晨报；另附全网 TOP10 不受关键词限制
   morning_top_n: 10
   # 晚报社媒分析：每个主题最多分析帖子数 / 每帖最多评论数

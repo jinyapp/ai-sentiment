@@ -17,6 +17,9 @@
 #   - platforms 可按账号负载收窄（改配置即可，无需改代码）。
 #   - 负载估算（08-27 降频后）: T1+T2+T4 ≈ 44 词×3 平台 ≈ 132 次搜索/批次；
 #     T3 仅在 03:00 全量（属地词 106×3 平台）；单批次约 1~2 小时。
+#   - tt（今日头条，2026-08-31 接入）: 走自带 pipeline/toutiao.py 无登录网页搜索，
+#     不走 MediaCrawler 进程/浏览器，无风控标记风险；词表同平台但请求量 = 词数×2 页×3s 间隔，
+#     轻量（44 词约 5 min），不触发 461 纪律（那是社媒评论端点风控）。
 
 settings:
   heat_min: 2000        # 热度阈值（点赞+评论+转发）；08-27 风控降频从 1000 提至 2000，
@@ -46,7 +49,7 @@ themes:
       - 地震
       - 洪水
       - 滑坡
-    platforms: [wb, xhs, dy]
+    platforms: [wb, xhs, dy, tt]
     note: "xlsx 示例: 火灾/爆炸/车祸/坍塌/打架/持械/伤亡 等"
 
   - id: T2
@@ -67,7 +70,7 @@ themes:
       - 甲醛
       - 强拆
       - 赔偿
-    platforms: [wb, xhs, dy]
+    platforms: [wb, xhs, dy, tt]
     note: "xlsx 示例: 投诉/维权/绕路/打人/噪音/停水/停电/欺诈 等"
 
   - id: T3
@@ -97,5 +100,5 @@ themes:
       - 校服
       - 教辅
       - 培训机构
-    platforms: [wb, xhs, dy]
+    platforms: [wb, xhs, dy, tt]
     note: "xlsx 示例: 学校收费/校园安全/医疗纠纷/乱收费 等"
