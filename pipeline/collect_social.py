@@ -16,12 +16,13 @@ import argparse
 import json
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gbk_guard  # noqa: F401  (计划任务 GBK 控制台守卫)
 from db import get_conn, insert_post, insert_comment, log_run  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -130,9 +131,17 @@ def crawl(platform: str, keywords=None, max_comments: int | None = None) -> int:
     keywords 见 _build_cmd；抓取层脚本（crawl_full/crawl_incremental）传属地词表。
     max_comments: 单帖评论上限（03:00 全量用 topics.yaml 的 max_comments_per_post=30）。"""
     cmd = _build_cmd(platform, keywords, max_comments=max_comments)
+    if in_risk_cooldown(platform):
+        return 4   # 冷却中：跳过本次运行（rc=4 表示风控冷却跳过，非爬取失败）
     log_dir = ROOT / "logs"
     log_dir.mkdir(exist_ok=True)
     log_path = log_dir / f"{platform}_crawl.log"
+    # 日志轮转：单文件 >5MB 转 .old（与 run_health_check 同策略，防 crawl 日志无限增长）
+    try:
+        if log_path.exists() and log_path.stat().st_size > 5 * 1024 * 1024:
+            log_path.replace(log_path.with_suffix(log_path.suffix + ".old"))
+    except OSError:
+        pass
     print(f"[crawl] 平台={platform}: 开始（详细日志 -> {log_path}）")
     with open(log_path, "a", encoding="utf-8") as lf:
         lf.write(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} crawl {platform} =====\n")
@@ -150,7 +159,109 @@ def crawl(platform: str, keywords=None, max_comments: int | None = None) -> int:
         print(f"[crawl] 平台={platform} 退出码 {r.returncode}（详情见 {log_path}）")
     else:
         print(f"[crawl] 平台={platform}: 完成")
+    risk = last_risk_marker(platform)
+    if risk:
+        print(f"[risk] {platform}: 本次运行检测到风控/登录标记 '{risk}'"
+              f"（461/216 CAPTCHA / blocked / 登录过期）——该平台后续热帖刷新建议跳过")
+        set_risk_cooldown(platform, risk)
     return r.returncode
+
+
+# 风控/登录失败标记（MediaCrawler 日志关键字）。461=小红书 CAPTCHA（评论端点为主）；
+# 216=小红书账号级重风控（全端点拦截，光换号不换 IP 会立刻再被打）；blocked=微博
+# 评论端点封禁；登录已过期=xhs 会话失效。命中即说明本平台本次运行受风控影响。
+_RISK_MARKERS = ("461", "216", "blocked", "captcha", "登录已过期", "datafetcherror")
+
+
+# ---- 风控自适应冷却（2026-08-29 风控降频第三轮） ----
+# 命中风控标记后写入冷却状态文件，冷却期内该平台后续运行自动跳过——绝不立刻重试
+# （命中后重试会加速封号，见运维笔记 #26/#27 经验：xhs 短时多次运行极易触发 461）。
+# 冷却时长按平台分级：xhs 461/216 最重（216=账号级→当日停跑到次日 03:00）；
+# wb blocked 常为评论端点软封/空帖误报 → 短冷却；dy 中。
+RISK_COOLDOWN_FILE = ROOT / "logs" / "risk_cooldown.json"
+_COOLDOWN_H = {"xhs": 4.0, "wb": 2.0, "dy": 4.0}
+
+
+def _next_3am(now: datetime) -> datetime:
+    nxt = now.replace(hour=3, minute=0, second=0, microsecond=0)
+    if nxt <= now:
+        nxt += timedelta(days=1)
+    return nxt
+
+
+def _read_cooldown() -> dict:
+    try:
+        return json.loads(RISK_COOLDOWN_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_cooldown(data: dict) -> None:
+    RISK_COOLDOWN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    RISK_COOLDOWN_FILE.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def risk_cooldown_until(platform: str) -> datetime | None:
+    """该平台冷却截止时间；未冷却返回 None。"""
+    d = _read_cooldown().get(platform) or {}
+    until = d.get("until")
+    if not until:
+        return None
+    try:
+        dt = datetime.fromtimestamp(float(until))
+    except (TypeError, ValueError, OSError):
+        return None
+    return dt if dt > datetime.now() else None
+
+
+def set_risk_cooldown(platform: str, marker: str) -> datetime:
+    """记录一次风控命中 → 冷却截止。216=账号级重风控 → 当日停跑至次日 03:00；
+    其余按 _COOLDOWN_H 分级。返回截止时间。"""
+    now = datetime.now()
+    if "216" in marker:
+        until = _next_3am(now)
+        why = "216 账号级重风控 → 当日停跑至次日 03:00"
+    else:
+        h = _COOLDOWN_H.get(platform, 4.0)
+        until = now + timedelta(hours=h)
+        why = f"{marker} → 冷却 {h:g}h"
+    data = _read_cooldown()
+    data[platform] = {"until": until.timestamp(),
+                      "marker": marker, "set_at": now.strftime("%Y-%m-%d %H:%M:%S")}
+    _write_cooldown(data)
+    print(f"[risk] {platform}: {why}（至 {until:%m-%d %H:%M}）")
+    return until
+
+
+def in_risk_cooldown(platform: str) -> bool:
+    """冷却期内返回 True（crawl 前检查，冷却则跳过本次运行）。"""
+    dt = risk_cooldown_until(platform)
+    if dt:
+        print(f"[risk] {platform}: 冷却中（至 {dt:%m-%d %H:%M}），本次跳过——"
+              f"命中后不立刻重试，避免加速封号")
+        return True
+    return False
+
+
+def last_risk_marker(platform: str, prefix: str = "crawl") -> str | None:
+    """扫描该平台最近一次运行段（最后一个 ===== {prefix} {platform} ===== 之后），
+    返回首个风控/登录失败标记；未见返回 None。prefix: crawl（搜索）| detail（直采）。
+    用于无人值守批次自动识别风控并降级/冷却。
+    """
+    log_path = ROOT / "logs" / (f"{platform}_crawl.log" if prefix == "crawl"
+                                else f"{platform}_crawl_detail.log")
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    sep = f"{prefix} {platform} ====="
+    idx = text.rfind(sep)
+    seg = (text[idx:] if idx != -1 else text).lower()
+    for m in _RISK_MARKERS:
+        if m in seg:
+            return m
+    return None
 
 
 def crawl_by_ids(platform: str, id_or_urls: list[str],
@@ -165,6 +276,8 @@ def crawl_by_ids(platform: str, id_or_urls: list[str],
     ids = [str(x).strip() for x in id_or_urls if str(x).strip()]
     if not ids:
         return 0
+    if in_risk_cooldown(platform):
+        return 4   # 冷却中：跳过 detail 直采（热帖评论刷新）
     CH = 50
     log_dir = ROOT / "logs"
     log_dir.mkdir(exist_ok=True)
@@ -191,6 +304,10 @@ def crawl_by_ids(platform: str, id_or_urls: list[str],
         if r.returncode != 0:
             print(f"[crawl-byids] {platform}: 批次 {i // CH + 1} 退出码 {r.returncode}")
             worst = r.returncode
+    risk = last_risk_marker(platform, prefix="detail")
+    if risk:
+        print(f"[risk] {platform}: detail 直采检测到风控标记 '{risk}'，记录冷却")
+        set_risk_cooldown(platform, risk)
     if worst == 0:
         print(f"[crawl-byids] {platform}: 共 {len(ids)} 条完成")
     return worst

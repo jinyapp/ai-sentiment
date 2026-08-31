@@ -1,6 +1,6 @@
 # RESUME —— 太原舆情监测系统 · 续作指南
 
-> **新会话开始时先读这个文件**（配合 `docs/方案-舆情监测简报系统.md` 与 `docs/运维笔记.md`；**架构权威文档 = `docs/项目配置状态确认.md`（2026-08-27）**）。
+> **新会话开始时先读这个文件**（配合 `docs/方案-舆情监测简报系统.md` 与 `docs/运维笔记.md`；**架构权威文档 = `docs/项目配置状态确认.md`（2026-08-31）**）。
 > 用户说「继续执行」即从下方【恢复清单】开始。
 
 ## 项目目标
@@ -12,20 +12,21 @@
   - 每日 15:00 **增量批次**（主题词 T1-T4 + 属地剪枝，`crawl_incremental.py --batch 15`），出 `reports/{日期}-15点批次-简报.md` + 邮件
 - **20:30 晚报**（计划任务 `ai-sentiment-evening`，**纯报告**：分析→聚类→舆情晚报→邮件，不再采集）
 
-## 当前进度（2026-08-27 双层架构落地 + 23:1x 风控降频，进入日常运行态）
+## 当前进度（2026-08-31：双层架构落地 + 两轮风控降频 + 自动健康告警 #40 + 告警去重 A+B 优化 #45，进入日常运行态）
 
 | 模块 | 状态 | 说明 |
 |------|------|------|
-| 双层爬取流水线 | ✅ 完成 | 全量 03:00 + 增量 10/16/22（批次简报+邮件）；20:30 改纯晚报（08-27 用户确认）；08-27 首日 05:10 手动全量 + 11:13 二次全量验证跑通 |
-| 计划任务（3 活跃 + 3 禁用） | ✅ 已注册+运行 | 活跃：`ai-sentiment-full`（03:00，**08-28 03:00 首跑**）/ `ai-sentiment-inc-15`（**15:00，08-27 降频改单批，08-28 首跑**）/ `ai-sentiment-evening`（20:30 纯晚报）；**已禁用：inc-10 / inc-16 / inc-22**（08-27 23:1x + 次日 15:00 两轮降频，State=Disabled）；包装脚本 `run_full_crawl.ps1` / `run_inc_15.ps1`（UTF-8 带 BOM） |
-| 批次互斥锁 | ✅ 已接入 | `logs\.crawl.lock`，TTL = **文件 mtime** 8h（stale 自动覆盖、fresh exit 3）；仅 crawl_full/crawl_incremental 入口取锁，`collect_social --ingest-only` 不取锁（见运维笔记#27） |
-| MediaCrawler 三平台 | ✅ 完成 | 08-27 12:18 库内 wb 1803 / dy 724 / xhs 240 帖；xhs 会话 08-27 11:20:28 用户重新扫码（寿命 ~24–25h，预计至 08-28 11:20）；**xhs 评论端点 461 风控标记（~16:00 前）**，search/detail 不受影响 |
-| 情感分析（analyze.py） | ✅ 完成 | 库内 1181 帖已分析；大批量用 `--limit 500` |
-| 舆情晚报（report.py） | ✅ 完成 | 口径 = 发布时间窗口 [前一日 00:00, 执行时刻]，负面预警/热帖TOP5 带发布时间列；`reports/2026-08-27-舆情晚报.md`（00:22 生成，窗口 08-26 00:00 ~ 08-27 00:22，**未发送**，不含 05:10–12:17 批次补进的 xhs 数据；**08-27 12:35 用户确认：作废不发**，20:30 自动晚报为正式版本；12:39:05 曾 `--no-send` 重生成一版（窗口 08-26 00:00 ~ 08-27 12:38，121/339 已分析，仅供参考、未发送）） |
+| 双层爬取流水线 | ✅ 完成 | 全量 03:00（08-28 首个定时跑）+ 增量 15:00 单批（批次简报+邮件）；20:30 改纯晚报（08-27 用户确认）；08-27 首日 05:10 手动全量 + 11:13 二次全量验证跑通 |
+| 计划任务（5 活跃 + 3 禁用） | ✅ 已注册+运行 | 活跃：`ai-sentiment-full`（03:00，**08-28 03:00 首跑**）/ `ai-sentiment-inc-15`（**15:00，08-27 降频改单批**）/ `ai-sentiment-evening`（20:30 纯晚报）/ `ai-sentiment-weekly`（周一 09:00）/ `ai-sentiment-backlog`（**每 30 分钟**滚动情感分析补跑，08-28 06:00 上线）；**已禁用：inc-10 / inc-16 / inc-22**（08-27 23:1x + 08-28 15:00 两轮降频，State=Disabled）；包装脚本 `run_full_crawl.ps1` / `run_inc_15.ps1` / `run_backlog.ps1` / `run_weekly_review.ps1`（UTF-8 带 BOM） |
+| 批次互斥锁 | ✅ 已接入（08-28 P0-3 重构，见运维笔记#37） | `logs\.crawl.lock`，TTL = **文件 mtime** 8h（stale 自动覆盖、fresh exit 3）+ **60s 心跳续期**（锁内容含 `last_hb=`；判活：mtime 持续更新=在跑，停更>10min=进程死）；**爬取段完成即 `release_lock`**（analyze/应用层/简报不占锁，独立 `logs/.analyze.lock`）；仅 crawl_full/crawl_incremental 入口取锁，`collect_social --ingest-only` 不取锁（见运维笔记#27） |
+| MediaCrawler 三平台 | ✅ 完成 | 08-27 12:18 库内 wb 1803 / dy 724 / xhs 240 帖；**08-28 11:46 抖音换号**（旧 profile→`dy_user_data_dir_old_20260828_103213`，新 profile 扫码成功、验证 28 aweme/无风控，ingest +11 帖/+150 评论）；**08-28 12:49 xhs 换号**（旧 profile→`xhs_user_data_dir_old_20260828_124804`，见运维笔记#42）；**08-31 10:01 xhs 重登冒烟 pong=True**（08-29 16:58 起会话过期 3 天，08-31 扫码后搜索「太原」正常、无 461/216，见运维笔记#45；下次到期约 09-01 10:00） |
+| 情感分析（analyze.py） | ✅ 08-28 重写完成 | 三模式 `new`（新爬窗口）/ `backlog`（全部未分析、热度优先、独占锁）/ `window`（published_at 窗口）；失败台账 `analyze_failures`（JSON 连续 3 败隔离 + `--show-failed`）；并发 workers + 轮内 JSON 重试；**08-28 05:47 存量积压 2600+ 帖清零** |
+| 舆情晚报（report.py） | ✅ 完成 | 口径 = 发布时间窗口 [前一日 00:00, 执行时刻]，带发布时间列；**负面预警全事件维度（只收负面/争议）+ 热点事件 TOP20 + 综合热度（互动+报道加权，08-27 #31/#32）**；`reports/2026-08-27-舆情晚报.md`（00:22 生成，窗口 08-26 00:00 ~ 08-27 00:22，**未发送**，不含 05:10–12:17 批次补进的 xhs 数据；**08-27 12:35 用户确认：作废不发**，20:30 自动晚报为正式版本；12:39:05 曾 `--no-send` 重生成一版（窗口 08-26 00:00 ~ 08-27 12:38，121/339 已分析，仅供参考、未发送）） |
 | 事件聚类（events.py） | ✅ 完成 | `data/events.json`；支持 `--window-start`（20:30 晚报用昨日 00:00 定窗） |
-| 事件维度简报（批次+晚报） | ✅ 完成（08-27） | 10/16/22 批次简报 + 20:30 晚报：LLM 将多帖同事件合并为一个事件条目（Top10 表 + Top5 详情块）；LLM 不可用自动降级逐帖（标注原因）；冒烟全过，**首验 = 今日 20:30** |
+| 事件维度简报（批次+晚报） | ✅ 完成（08-27） | **15:00 批次简报** + 20:30 晚报：LLM 将多帖同事件合并为一个事件条目（Top10 表 + Top5 详情块；08-27 #29）；LLM 不可用自动降级逐帖（标注原因） |
 | 邮件推送 | ✅ 完成 | 163 授权码 → jinyapp@163.com；飞书 disabled（`push.yaml` feishu.enabled=false） |
 | vLLM（Qwen3.8-27B-NVFP4 本地） | ✅ 运行 | `http://localhost:8000/v1`，`ensure_vllm()` 自动唤醒，运维见 `vllm-ops` skill |
+| 自动健康监控/告警（#4） | ✅ 完成（08-28 上线，运维笔记#40；08-31 去重 A+B 优化 #45） | `pipeline/health_check.py`：每 30 分钟（计划任务 `ai-sentiment-health`）；检项：积压/锁残留/vLLM 探活/三平台采集新鲜度/xhs 会话过期/run_log 尾部（批次失败 `failures=wb,xhs` + 近 14h 无 push/brief → 邮件推送停摆）；**去重 A+B = 稳定指纹 `_fingerprint()`（动态数值抹平为占位符）+ 按类别窗口（xhs 会话/登录 12h、常规 3h）**（state 表 `health_last_alerts` 指纹→首次发现 ts，窗口内不重发）+ 恢复通知（`__RECOVERY__`，3h 窗口内不重发）；告警/恢复邮件走 `notify.py` 163 SMTP |
 
 > （历史）08-25 全链路完成状态（TrendRadar 部署/三平台首采/326 帖分析/关键词 7→14 词扩展等）详见 `docs/方案-舆情监测简报系统.md` 与运维笔记#12–26。
 
@@ -36,9 +37,9 @@
 > 2. ① 今晨 07:00 晨报：`docker logs trendradar --since 3h`（窗口内应见「邮件发送成功」或「跳过通知（0 命中，预期）」）。
 > 3. ② 昨日 15:00 批次：`logs/inc_15_*.log` + `reports/{昨日}-15点批次-简报.md` + 邮件；③ 昨日 20:30 晚报：`logs/daily_*.log` 尾部 `=== 结束 ===` + `reports/{日期}-舆情晚报.md` + 邮件。
 > 4. ④ 今日 03:00 全量（`logs/full_*.log` + 全量简报）；⑤ `run_log` 最新行（DB 查询，见速查）+ `logs/.crawl.lock` 残留检查（有残留且无进程：按 mtime TTL 8h 判 stale，stale 删之；`--ingest-only` 不建锁）。
-> 5. ⑥ xhs 会话新鲜度（寿命 ~24–25h，过期需人工扫码 120s 窗口）。
-> 6. 异常按运维笔记#27 排查（xhs 461 / 锁 / 扫码过期 / 461 只打评论端点）。
-> 7. **降频后任务表（08-27/28 两轮后）**：full(03:00) / inc-15(15:00) / evening(20:30) 活跃；inc-10/16/22 禁用。
+> 5. ⑥ xhs 会话新鲜度——`health_check.py` 已自动按 `xhs_user_data_dir` mtime（≈最近扫码时间，寿命 ~24–25h）告警：>21h 即将过期、>23h 已过期；**过期/风控后换号 = 改名旧 profile + 用户扫码 120s 窗口**（dy 08-28 11:46 已换；xhs 08-28 12:49 换号、**08-31 10:01 重登 pong=True 冒烟通过**，下次到期约 09-01 10:00）。
+> 6. 异常按运维笔记#27 排查（xhs 461/216 / 锁 / 扫码过期；216 比 461 更重、拦 search+comment，461 只打评论端点）。
+> 7. **降频后任务表（08-27/28 两轮后）**：full(03:00) / inc-15(15:00) / evening(20:30) / weekly(周一 09:00) 活跃 + **backlog（每 30 分钟，08-28 06:00 上线）**；inc-10/16/22 禁用。
 
 > **2026-08-27 12:18 巡检（双层首日，全绿）**：① 07:00 TrendRadar 晨报 ✅（容器 Up 37h，07:00:21「邮件发送成功 [当前榜单] -> jinyapp@163.com」，热榜 1 条；其后 */30 运行 0 命中→跳过推送，预期）。② run_log 时间线：00:22 report(42) → 05:10 全量(43，手动补爬；xhs 属地搜索 05:10→10:26 跑了 5.4h，**10:26:55 461 RetryError 崩**，部分结果已入库) → 11:13 二次全量(49；hot_refresh dy+230 帖/wb+1161/xhs+16) → 12:17 xhs ingest-only 抢救(55，+1)。③ xhs：11:20:28 用户重新扫码（08-26 会话已死：461 风控 + ~24h 寿命），11:20:33 search 正常、**评论端点 461 至 ~16:00**；r2 的 20 帖 JSONL 经 `--ingest-only` 抢救 +1（19 帖已在库=证明 05:10 跑已入库）。④ 删陈旧锁（pwsh 手动建 pid=0，不删 16:00 批次会被误跳过）。⑤ DB：posts 2767（wb 1803/dy 724/xhs 240）/ comments 22302 / analyses 1181 / warnings 1066；vLLM 健康；无残留 MediaCrawler 进程。⑥ 窗口内 xhs 81 帖（多为旧热帖，xhs 日常量本稀疏 ~14 帖/天）。**后续自动**：16:00 inc-16（xhs 评论 461 风险、search OK；xhs 段失败不影响 wb/dy，22:00 自愈）→ 20:30 晚报 → 22:00 inc-22 → 08-28 03:00 首个定时全量。**决策（08-27 12:35 用户确认）**：作废 00:22 版、不发送；20:30 自动晚报（覆盖同窗口 + 16:00 批次数据）为正式版本，批次简报即时推送增量——16:00–20:30 窗口内无需人工干预。
 
@@ -60,6 +61,16 @@
 > **【已执行】2026-08-28 第二轮降频（用户确认）：增量 3 批 → 15:00 单批**：`WINDOW_HOURS` 加 `"15": 12`（窗口 = [今日03:00, 今日15:00)，恰好接在 03:00 全量之后，不重叠）；`crawl_incremental.py --batch` 选项 `[10,16,22]` → `[15,10,16,22]`（15 为当前启用，10/16/22 保留兼容）；新建 `run_inc_15.ps1`（UTF-8 BOM）；注册 `ai-sentiment-inc-15`（15:00，Ready）+ **禁用 inc-16 / inc-22**（State=Disabled）；`setup_scheduled_tasks.ps1` 改为仅 full + inc-15 两个活跃注册（16/22 段整体注释，重跑不会复活）。**任务现状：full(03:00) / inc-15(15:00) / evening(20:30) 三个活跃；inc-10/16/22 全禁用。** 负载 ≈ 03:00 全量 318 + 15:00 增量 ~132 ≈ **~450 次/天**、2 个采集窗口。窗口含义：15:00 增量不搜属地词（只搜主题词 44 词×3 平台 + 属地/热度剪枝），属地词（含 太原/太原市，109 词表）只在 03:00 全量搜索。
 
 > **【待办】2026-08-27 22:4x 新问题：爬虫登录验证 + 账号安全（建议新会话执行）**：用户提出 ① 现在登录要每天扫码（尤其 xhs 会话 ~24-25h 寿命、过期需重扫），问能否改「账号密码登录」实现免扫码、更高自动化；② 用私人账号爬微博/抖音/小红书会被封吗、有无对策。**方向**：当前爬取用 MediaCrawler（`vendor/MediaCrawler`），登录态靠浏览器 profile 持久化 + 定期人工扫码（xhs 尤甚）；已遇到 461 CAPTCHA 风控（可只打评论端点、冷却 ≥2-4h）；RESUME 关键提醒已写「务必用小号、控制频率」。新会话路径：读本条目 + `docs/运维笔记.md`（#25 xhs 登录过期、#26 461 风控、#27 巡检、#33 降频）+ `vendor/MediaCrawler` 登录相关代码（`crawl_common.py` 登录态校验、各平台 login/扫码流程）→ web 调研三平台登录自动化与封禁策略 → 出方案（可能的选项：账号密码登录可行性/风险、cookie 持久化+定时保活、小号+控频+代理、账号分级、失败降级等），是否写代码另议。
+
+> **2026-08-28 06:1x 积压清零 + 30 分钟情感分析补跑任务（用户三项建议落地，详见运维笔记 #36）**：① **analyze.py 重写**（三模式 new/backlog/window、失败台账 `analyze_failures`、并发 workers、轮内 JSON 重试、`logs/.analyze.lock` 独占锁 TTL 6h）；批次流只分析新爬帖（`crawl_full/crawl_incremental` → `--mode new --window-hours 6 --limit 0 --max-run 500`），20:30 晚报用 `--mode window`。② **存量积压（2619 帖 / 31% 覆盖）05:11 用户手动补跑 → 05:47:50 全部分析完**（analyzed=2616 failed=3）；05:59 新 30 分钟任务首轮接住这 3 条失败帖并全部成功（新代码重试生效）。③ **新注册 `ai-sentiment-backlog`**（每 30 分钟、`run_backlog.ps1` → `--mode backlog --max-run 400 --workers 6`、`MultipleInstances=IgnoreNew`、限时 1h、滚动日志 `logs/backlog_digest.log` >5MB 转 .old）；PS 5.1 触发器教训：Daily 参数集无重复参数 → `New-CimInstance -ClassName MSFT_TaskRepetitionPattern -Namespace Root/Microsoft/Windows/TaskScheduler -Property @{Interval='PT30M'} -ClientOnly`（漏 -Namespace → 0x80041010 无效类；参数是 -ClassName 非 -CimClassName），schtasks 验证 Repeat Every 30 min / Until None / Stop If Still Running Disabled。④ **08-28 03:00 首个定时全量进行中**（03:00 起 3h+，wb qrcode 段）。⑤ DB（06:0x）：posts 3829 / analyses 3800 / **pending 29（全 dy = 03:00 全量新入库，06:30 轮次接住）** / analyze_failures 0 / 隔离 0。⑥ **工具教训**：edit 工具会剥掉 .ps1 的 BOM（每次编辑后必查首 3 字节 239,187,191，缺则 `Set-Content -Encoding utf8` 重加）；`.venv\Scripts\python.exe` 派生 uv-python 子进程 = 正常 shim 重执行，不是重复进程（勿误杀）。
+>
+> **【已执行】2026-08-28 11:4x 抖音换号 + 批次A 四项落地（用户要求换 dy/xhs 账号；dy 已换完，xhs 待风控冷却）**：
+> ① **抖音账号已换**——旧 profile 改名 `dy_user_data_dir_old_20260828_103213`，新 profile `dy_user_data_dir` 于 11:46:26 用户扫码成功（MediaCrawler `main.py --platform dy --lt qrcode`，**平台标志是 `dy` 不是 `douyin`**）；验证 = 搜「太原」出 28 条真实 aweme（非空 aweme_list、无风控拦截），`collect_social.py --ingest-only --platforms dy` 入库 **11 新帖 + 150 新评论**（按 ID 去重）。
+> ② **批次A 四项全部完成**：A1 `crawl_incremental.py` `--themes` 过滤改按 `id`/`theme_id`/`name` 三键匹配（原只匹配 id 类键，themes.yaml 实际键是 `name`，导致过滤永远空）；A2 `crawl_common.build_batch_brief` 新增 `_pf_risk_marker()`（内联扫描 `logs/{pf}_crawl.log` 末段 `===== crawl {pf} =====` 后的风险标记 `_BRIEF_RISK_MARKERS=("461","blocked","captcha","登录已过期","datafetcherror")`），rc 行命中时显示 `⚠️ 风控/登录标记：{marker}（退出码 N）`——因循环导入约束（collect_social 反向 import crawl_common，crawl_common 不能 import collect_social），故内联而非复用 `last_risk_marker`；A3 删陈旧 `logs/.crawl.lock`（03:00 跑 pid=51696、无心跳、08:53 死、7.58h 陈旧）；A4 `health_check.py` 新增 xhs 会话过期告警——`_xhs_profile_age_h()` 读 `xhs_user_data_dir` mtime（≈最近一次有效扫码时间），`_xhs_session_expiring()` 在 >23h（已过期）或 >21h（2h 内将过期）时返回告警串，接入 `run()` alerts（`XHS_SESSION_LIFE_H=23.0`/`XHS_EXPIRE_MARGIN_H=2.0`）。
+> ③ **xhs 账号待换（风控冷却后）**——当前 `xhs_user_data_dir` mtime 08-27 18:51:09，会话寿命 ~24h → **预计 08-28 18:51 过期**；且当前处于 **CAPTCHA 216 风控**（比 461 更重，client.py L158 只匹配 471/461 不匹配 216，但 216 以 DataFetchError 表面化，`_RISK_MARKERS` 的 `datafetcherror` 可捕获）。换号步骤与 dy 相同：等 461/216 风控冷却 1–2h → 改名 `xhs_user_data_dir` → `xhs_user_data_dir_old_{ts}` → `main.py --platform xhs --lt qrcode` 用户扫新号 QR → 搜词验证。
+> ④ **08-28 03:00 全量不完整**：wb 段 03:00→08:53 跑死后死（部分入库）、xhs/dy 段该次未跑、**无简报发出**；11:46 手动 dy 爬取部分补了缺口（11 帖/150 评论已入库）。
+> ⑤ **15:00 inc-15 预期**：wb/dy 换号后应正常、xhs 仍被 216 风控/临近过期（简报 rc 行将带 `⚠️ 风控/登录标记`）。
+> **批次B（A 之后做）**：xhs ping_search 保活 + 定时保活任务 + 修 subprocess timeout kill-parent bug（用户四方向之 (b) cookie 持久化+保活为主修）。
 >
 > **2026-08-25：恢复清单全部完成 ✅。** 系统进入日常运行态：每日 07:00 TrendRadar 晨报 + 20:30 计划任务自动跑「采集→分析→聚类→晚报推送」，无需人工干预（偶发滑块验证码除外）。
 > 下次「继续执行」时：先读本文件，再确认 ① 今晨 07:00 晨报是否正常（`docker logs trendradar --since 3h`）② 昨晚 20:30 计划任务是否跑完（查 `logs/*_crawl.log` + `reports/` 最新文件 + 邮件是否收到），异常则按运维笔记排查。
@@ -94,25 +105,27 @@ cd E:\workspace\ai-sentiment\vendor\TrendRadar\docker; docker compose up -d
 # 流水线（务必用项目 venv）
 cd E:\workspace\ai-sentiment
 .venv\Scripts\python.exe pipeline\collect_social.py [--platforms wb] [--ingest-only]   # 采集或仅入库（不取锁、幂等）
-.venv\Scripts\python.exe pipeline\analyze.py [--limit 500]
+.venv\Scripts\python.exe pipeline\analyze.py --mode new|backlog|window [--window-start "YYYY-MM-DD HH:MM:SS"] [--window-hours 6] [--limit 0] [--max-run 500] [--workers 6]
+.venv\Scripts\python.exe pipeline\analyze.py --show-failed    # 查被隔离帖（JSON 连续 3 败，台账 analyze_failures）
 .venv\Scripts\python.exe pipeline\events.py [--days 7] [--limit 300] [--window-start "YYYY-MM-DD HH:MM:SS"]
 .venv\Scripts\python.exe pipeline\report.py [--date 2026-08-24]
 .venv\Scripts\python.exe pipeline\notify.py --test
+.venv\Scripts\python.exe pipeline\status.py [--json]   # 实时状态快照（在跑什么/三平台新鲜度/风控冷却/积压/最近run_log），GUI 实时面板的数据源，见运维笔记#43
 
 # 双层入口（自取互斥锁 logs\.crawl.lock，TTL=mtime 8h；计划任务已跑时勿手动重跑）
 .venv\Scripts\python.exe crawl_full.py
-.venv\Scripts\python.exe crawl_incremental.py --batch 16    # 10/16/22
+.venv\Scripts\python.exe crawl_incremental.py --batch 15    # 当前启用；10/16/22 已禁用
 
 # 计划任务巡检
 Get-ScheduledTask | Where-Object {$_.TaskName -like 'ai-sentiment*'} | Select TaskName,State,NextRunTime
-schtasks /Query /TN ai-sentiment-inc-16 /XML                # 注册/改动后必做：动作参数逐字节验证
+schtasks /Query /TN ai-sentiment-inc-15 /XML                # 注册/改动后必做：动作参数逐字节验证
 
 # vLLM（WSL Ubuntu-22.04 systemd，冷启动 2–5 分钟）
 Invoke-RestMethod http://localhost:8000/v1/models
 wsl.exe -d Ubuntu-22.04 -u root -- systemctl start vllm
 ```
 
-## 关键提醒（细节见运维笔记，08-27 起重点 #27）
+## 关键提醒（细节见运维笔记，08-27 起重点 #27，08-28 #37/#38/#40，08-29 #41，08-30 #44，08-31 #45）
 
 - `pipeline/llm.py` 用 **requests** 调 vLLM，**不要**换回 openai SDK（httpx2 经 WSL2 中继会 502）
 - LLM 请求必须带 `chat_template_kwargs.enable_thinking=false`
@@ -121,8 +134,14 @@ wsl.exe -d Ubuntu-22.04 -u root -- systemctl start vllm
 - 全国热榜命中「太原」少属正常；太原本地内容主力靠社媒关键词采集
 - 凭据文件已入 `.gitignore`；社媒采集务必用小号、控制频率
 - Hindsight 云端记忆当前 401 不可用，知识沉淀一律写 `docs/`
-- **双层爬取（08-27/28 两轮降频后）**：03:00 全量 + **15:00 增量**（inc-10/16/22 已禁用；各出批次简报+邮件），20:30 纯晚报（不采集）；入口取互斥锁 `logs\.crawl.lock`（**TTL = 文件 mtime 8h**，stale 自动覆盖、fresh exit 3），`--ingest-only` 不取锁；`themes.yaml` T3 只在全量跑、heat_min=2000、单帖评论≤5；增量批窗口 `"15": 12h`（[今日03:00, 15:00)）
+- **双层爬取（08-27/28 两轮降频后）**：03:00 全量 + **15:00 增量**（inc-10/16/22 已禁用；各出批次简报+邮件），20:30 纯晚报（不采集）；入口取互斥锁 `logs\.crawl.lock`（**TTL = 文件 mtime 8h + 60s 心跳续期**（内容含 `last_hb=`），stale 自动覆盖、fresh exit 3；**爬取段完成即 release，analyze/简报不占锁**——08-28 P0-3，见运维笔记#37），`--ingest-only` 不取锁；`themes.yaml` T3 只在全量跑、heat_min=2000、单帖评论≤5；增量批窗口 `"15": 12h`（[今日03:00, 15:00)）
 - **xhs**：会话寿命 ~24–25h，过期需人工重新扫码（120s 窗口）；461 CAPTCHA 是风控（**可只打评论端点**，search/detail 不受影响），触发后冷却 ≥2–4h 且只补未完成词，勿短时多次运行
 - **JSONL**：`data\social_raw\{xhs,weibo,douyin}\jsonl\*_{日期}.jsonl`，ingest **不删除/不轮转**，重跑 `--ingest-only` 幂等安全；进程崩于 ingest 前时用它抢救入库
 - **DB**：posts 表主键列是 `id`（`平台:note_id` 复合，如 `xhs:68c5362a...`），**不是 `note_id`**；SQLite `datetime('now')` 是 UTC，窗口统计一律用 localtime
-- **pwsh 5.1**：.ps1 一律 UTF-8 带 BOM；`python -c` 含 SQL `*`/多行会被参数绑定截断 → 写临时 .py 再跑（用完即删）
+- **pwsh 5.1**：.ps1 一律 UTF-8 带 BOM；`python -c` 含 SQL `*`/多行会被参数绑定截断 → 写临时 .py 再跑（用完即删）；**edit 工具会剥掉 .ps1 的 BOM**（每次编辑后必查首 3 字节 239,187,191，缺则 `Set-Content -Encoding utf8 -NoNewline` 重加）；永久 30 分钟重复触发 = `New-ScheduledTaskTrigger -Daily -At 00:00` + `$trigger.Repetition = New-CimInstance -ClassName MSFT_TaskRepetitionPattern -Namespace Root/Microsoft/Windows/TaskScheduler -Property @{Interval='PT30M'} -ClientOnly`（Daily 参数集无 -Repetition* 参数）
+- **analyze.py（08-28 重写）**：独占锁 `logs/.analyze.lock` TTL 6h（仅 backlog 模式取锁：stale 覆盖、fresh exit 3）；失败台账 `analyze_failures`（JSON 连续 3 败→隔离，`--show-failed` 查、`--retry-failed` 重放）；并发重复分析安全（`post_id` 主键 + `INSERT OR REPLACE`）；批次流只分析新爬帖（`--mode new --window-hours 6`）、20:30 用 `--mode window`（published_at 窗口）、积压由 `ai-sentiment-backlog` 30 分钟任务兜底（`logs/backlog_digest.log`）
+- **health_check.py（08-28 待做事项 #4，运维笔记#40；08-31 去重 A+B 优化 #45）**：每 30 分钟（`ai-sentiment-health` 计划任务）；`--quiet --send` 走 `notify.py` 163 SMTP；**去重 = 稳定指纹 `_fingerprint()`（动态数值抹平）+ 按类别窗口（xhs 会话/登录 12h、常规 3h）**（state 表 `health_last_alerts` 指纹→首次发现 ts，窗口内不重发）+ 恢复通知（`__RECOVERY__`，3h 窗口内不重发，指纹清空便于复发立即重发）；`--reset-dedup` 手动清去重窗口；检项：积压/锁/vLLM/三平台采集新鲜度/xhs 会话/run_log 尾部（批次失败 `failures=wb,xhs` + 近 14h 无 push/brief → 邮件推送停摆）；锁带心跳续期（正常在跑）仅摘要展示、不落告警（2026-08-28 P0-3）
+- **实时状态（08-28，运维笔记#43）**：`pipeline/status.py` 是项目级文件，任何会话都能跑 `python pipeline/status.py`（人类可读）或 `--json`（喂 GUI 面板）；GUI 的 dsh-ui 实时面板**绑定当前会话**，换新会话需 agent 重跑 status.py 重渲染（对用户说「看实时状态/刷新面板」即此）
+- **结构优化（2026-08-29，已落地）**：① 词库**运行时真源** = `config/word_libs/` 5 个 txt（`keyword_utils.py` 解析，勿删/改名）；过时设计稿与未接线 `keyword_library.json` 归档 `docs/archive/`（详见该目录 README.md）；② 健康任务注册脚本移到 `scripts\_register_health.py`（已纳入 git）；③ vendor 补 `.gitmodules`（MediaCrawler=NanmiCoder/MediaCrawler、TrendRadar=sansan0/TrendRadar，pin 即各自上游 HEAD），换机后 `git submodule update --init --recursive` 恢复
+
+> **2026-08-31 xhs 会话过期→重登 + 健康告警去重 A+B 优化（详见运维笔记#45）**：① xhs 会话 08-29 16:58 起 pong=False（08-29/30/31 多次 120s 扫码超时，断供 3 天）；08-31 10:01 `collect_social.py --platforms xhs --keywords 太原`（须用项目 venv `.venv\Scripts\python.exe`）冒烟 **pong=True、搜索「太原」真实数据、无 461/216** → 登录态恢复，下次到期约 09-01 10:00。② 用户反馈"告警每 3 小时一封垃圾邮件"根因 = `health_check.py` 去重指纹含动态数值（`最近扫码 {age:.0f}h 前` 每小时变、批次失败 `{TS}` 每次变）→ 3h 去重窗口失效。已修：A `_fingerprint()` 稳定指纹（动态值抹平为占位符）+ B `XHS_ALERT_DEDUP_HOURS=12.0`（xhs 会话/登录类长窗口，常规仍 3h）；`py_compile` + `scripts/verify_health_dedup.py` ALL PASS。效果：xhs 单独断供 ≈ **2–4 封/天**（修复前 ~24 封/天）。

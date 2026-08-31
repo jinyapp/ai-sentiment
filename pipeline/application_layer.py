@@ -31,8 +31,15 @@ import sqlite3
 import sys
 from typing import Dict, List, Optional, Tuple
 
-# 确保项目根目录在路径中（与 weekly_review.py / comment_collector.py 一致）
+# 确保项目根目录在路径中（与 weekly_review.py 一致）
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+# 计划任务 GBK(cp936) 控制台守卫（运维笔记 #23）：不可编码字符降级为 ?
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except (AttributeError, ValueError):
+        pass
 
 from pipeline.db import get_db, log_run, now_iso  # noqa: E402
 from pipeline.keyword_utils import load_wordlib  # noqa: E402

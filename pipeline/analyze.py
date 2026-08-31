@@ -1,22 +1,49 @@
 """舆情分析流水线：对未分析帖子逐条调用本地 vLLM，输出情感/主题/风险/观点。
 
-用法:
-  python pipeline/analyze.py [--limit 60]
+模式拆分（2026-08-28 建议②：积压消化与批次流程解耦，见 运维笔记 #36）:
+  --mode new      批次模式：只分析 collected_at >= now --window-hours 的未分析帖
+                  （默认 6h 窗口覆盖一批采集时长；调用方 crawl_full / crawl_incremental）。
+  --mode window   晚报安全网：只分析 published_at >= --window-start 的未分析帖
+                  （晚报窗口 [前一日 00:00, now]；调用方 run_daily.ps1，与 events.py 同窗）。
+  --mode backlog  积压消化（默认）：独立计划任务 ai-sentiment-backlog 每 30 分钟跑一次
+                  （--max-run 400 --workers 6），消化全部未分析帖。
+                  独占 logs\.analyze.lock 互斥锁（TTL 6h；上一轮未结束则本轮直接跳过）。
 
-结果写入 analyses 表；重复运行只处理新增帖子。
+失败台账 / 断点续跑（建议③）:
+  逐帖 commit → 进程中途挂掉，下一轮天然续跑（DB 即检查点，无需额外 checkpoint）。
+  失败帖记入 analyze_failures 表：
+    - JSON 解析失败（确定性）→ attempts+1，连续 >=3 次判「隔离」（不再进待分析集，
+      不再重复烧 GPU）；
+    - LLM/环境类失败（vLLM 挂/超时/5xx）→ attempts 清零，下一轮照旧重试；
+    - 分析成功 → 同事务删除该帖记录。
+  `--show-failed` 查看台账（不跑 LLM、不取锁）；`--retry-failed` 把隔离帖也强制纳入本轮。
+
+用法:
+  python pipeline/analyze.py --mode backlog --limit 0 --max-run 400 --workers 6
+  python pipeline/analyze.py --mode new --window-hours 6
+  python pipeline/analyze.py --mode window --window-start "2026-08-27 00:00:00"
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gbk_guard  # noqa: F401  (计划任务 GBK 控制台守卫)
 from db import get_conn, log_run, now_iso  # noqa: E402
 import llm  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+LOCK_FILE = ROOT / "logs" / ".analyze.lock"
+LOCK_STALE_HOURS = 6.0      # 400 帖/轮最多 ~1h；TTL 仅防崩溃残留（无心跳，见 运维笔记 #36）
+MAX_JSON_ATTEMPTS = 3       # JSON 解析连续失败 >= 此次数 → 隔离（--show-failed 查看）
 
 SYSTEM_PROMPT = (
     "你是资深舆情分析师。给定一条社交媒体帖子及其热门评论，请输出 JSON 分析。"
@@ -42,6 +69,12 @@ USER_TEMPLATE = """平台: {platform}    采集关键词（仅搜索词，不代
   "points": ["最多3条代表性网友观点，每条20字以内"]
 }}"""
 
+# JSON 解析失败时轮内重试的追加指令（模型偶发套话/代码块包裹，降温到 0 再试一次）
+RETRY_SUFFIX = (
+    "\n\n注意：你上一次的输出无法解析为 JSON。请严格只输出一个 JSON 对象，"
+    "不要任何解释、前缀、后缀或代码块围栏。"
+)
+
 
 def _extract_json(text: str) -> dict | None:
     text = text.strip()
@@ -55,22 +88,46 @@ def _extract_json(text: str) -> dict | None:
         return None
 
 
-def fetch_unanalyzed(conn, limit: int | None = None) -> list:
+def fetch_unanalyzed(conn, limit: int | None = None, mode: str = "backlog",
+                      window_hours: float = 6.0, window_start: str | None = None,
+                      include_quarantined: bool = False) -> list:
     """待分析帖子（热度优先）。
 
     limit <= 0 / None 时不限制条数（不加 LIMIT 子句）。修复事故：此前把
     --limit 0 直接拼成 LIMIT 0 → 返回 0 行 → crawl_full / crawl_incremental /
     run_daily 的 `analyze.py --limit 0`（本意"不限条数"）全部静默分析 0 条，
     08-27 起积压 2648 帖未分析（见 run_log 连续 3 次 "no pending posts"）。
+
+    mode:
+      new      只取 collected_at >= now - window_hours（本批新帖；入库统一
+               now_iso() 的 "YYYY-MM-DDTHH:MM:SS" 格式，字符串比较安全）。
+      window   只取 published_at >= window_start（调用方传 "YYYY-MM-DD HH:MM:SS"，
+               与 posts.published_at 存储格式一致）。
+      backlog  无时间过滤（消化全部未分析）。
+    已隔离帖（analyze_failures.attempts >= MAX_JSON_ATTEMPTS）默认排除；
+    include_quarantined=True（--retry-failed）时强制纳入。
     """
     sql = (
         """SELECT p.* FROM posts p
            LEFT JOIN analyses a ON a.post_id = p.id
-           WHERE a.post_id IS NULL AND length(coalesce(p.content,'')) > 0
-           ORDER BY (p.liked_count + p.comment_count + p.share_count) DESC""")
+           LEFT JOIN analyze_failures f ON f.post_id = p.id
+           WHERE a.post_id IS NULL AND length(coalesce(p.content,'')) > 0""")
+    params: list = []
+    if not include_quarantined:
+        sql += f" AND (f.post_id IS NULL OR f.attempts < {int(MAX_JSON_ATTEMPTS)})"
+    if mode == "new":
+        since = (datetime.now() - timedelta(hours=float(window_hours))).isoformat(timespec="seconds")
+        sql += " AND p.collected_at >= ?"
+        params.append(since)
+    elif mode == "window":
+        if not window_start:
+            raise SystemExit("[analyze] --mode window 需要 --window-start 'YYYY-MM-DD HH:MM:SS'")
+        sql += " AND p.published_at >= ?"
+        params.append(window_start)
+    sql += " ORDER BY (p.liked_count + p.comment_count + p.share_count) DESC"
     if limit and limit > 0:
-        return conn.execute(sql + " LIMIT ?", (limit,)).fetchall()
-    return conn.execute(sql).fetchall()
+        return conn.execute(sql + " LIMIT ?", params + [limit]).fetchall()
+    return conn.execute(sql, params).fetchall()
 
 
 def top_comments(conn, post_id: str, n: int = 8) -> list:
@@ -80,7 +137,11 @@ def top_comments(conn, post_id: str, n: int = 8) -> list:
            ORDER BY liked_count DESC LIMIT ?""", (post_id, n)).fetchall()
 
 
-def analyze_post(conn, post) -> bool:
+def analyze_post(conn, post) -> tuple[bool, str]:
+    """返回 (ok, err)；err ∈ {"", "json:...", "llm:...", "exc:..."}。
+
+    逐帖 commit = 断点续跑检查点；成功时同事务删除该帖的失败台账记录。
+    """
     cms = top_comments(conn, post["id"])
     comment_block = "\n".join(
         f"{i}. {c['content'][:120]} (赞{c['liked_count']})" for i, c in enumerate(cms, 1)
@@ -95,11 +156,22 @@ def analyze_post(conn, post) -> bool:
         ], temperature=0.2, max_tokens=1000)
     except Exception as e:
         print(f"[analyze] {post['id']} LLM 调用失败: {e}")
-        return False
+        return False, f"llm:{e}"[:500]
     data = _extract_json(raw)
     if not data:
-        print(f"[analyze] {post['id']} JSON 解析失败: {raw[:120]}")
-        return False
+        # 轮内重试：追加严格 JSON 指令再试一次（确定性失败也最多只多烧 1 次调用）
+        try:
+            raw2 = llm.chat([
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user_msg + RETRY_SUFFIX},
+            ], temperature=0.0, max_tokens=1000)
+            data = _extract_json(raw2)
+        except Exception as e:
+            print(f"[analyze] {post['id']} JSON 重试时 LLM 调用失败: {e}")
+            return False, f"llm:{e}"[:500]
+    if not data:
+        print(f"[analyze] {post['id']} JSON 解析失败（含轮内重试）: {raw[:120]}")
+        return False, f"json:{raw[:200]}"
     conn.execute(
         """INSERT OR REPLACE INTO analyses(post_id, sentiment, emotions, topic, risk, summary, points, analyzed_at)
            VALUES (?,?,?,?,?,?,?,?)""",
@@ -111,41 +183,190 @@ def analyze_post(conn, post) -> bool:
          json.dumps(data.get("points", []), ensure_ascii=False),
          now_iso()),
     )
+    conn.execute("DELETE FROM analyze_failures WHERE post_id = ?", (post["id"],))
     conn.commit()
-    return True
+    return True, ""
+
+
+def _analyze_worker(post) -> tuple[bool, str]:
+    """单帖分析 worker：自建独立连接（SQLite 连接不可跨线程共享）。
+
+    并发时主线程连接只用于取待分析清单/记失败台账/写 run_log；每帖的读评论/
+    写分析在各自线程连接内完成（WAL + busy_timeout 已启用，写串行化安全）。
+    """
+    conn = get_conn()
+    try:
+        return analyze_post(conn, post)
+    except Exception as e:
+        return False, f"exc:{e}"
+    finally:
+        conn.close()
+
+
+def _record_failure(conn, post_id: str, err: str) -> None:
+    """失败台账：json 类累计次数（>=MAX_JSON_ATTEMPTS 即隔离）；
+    llm/exc 环境类清零（vLLM 故障不应惩罚帖子，下一轮照旧重试）。"""
+    if err.startswith("json:"):
+        sql = (
+            """INSERT INTO analyze_failures(post_id, attempts, last_error, last_attempt_at)
+               VALUES (?,?,?,?)
+               ON CONFLICT(post_id) DO UPDATE SET
+                 attempts = attempts + 1,
+                 last_error = excluded.last_error,
+                 last_attempt_at = excluded.last_attempt_at""")
+    else:
+        sql = (
+            """INSERT INTO analyze_failures(post_id, attempts, last_error, last_attempt_at)
+               VALUES (?,?,?,?)
+               ON CONFLICT(post_id) DO UPDATE SET
+                 attempts = 0,
+                 last_error = excluded.last_error,
+                 last_attempt_at = excluded.last_attempt_at""")
+    conn.execute(sql, (post_id, err[:500], now_iso()))
+    conn.commit()
+
+
+def show_failed(conn) -> int:
+    """只列失败台账（不跑 LLM、不取锁）：隔离帖详情 + 普通失败计数。"""
+    rows = conn.execute(
+        """SELECT f.post_id, p.platform, p.published_at,
+                  (p.liked_count + p.comment_count + p.share_count) AS heat,
+                  f.attempts, f.last_error, f.last_attempt_at
+           FROM analyze_failures f LEFT JOIN posts p ON p.id = f.post_id
+           WHERE f.attempts >= ? ORDER BY f.attempts DESC, heat DESC""",
+        (MAX_JSON_ATTEMPTS,)).fetchall()
+    total = conn.execute("SELECT count(*) FROM analyze_failures").fetchone()[0]
+    print(f"[show-failed] 台账共 {total} 条，其中隔离（attempts>={MAX_JSON_ATTEMPTS}）{len(rows)} 条：")
+    for r in rows:
+        heat = r["heat"] if r["heat"] is not None else 0
+        print(f"  {r['post_id']} ({r['platform']} 热度{heat} 失败{r['attempts']}次 "
+              f"last={r['last_attempt_at']}) err={str(r['last_error'])[:80]}")
+    if not rows:
+        print("  （无隔离帖）")
+    log_run(conn, "analyze", f"show-failed quarantined={len(rows)} total={total}")
+    return 0
+
+
+def _acquire_lock() -> None:
+    """backlog 模式互斥锁：同 crawl 锁同款（mtime TTL，无心跳——单轮远短于 TTL）。
+    锁未过期 → exit 3（与 crawl 锁约定一致，调用方按非零退出处理即可）。"""
+    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    if LOCK_FILE.exists():
+        try:
+            age_h = (time.time() - LOCK_FILE.stat().st_mtime) / 3600.0
+        except OSError:
+            age_h = 0.0
+        if age_h < LOCK_STALE_HOURS:
+            sys.stderr.write(
+                f"[lock] 已有积压消化在运行（.analyze.lock {age_h:.1f}h 前写入），本次跳过。\n")
+            sys.exit(3)
+        print(f"[lock] .analyze.lock 已 {age_h:.1f}h（> {LOCK_STALE_HOURS:g}h），"
+              f"视为崩溃残留并覆盖")
+    LOCK_FILE.write_text(
+        f"pid={os.getpid()} label=analyze-backlog "
+        f"started={datetime.now():%Y-%m-%d %H:%M:%S}\n",
+        encoding="utf-8")
+
+
+def _release_lock() -> None:
+    try:
+        LOCK_FILE.unlink()
+    except OSError:
+        pass  # 已被覆盖/手工删除：幂等，不报错
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(
+        description="舆情情感分析（vLLM）：模式 new=本批新帖 / window=晚报窗口 / backlog=积压消化")
+    ap.add_argument("--mode", choices=["new", "backlog", "window"], default="backlog",
+                    help="new=仅本批新帖（--window-hours 窗，批次调用）/ "
+                         "window=仅 published_at>=--window-start（晚报安全网）/ "
+                         "backlog=积压消化（默认，独立后台任务，持 .analyze.lock）")
+    ap.add_argument("--window-hours", type=float, default=6.0,
+                    help="--mode new 的采集窗（小时）：只分析 collected_at >= now-Nh 的未分析帖")
+    ap.add_argument("--window-start", type=str, default=None,
+                    help="--mode window 的窗口起点 'YYYY-MM-DD HH:MM:SS'（按 published_at）")
     ap.add_argument("--limit", type=int, default=60,
                     help="本次最多分析帖子数（热度优先）；0=不限条数（受 --max-run 兜底）")
     ap.add_argument("--max-run", type=int, default=500,
-                    help="--limit 0（不限条数）时的单次运行上限：防止无人值守单轮跑数小时"
-                         "（2026-08-28 起积压 2600+ 帖，缺此上限单轮可达 ~10h）；"
+                    help="--limit 0（不限条数）时的单次运行上限：防止无人值守单轮跑数小时；"
                          "默认 500，按需调大/调小")
+    ap.add_argument("--workers", type=int, default=4,
+                    help="并发 worker 数（本地 vLLM 支持并发批处理；默认 4，可 6~8）")
+    ap.add_argument("--retry-failed", action="store_true",
+                    help="把已隔离（JSON 连续解析失败 >=3 次）的帖子也强制纳入本轮；成功即移出台账")
+    ap.add_argument("--show-failed", action="store_true",
+                    help="只列出失败台账（不跑 LLM、不取锁）")
     args = ap.parse_args()
 
     effective = args.limit if args.limit and args.limit > 0 else args.max_run
+    workers = max(1, args.workers)
     conn = get_conn()
-    posts = fetch_unanalyzed(conn, effective)
-    if not posts:
-        print("[analyze] 没有待分析帖子")
-        log_run(conn, "analyze", "no pending posts")
-        return 0
+    try:
+        if args.show_failed:
+            return show_failed(conn)
 
-    ok = fail = 0
-    for i, post in enumerate(posts, 1):
-        if i == 1 or i % 10 == 0 or i == len(posts):
-            print(f"[analyze] {i}/{len(posts)} {post['id']}")
-        if analyze_post(conn, post):
-            ok += 1
-        else:
-            fail += 1
-        time.sleep(0.3)  # 轻微间隔，避免打满并发
-    detail = f"analyzed={ok} failed={fail} pending_skipped=0"
-    log_run(conn, "analyze", detail)
-    print(f"[done] {detail}")
-    return 0 if ok > 0 or fail == 0 else 1
+        take_lock = args.mode == "backlog"
+        if take_lock:
+            _acquire_lock()
+        try:
+            posts = fetch_unanalyzed(conn, effective, mode=args.mode,
+                                     window_hours=args.window_hours,
+                                     window_start=args.window_start,
+                                     include_quarantined=args.retry_failed)
+            if not posts:
+                print(f"[analyze] 没有待分析帖子（mode={args.mode}）")
+                log_run(conn, "analyze", f"mode={args.mode} no pending posts")
+                return 0
+
+            # 提前确保 vLLM 就绪一次，避免并发 worker 各自触发唤醒/轮询
+            try:
+                llm.ensure_vllm()
+            except Exception as e:
+                print(f"[analyze] vLLM 未就绪: {e}")
+
+            ok = fail = fail_json = fail_llm = 0
+            done = 0
+            t0 = time.time()
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = {ex.submit(_analyze_worker, p): p for p in posts}
+                for fut in as_completed(futs):
+                    done += 1
+                    post = futs[fut]
+                    try:
+                        is_ok, err = fut.result()
+                    except Exception as e:
+                        is_ok, err = False, f"exc:{e}"
+                    if is_ok:
+                        ok += 1
+                    else:
+                        fail += 1
+                        if err.startswith("json:"):
+                            fail_json += 1
+                        else:
+                            fail_llm += 1
+                        _record_failure(conn, post["id"], err)
+                    if done == 1 or done % 10 == 0 or done == len(futs):
+                        print(f"[analyze] {done}/{len(futs)}")
+            elapsed = int(time.time() - t0)
+            remain = conn.execute(
+                """SELECT count(*) FROM posts p
+                   LEFT JOIN analyses a ON a.post_id = p.id
+                   WHERE a.post_id IS NULL""").fetchone()[0]
+            quarantined = conn.execute(
+                "SELECT count(*) FROM analyze_failures WHERE attempts >= ?",
+                (MAX_JSON_ATTEMPTS,)).fetchone()[0]
+            detail = (f"mode={args.mode} ok={ok} fail_json={fail_json} fail_llm={fail_llm} "
+                      f"workers={workers} elapsed={elapsed}s remain={remain} "
+                      f"quarantined={quarantined}")
+            log_run(conn, "analyze", detail)
+            print(f"[done] {detail}")
+            return 0 if ok > 0 or fail == 0 else 1
+        finally:
+            if take_lock:
+                _release_lock()
+    finally:
+        conn.close()
 
 
 if __name__ == "__main__":

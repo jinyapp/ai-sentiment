@@ -24,6 +24,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gbk_guard  # noqa: F401  (计划任务 GBK 控制台守卫)
 from db import get_conn, log_run  # noqa: E402
 from crawl_common import is_shudi_text  # noqa: E402  (属地判定与批次简报共用一套口径)
 

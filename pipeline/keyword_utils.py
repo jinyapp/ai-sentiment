@@ -183,9 +183,9 @@ def normalize_to_standard(word: str, word_list: List[Dict[str, str]]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 词库 txt 文件解析（权威来源：knowledge/ 下「太原舆情系统爬取配置方案」xlsx）
+# 词库 txt 文件解析（权威来源：docs/archive/ 下「太原舆情系统爬取配置方案」xlsx）
 #
-# 文件结构（仓库根目录 5 个词库文件）：
+# 文件结构（config/word_libs/ 5 个词库文件，运行时唯一真源）：
 #   第 1 行：总词条数：N
 #   第 2 行：空行
 #   第 3 行：表头（序号/子类/关键词/词类型/对应标准词/...）
@@ -213,7 +213,8 @@ WORDLIB_FILES = {
 # kind -> 表头列名映射（各文件表头列名不同；负面信号库最后两列互换）
 WORDLIB_COLUMNS = {
     "shudi": {"category": "子类", "word": "关键词", "word_type": "词类型",
-              "standard_word": "对应标准词", "note": "备注"},
+              "standard_word": "对应标准词", "match_logic": "匹配逻辑",
+              "judgment_tier": "判定档位", "note": "备注"},
     "scene": {"category": "场景分类", "word": "关键词", "word_type": "词类型",
               "standard_word": "对应标准词", "note": "备注"},
     "neg": {"category": "词类", "word": "关键词", "word_type": "词类型",
@@ -286,7 +287,8 @@ def load_wordlib(kind: str) -> List[Dict[str, str]]:
     加载单个词库（带缓存），返回结构化条目列表。
 
     kind: "shudi" | "scene" | "neg" | "hot" | "category"
-    entry: {word, standard_word, category, word_type, note}
+    entry: {word, standard_word, category, word_type, judgment_tier?, note}
+      - judgment_tier（仅 shudi 词库有）：判定档位（强 / 专属 / 需伴随）
       - 内容分类词库：word = 分类标签（标签即词），standard_word = word
       - 解析行数与声明行数不一致时抛 ValueError
     """
@@ -295,7 +297,7 @@ def load_wordlib(kind: str) -> List[Dict[str, str]]:
     if kind in _WORDLIB_CACHE:
         return _WORDLIB_CACHE[kind]
 
-    path = _REPO_ROOT / WORDLIB_FILES[kind]
+    path = _REPO_ROOT / "config" / "word_libs" / WORDLIB_FILES[kind]
     declared, _header, rows = parse_wordlib_table(path)
     c = WORDLIB_COLUMNS[kind]
 
@@ -313,6 +315,8 @@ def load_wordlib(kind: str) -> List[Dict[str, str]]:
             'standard_word': std,
             'category': cell(row, c.get('category', '')),
             'word_type': cell(row, c.get('word_type', '')),
+            'match_logic': cell(row, c.get('match_logic', '')),
+            'judgment_tier': cell(row, c.get('judgment_tier', '')),
             'note': cell(row, c.get('note', '')),
         })
     if declared is not None and len(entries) != declared:

@@ -1,0 +1,9 @@
+xhs 会话 24–25h 过期 + 每日人工扫码（仍待解决；**08-31 已再次重登 pong=True，见运维笔记#45**）：按已定方向推进：账号密码登录可行性 / cookie 持久化+定时保活 / 小号分级 / xhs 失败不影响 wb/dy 的降级（后者当前已基本做到，需确认日志与简报会明确标注）
+2. 风控统一退避与熔断（**08-29 #41 已部分落地**：请求间距 2→5s、评论量 30→10、属地词隔天半量轮换、`risk_cooldown.json` 自适应冷却 461→4h / 216→当日停 / blocked→2h）。仍剩：平台级请求节流统一 + 失败熔断（连续 N 次 461/blocked 即跳过该平台剩余词）+ 把「评论抓取」与「搜索/详情」彻底解耦（评论失败不丢帖子）
+3.计划任务 GBK 控制台编码守卫未全覆盖。events.py 已加 reconfigure(errors="replace")，但 analyze/report/application_layer/crawl_common 等计划路径脚本未统一加。建议：统一在计划路径脚本模块头部加 stdout/stderr.reconfigure(errors="replace") 守卫，固化为模板
+4.~~无自动健康监控/告警~~ **✅ 已完成（2026-08-28 上线，运维笔记#40；08-31 去重 A+B 优化 #45）**：`pipeline/health_check.py` 每 30 分钟（计划任务 `ai-sentiment-health`，**已注册并运行**）；检项：积压/锁残留/vLLM 探活/三平台采集新鲜度/xhs 会话过期/run_log 尾部（批次失败 `failures=wb,xhs` + 近 14h 无 push/brief → 邮件推送停摆）；**去重 = 稳定指纹 `_fingerprint()` + 按类别窗口（xhs 会话/登录 12h、常规 3h）**（state 表 `health_last_alerts` 指纹→首次发现 ts，窗口内不重发）+ 恢复通知（`__RECOVERY__`）；告警/恢复邮件走 `notify.py` 163 SMTP；详见运维笔记#40/#45
+4.邮件正文是纯文本 Markdown（MIMEText(..., "plain")），表格/emoji 在 163 邮箱可读性差。建议：改 text/html alternative 或 HTML 模板渲染，报告体量已 ~360 行，纯文本几乎不可读
+
+周报复盘（指令 #19）部分接线：weekly_review.py 统计框架已具备（噪音率/命中率/漏抓率），计划任务 `ai-sentiment-weekly`（周一 09:00）**已注册**（`setup_scheduled_tasks.ps1`）；**报告仅落盘 `reports/`、无邮件推送**——如需推送在 `weekly_review.run_weekly_review` 后调 `notify.send_report`
+配置 5 处重复漂移：关键词散落 base_config.py(14词)、themes.yaml(T1–T4)、topics.yaml(4主题)、frequency_words.txt(热榜)、config/word_libs 5 词库 txt(547词)
+	未接线的设计稿：topics.yaml（只读 platforms）、keyword_library.json（已归档 docs/archive/，其 keywords.py 匹配引擎 + expand_variants.py 变体挖掘从未实现）、TrendRadar EventClustering（仅 import 无调用点）、ai_interests.txt（上游科技默认）

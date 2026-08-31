@@ -1,0 +1,7 @@
+[submodule "vendor/MediaCrawler"]
+	path = vendor/MediaCrawler
+	url = https://github.com/NanmiCoder/MediaCrawler.git
+
+[submodule "vendor/TrendRadar"]
+	path = vendor/TrendRadar
+	url = https://github.com/sansan0/TrendRadar.git

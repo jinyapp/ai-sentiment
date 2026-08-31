@@ -15,7 +15,7 @@
   3. 剪枝出窗/不满足 AND 的「本次新增」帖：
      保留条件 = 命中属地词 AND（命中任一主题关键词 OR 热度 ≥ heat_min(2000)）。
      只触碰本次新增，历史帖子与既有评论永不触碰（铁律 #2/#8）。
-  4. analyze（不限条数）→ 应用层（打标 + AND 预警）→ 批次简报写 reports/
+  4. analyze（仅本批新入库帖，--mode new 6h 窗；积压由 ai-sentiment-backlog 任务消化）→ 应用层（打标 + AND 预警）→ 批次简报写 reports/
      并邮件推送（reports/{日期}-15点批次-简报.md）。
 
 与全量层的区别：增量批次不做 7 天热帖评论刷新（那是 03:00 全量层职责）。
@@ -48,9 +48,10 @@ PIPE = ROOT / "pipeline"
 if str(PIPE) not in sys.path:
     sys.path.insert(0, str(PIPE))
 
+import gbk_guard  # noqa: F401  (计划任务 GBK 控制台守卫)
 from collect_social import crawl, ingest_platform  # noqa: E402
 from crawl_common import (_ci, acquire_lock, all_post_ids, heat_of,  # noqa: E402
-                          hits_any, load_themes, new_post_ids,
+                          hits_any, is_shudi_text, load_themes, new_post_ids,
                           post_content, prune_posts, push_batch_brief,
                           release_lock, shudi_words, window_for)
 from db import get_conn, log_run  # noqa: E402
@@ -104,7 +105,9 @@ def _run(args, start: datetime, end: datetime) -> int:
     theme_ids = [t.strip() for t in args.themes.split(",") if t.strip()] \
         if args.themes else None
     themes = [t for t in themes
-              if not theme_ids or (t.get("id") or t.get("theme_id")) in theme_ids]
+              if not theme_ids
+              or (t.get("id") or t.get("theme_id")) in theme_ids
+              or (t.get("name") or "").strip() in theme_ids]
     if not themes:
         print(f"[inc] 没有匹配的主题（--themes {args.themes}）")
         return 2
@@ -155,20 +158,23 @@ def _run(args, start: datetime, end: datetime) -> int:
                 f"new_posts={np_sum} new_comments={nc_sum}")
 
     # ---- 3. 剪枝（仅本次新增）：属地 AND（主题词 OR 热度） ----
+    # 属地口径 = is_shudi_text 两档判定（2026-08-29 统一，与全量爬取/报告/简报一致）：
+    # 仅命中需伴随档词（解放路/滨河路/双塔…）且无城市名同帖共现的新增帖在此出窗。
     new_ids = new_post_ids(conn, snap)
-    shudi_ci = _ci(shudi)
     union_ci = _ci(kw_union)
 
-    def keep_filter(row, _s=shudi_ci, _u=union_ci, _h=heat_min) -> bool:
+    def keep_filter(row, _u=union_ci, _h=heat_min) -> bool:
         # 只看正文：keyword 是搜索词，不作为属地/主题证据（否则全国性热帖被误判属地）
-        text = post_content(row)
-        if not hits_any(text, _s):
+        if not is_shudi_text(post_content(row)):
             return False
         if _u:
-            return hits_any(text, _u) or heat_of(row) >= _h
+            return hits_any(post_content(row), _u) or heat_of(row) >= _h
         return heat_of(row) >= _h  # 主题词并集为空（仅 proxy 主题）→ 仅热度门槛
 
     prune = prune_posts(conn, new_ids, start, end, keep_filter)
+
+    # 采集+剪枝阶段结束即释放锁：analyze/应用层/简报只用 DB，不再占锁（2026-08-28 P0-3）
+    release_lock()
 
     # ---- 4. 分析 + 应用层 + 简报（增量批次无热帖刷新，hot_stats={}） ----
     hot_stats: dict[str, dict] = {}
@@ -179,7 +185,11 @@ def _run(args, start: datetime, end: datetime) -> int:
                 f"dry-run batch={args.batch} new={len(new_ids)} kept={prune['kept']} "
                 f"window={start:%m-%d %H:%M}~{end:%m-%d %H:%M}")
     else:
-        r = subprocess.run([sys.executable, str(PIPE / "analyze.py"), "--limit", "0"],
+        # 只分析本批新入库帖（2026-08-28 建议②）：--mode new 6h 采集窗；
+        # 积压消化交给独立计划任务 ai-sentiment-backlog（*/30，--mode backlog，运维笔记 #36）
+        r = subprocess.run([sys.executable, str(PIPE / "analyze.py"),
+                            "--mode", "new", "--window-hours", "6",
+                            "--limit", "0", "--max-run", "500"],
                            cwd=ROOT)
         if r.returncode != 0:
             print(f"[inc] analyze 退出码 {r.returncode}（继续后续步骤）")

@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -31,13 +32,36 @@ if str(PIPE) not in sys.path:
     sys.path.insert(0, str(PIPE))
 
 from db import get_hot_articles, log_run  # noqa: E402
-from keyword_utils import load_wordlist  # noqa: E402
+from keyword_utils import load_wordlist, load_wordlib  # noqa: E402
 
 THEMES_PATH = ROOT / "config" / "themes.yaml"
 TOPICS_PATH = ROOT / "config" / "topics.yaml"
 REPORTS = ROOT / "reports"
 LOCK_FILE = ROOT / "logs" / ".crawl.lock"
 LOCK_STALE_HOURS = 8.0
+
+# 锁心跳：合法长任务（03:00 全量 3 平台 + 热帖刷新可达 8~12h）期间持续刷新锁文件
+# mtime，避免超过 LOCK_STALE_HOURS 后被 15:00 增量误判为 stale 并覆盖 → 双
+# MediaCrawler 并行（2026-08-28 P0-3）。进程崩溃/被强杀时守护线程随之终止，
+# mtime 停止刷新，锁仍按 8h TTL 兜底过期（行为与旧版一致）。
+_HEARTBEAT_INTERVAL = 60.0
+_heartbeat_thread: threading.Thread | None = None
+_heartbeat_stop = threading.Event()
+_lock_started: str | None = None
+
+
+def _write_lock(label: str, started: str) -> None:
+    LOCK_FILE.write_text(
+        f"pid={os.getpid()} label={label} started={started} "
+        f"last_hb={datetime.now():%Y-%m-%d %H:%M:%S}\n", encoding="utf-8")
+
+
+def _heartbeat_loop(label: str, started: str) -> None:
+    while not _heartbeat_stop.wait(_HEARTBEAT_INTERVAL):
+        try:
+            _write_lock(label, started)
+        except OSError:
+            pass  # 锁文件被外部删除：不重试，等下次心跳/正常释放
 
 
 def acquire_lock(label: str) -> None:
@@ -47,7 +71,9 @@ def acquire_lock(label: str) -> None:
     本次运行直接退出码 3 —— 避免两个 MediaCrawler 并行
     （共用浏览器 user-data-dir 会锁档冲突、SQLite 并写锁冲突）。
     超过阈值的锁文件视为崩溃残留，覆盖之。
+    获取成功后启动心跳线程持续刷新 mtime，见 _heartbeat_loop。
     """
+    global _heartbeat_thread, _heartbeat_stop, _lock_started
     LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
     if LOCK_FILE.exists():
         try:
@@ -61,13 +87,17 @@ def acquire_lock(label: str) -> None:
             sys.exit(3)
         print(f"[lock] 锁文件已 {age_h:.1f} 小时（> {LOCK_STALE_HOURS:g}h），"
               f"视为崩溃残留并覆盖")
-    LOCK_FILE.write_text(
-        f"pid={os.getpid()} label={label} "
-        f"started={datetime.now():%Y-%m-%d %H:%M:%S}\n", encoding="utf-8")
+    _lock_started = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    _write_lock(label, _lock_started)
+    _heartbeat_stop = threading.Event()
+    _heartbeat_thread = threading.Thread(
+        target=_heartbeat_loop, args=(label, _lock_started), daemon=True)
+    _heartbeat_thread.start()
 
 
 def release_lock() -> None:
-    """释放运行互斥（finally 中调用）；文件已被删/被覆盖时静默。"""
+    """释放运行互斥（finally 中调用）；文件已被删/被覆盖时静默。幂等。"""
+    _heartbeat_stop.set()
     try:
         LOCK_FILE.unlink()
     except OSError:
@@ -81,8 +111,30 @@ def shudi_words() -> list[str]:
     return load_wordlist("shudi")
 
 
+def shudi_words_daily(now: datetime | None = None) -> list[str]:
+    """属地词「隔天半量」：按日期奇偶把词表拆成两组轮换，单日只搜一半关键词，
+    两天覆盖全量（风控降频第三轮，2026-08-29——把单账号单日搜索量砍半）。
+
+    仅用于「搜索关键词」；属地判定 keep_filter 仍用全量 shudi_words()
+    （当日只搜了一半，但剪枝不因半量而漏判/误删）。拆分依赖 load_wordlist
+    的稳定顺序（文件序，去重后）。
+    """
+    words = shudi_words()
+    n = len(words)
+    if n <= 1:
+        return words
+    now = now or datetime.now()
+    half = (n + 1) // 2
+    group = 0 if now.toordinal() % 2 == 0 else 1
+    subset = words[group * half:(group + 1) * half]
+    print(f"[shudi-daily] 隔天轮换 {'偶' if group == 0 else '奇'}日组：{len(subset)}/{n} 词")
+    return subset
+
+
 def load_themes() -> dict:
-    """config/themes.yaml → {"settings": {...}, "themes": [{theme_id,name,keywords,platforms,heat_min,proxy}]}"""
+    """config/themes.yaml → {"settings": {...}, "themes": [{id,name,keywords,platforms,heat_min,proxy,note}]}。
+    主题键为 id（T1-T4），yaml 原样透传、不做键名改写——消费方读 id 优先
+    （历史 bug：docstring 曾误写 theme_id 致白名单恒不匹配，#35 更正，见运维笔记）。"""
     with open(THEMES_PATH, encoding="utf-8") as f:
         return yaml.safe_load(f)
 
@@ -125,36 +177,114 @@ def post_content(row: dict) -> str:
     return row.get("content") or ""
 
 
-# 弱信号属地词：单独出现不足以判定太原属地（高频别称/地标，如足球圈「双塔」、
-# 外地「龙城」等），仅命中这些词的帖子不视为属地相关（展示/预警层，不动抓取词库）。
-# 注：「晋阳」是太原古称，属强信号，不入此集合。
-_SHUDI_WEAK = {"双塔", "龙城"}
+# ---------------- 属地判定（三档，2026-08-29）----------------
+# 背景：本溪消防帖（「滨河路消防救援站」，辽宁）命中属地词「滨河路」误入太原简报——
+# 滨河路为全国通名，外地误命中概率高。修复：属地词库（属地兜底词库.txt）按
+# 「判定档位」列分三档，逻辑内聚于词库单一文件：
+#   ① 强档（城市标准名及别称 + 行政区划 + 官方媒体）：单命中即属地
+#      （太原/并州/晋阳/小店区/太原发布…，无歧义）
+#   ② 专属档（地标/俗称中判定档位=专属）：单命中即属地
+#      （晋祠/汾河/柳巷/钟楼街/晋阳湖/南中环/太钢…，全国唯一或含城市名）
+#   ③ 需伴随档（地标/俗称中判定档位=需伴随）：命中 + 同帖出现「城市标准名及别称」
+#      才属地（解放路/体育路/城中村/双塔/龙城大街/滨河路…，全国通名或多城同名）
+# 判定仅在展示/剪枝层生效（is_shudi_text）；抓取层 shudi_words() 仍为 OR 全量，
+# 不因分级而漏抓（抓取靠搜索词召回，判定靠正文证据，2026-08-27 铁律）。
+# 已知边界：专属档判定用子串匹配，「钟楼街」会匹配「钟楼街区」（无歧义、方向正确），
+# 「汾河」会匹配「汾河水库」/「汾河边」等（均为太原语境、方向正确）。
 
-_SHDI_CI: list[str] | None = None
+_SHUDI_TIERS: dict[str, frozenset[str]] | None = None
 
 
-def _shudi_ci() -> list[str]:
-    """属地词小写去重（懒加载），供正文属地命中判定。"""
-    global _SHDI_CI
-    if _SHDI_CI is None:
-        _SHDI_CI = sorted({w.strip().lower() for w in shudi_words() if w and w.strip()})
-    return _SHDI_CI
+def _shudi_tiers() -> dict:
+    """属地词判定集合（懒加载缓存），从词库「判定档位」+「匹配逻辑」列读取。
+
+    返回 dict，键：
+      "city":      城市标准名及别称（强档中子类=城市标准名及别称的词，小写集合）
+      "strong":    单命中即属地（匹配逻辑含「单独命中」或档位=强）
+      "exclusive": 单命中即属地（档位=专属且匹配逻辑非「与X共现」）
+      "paired":    需伴随档（匹配逻辑=「与X共现」或档位=需伴随）
+      "pair_anchors": 伴随锚点集（从匹配逻辑列解析的具体伴随目标词 + city 档）
+    需伴随档命中时须同帖命中 pair_anchors 中任一词才判属地；
+    默认伴随目标为 city 档（城市标准名及别称），匹配逻辑列可声明具体词列表
+    （如「太原/并州/晋阳」）覆盖之。
+    """
+    global _SHUDI_TIERS
+    if _SHUDI_TIERS is not None:
+        return _SHUDI_TIERS
+    city: set[str] = set()
+    strong: set[str] = set()
+    exclusive: set[str] = set()
+    paired: set[str] = set()
+    pair_anchors: set[str] = set()
+    for e in load_wordlib("shudi"):
+        w = (e["word"] or "").strip().lower()
+        tier = (e.get("judgment_tier") or "").strip()
+        logic = (e.get("match_logic") or "").strip()
+        cat = (e.get("category") or "").strip()
+        if not w:
+            continue
+        # 判定档位为主，匹配逻辑列作覆盖：
+        # 词库「匹配逻辑」列对全部 109 词统一写「单独命中即全量抓取（OR）」
+        # ——这是抓取层语义（搜索召回，OR 全量），不改变判定层档位；
+        # 仅当匹配逻辑声明「与X共现」时才覆盖档位 → 需伴随档（X=伴随目标）。
+        if logic.startswith("与") and "共现" in logic:
+            paired.add(w)
+            target = logic[1:].split("共现")[0].strip()
+            if target == "城市标准名及别称":
+                pass  # 默认伴随 city 档
+            elif target:
+                # 具体词列表（/、,，分隔）→ 各自成为伴随锚点
+                for t in re.split(r"[/、,，]", target):
+                    t = t.strip().lower()
+                    if t:
+                        pair_anchors.add(t)
+        elif tier == "强":
+            strong.add(w)
+            if cat == "城市标准名及别称":
+                city.add(w)
+        elif tier == "专属":
+            exclusive.add(w)
+        elif tier == "需伴随":
+            paired.add(w)
+        else:
+            # 未标注档位/逻辑（旧词库兼容）：按子类兜底
+            if cat == "城市标准名及别称":
+                strong.add(w)
+                city.add(w)
+            elif cat in ("行政区划", "官方媒体与政务账号"):
+                strong.add(w)
+            else:
+                exclusive.add(w)
+    # city 档词默认也是伴随锚点（「城市标准名及别称」即伴随目标）
+    pair_anchors |= city
+    _SHUDI_TIERS = {"city": frozenset(city), "strong": frozenset(strong),
+                    "exclusive": frozenset(exclusive), "paired": frozenset(paired),
+                    "pair_anchors": frozenset(pair_anchors)}
+    return _SHUDI_TIERS
 
 
 def is_shudi_text(text: str) -> bool:
-    """帖子正文是否属地相关：命中属地词，且命中词不全在弱信号集内。
+    """帖子正文是否太原属地（三档判定，正文 content 为唯一证据，搜索词不作证据）。
 
-    与 report.py 的展示口径一致（正文 content 判属地、搜索词不作证据）；
-    供批次简报负面预警等展示层过滤非太原噪音（2026-08-28 核查：医保/社保/
-    12345 等全国性帖因命中场景+负面词混入批次简报预警）。
+    - 命中强档（城市名/别称、行政区划、官方媒体，匹配逻辑=单独命中）→ 属地
+    - 命中专属档地标词（晋祠/汾河/柳巷/钟楼街/晋阳湖/南中环/太钢…）→ 属地
+    - 仅命中需伴随档词（解放路/体育路/城中村/双塔/龙城大街/滨河路…）→
+      须同帖命中伴随锚点（城市标准名及别称 或 匹配逻辑列声明的具体词）才属地
+    三档划分由词库「判定档位」+「匹配逻辑」列声明（属地兜底词库.txt），
+    逻辑内聚于单一文件。口径与 report.py 展示层、批次简报预警层一致（共用本函数）；
+    2026-08-29 本溪帖事故后引入（原 _SHUDI_WEAK 弱信号集被本逻辑覆盖）。
     """
     if not text:
         return False
     t = text.lower()
-    hits = [w for w in _shudi_ci() if w in t]
-    if not hits:
-        return False
-    return any(w not in _SHUDI_WEAK for w in hits)
+    tiers = _shudi_tiers()
+    if any(w in t for w in tiers["strong"]):
+        return True
+    if any(w in t for w in tiers["exclusive"]):
+        return True
+    if any(w in t for w in tiers["paired"]):
+        return any(a in t for a in tiers["pair_anchors"])
+    return False
 
 
 def heat_of(row: dict) -> int:
@@ -393,6 +523,28 @@ def window_events(conn, start: datetime, end: datetime,
     return out
 
 
+# 风控/登录失败标记（与 collect_social._RISK_MARKERS 同口径；此处内联避免循环导入）。
+# 命中即说明该平台本次运行受风控/登录失效影响，简报需显式标注（否则只有 rc 码，
+# 邮件里看不出「xhs 是 461 风控挂的」）。
+_BRIEF_RISK_MARKERS = ("461", "216", "blocked", "captcha", "登录已过期", "datafetcherror")
+
+
+def _pf_risk_marker(platform: str) -> str | None:
+    """扫描该平台 crawl.log 最近一次运行段，返回首个风控/登录标记；未见返回 None。"""
+    log_path = ROOT / "logs" / f"{platform}_crawl.log"
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    sep = f"crawl {platform} ====="
+    idx = text.rfind(sep)
+    seg = (text[idx:] if idx != -1 else text).lower()
+    for m in _BRIEF_RISK_MARKERS:
+        if m in seg:
+            return m
+    return None
+
+
 def build_batch_brief(conn, batch: str, start: datetime, end: datetime,
                       crawl_stats: dict, prune: dict, hot_stats: dict,
                       app_stats: dict | None = None,
@@ -419,6 +571,9 @@ def build_batch_brief(conn, batch: str, start: datetime, end: datetime,
     L.append("|---|---|---|---|")
     for pf, s in crawl_stats.items():
         rc = "OK" if s.get("rc") == 0 else f"退出码 {s.get('rc')}"
+        risk = _pf_risk_marker(pf)
+        if risk:
+            rc = f"⚠️ 风控/登录标记：`{risk}`" + (f"（退出码 {s.get('rc')}）" if s.get("rc") != 0 else "")
         L.append(f"| {pf_names.get(pf, pf)} | {rc} | {s.get('new_posts', 0)} | {s.get('new_comments', 0)} |")
     if not crawl_stats:
         L.append("| - | （未爬取） | - | - |")

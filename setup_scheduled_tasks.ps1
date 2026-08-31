@@ -172,6 +172,86 @@ Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Se
 Write-Host "✅ 已创建任务：$taskName (每周一 09:00 执行)" -ForegroundColor Green
 
 
+# ============================================
+# 6. 每30分钟 - 积压消化（2026-08-28 建议②：积压消化与批次流程解耦，运维笔记 #36）
+#    触发器：每日 00:00 + CIM 重复模式（Interval=PT30M，无 End = 永久每 30 分钟）
+#    （PS 5.1 的 -Daily 参数集无重复参数，须 New-CimInstance MSFT_TaskRepetitionPattern 设置）
+#    互斥：logs\.analyze.lock（analyze 内部处理；上一轮未结束则本轮跳过）
+# ============================================
+$taskName = "ai-sentiment-backlog"
+$scriptPath = Join-Path $root "run_backlog.ps1"
+
+@"
+# 积压消化 - 每30分钟执行（计划任务 ai-sentiment-backlog，运维笔记 #36，2026-08-28 建议②）
+# 跑 analyze --mode backlog --max-run 400 --workers 6，消化全部未分析帖（热度优先）。
+# 互斥：logs\.analyze.lock（上一轮未结束则本轮直接跳过，analyze 内部 exit 3）。
+# 日志：单滚动文件 logs\backlog_digest.log（每轮带时间戳头尾；超 5MB 轮转为 .old）。
+`$ErrorActionPreference = "Continue"
+`$root = "E:\workspace\ai-sentiment"
+`$py   = Join-Path `$root ".venv\Scripts\python.exe"
+`$logFile = Join-Path (`$root + "\logs") "backlog_digest.log"
+
+if ((Test-Path `$logFile) -and ((Get-Item `$logFile).Length -gt 5MB)) {
+    Move-Item -Force `$logFile (Join-Path (`$root + "\logs") "backlog_digest.log.old")
+}
+
+"=== 积压消化开始 `$$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Add-Content -Path `$logFile -Encoding utf8
+
+& `$py (Join-Path `$root "pipeline\analyze.py") --mode backlog --limit 0 --max-run 400 --workers 6 2>&1 | Add-Content -Path `$logFile -Encoding utf8
+
+"=== 积压消化结束 `$$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Add-Content -Path `$logFile -Encoding utf8
+"@ | Out-File -FilePath $scriptPath -Encoding utf8
+
+$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-ExecutionPolicy Bypass -File `"$scriptPath`""
+$trigger = New-ScheduledTaskTrigger -Daily -At 00:00
+$rep = New-CimInstance -ClassName "MSFT_TaskRepetitionPattern" -Namespace "Root/Microsoft/Windows/TaskScheduler" -Property @{ Interval = "PT30M" } -ClientOnly
+$trigger.Repetition = $rep
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 1)
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Description "太原舆情系统 - 每30分钟积压消化（analyze --mode backlog，与批次流程解耦，运维笔记 #36）" -RunLevel Highest -Force
+Write-Host "✅ 已创建任务：$taskName (每 30 分钟 执行)" -ForegroundColor Green
+
+
+# ============================================
+# 7. 每30分钟 - 系统健康检查（2026-08-28 待做事项 #4）
+#    检项：积压/锁残留/vLLM 探活/采集日志新鲜度/xhs 会话过期/run_log 尾部
+#    （批次失败 failures= + 近 14h 无 push/brief → 邮件推送停摆）
+#    告警去重：同一指纹 3h 内不重发（state 表 health_last_alerts），恢复发一次"已恢复"
+#    日志：单滚动文件 logs\health_check.log（超 5MB 轮转为 .old）
+# ============================================
+$taskName = "ai-sentiment-health"
+$scriptPath = Join-Path $root "run_health_check.ps1"
+
+@"
+# 系统健康检查 - 每30分钟执行（待做事项 #4）
+# 检项：积压/锁/vLLM/采集新鲜度/xhs 会话/run_log 尾部（批次失败+推送停摆）
+# --quiet --send：正常静默；异常发告警邮件（3h 去重），恢复发一次"已恢复"
+`$ErrorActionPreference = "Continue"
+`$root = "E:\workspace\ai-sentiment"
+`$py   = Join-Path `$root ".venv\Scripts\python.exe"
+`$logFile = Join-Path (`$root + "\logs") "health_check.log"
+
+if ((Test-Path `$logFile) -and ((Get-Item `$logFile).Length -gt 5MB)) {
+    Move-Item -Force `$logFile (Join-Path (`$root + "\logs") "health_check.log.old")
+}
+
+"=== 健康检查 `$$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Add-Content -Path `$logFile -Encoding utf8
+
+& `$py (Join-Path `$root "pipeline\health_check.py") --quiet --send 2>&1 | Add-Content -Path `$logFile -Encoding utf8
+`$code = `$LASTEXITCODE
+
+"=== 健康检查结束 `$$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') exit=`$$code ===" | Add-Content -Path `$logFile -Encoding utf8
+exit `$code
+"@ | Out-File -FilePath $scriptPath -Encoding utf8
+
+$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-ExecutionPolicy Bypass -File `"$scriptPath`""
+$trigger = New-ScheduledTaskTrigger -Daily -At 00:00
+$rep = New-CimInstance -ClassName "MSFT_TaskRepetitionPattern" -Namespace "Root/Microsoft/Windows/TaskScheduler" -Property @{ Interval = "PT30M" } -ClientOnly
+$trigger.Repetition = $rep
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Description "太原舆情系统 - 每30分钟健康检查（积压/锁/vLLM/xhs/run_log 尾部，3h 去重告警邮件）" -RunLevel Highest -Force
+Write-Host "✅ 已创建任务：$taskName (每 30 分钟 执行)" -ForegroundColor Green
+
+
 Write-Host ""
 Write-Host "🎉 所有任务计划创建完成！" -ForegroundColor Cyan
 Write-Host ""

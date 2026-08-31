@@ -1,14 +1,16 @@
 """03:00 每日全量爬取（执行指令最终版 §四 L1275-1318，指令 #4/#5）。
 
 流程（固定窗口 [前日 03:00, 今日 03:00) ≈ 过去 24 小时）：
-  1. 属地词表（shudi，约 106 词，OR）逐平台搜索 + 单帖 Top 30 评论
-     （topics.yaml settings.max_comments_per_post）。
+  1. 属地词表（shudi，约 106 词，OR）逐平台搜索 + 单帖 Top 10 评论
+     （topics.yaml settings.max_comments_per_post；2026-08-29 起属地词隔天
+     半量轮换，单日只搜约 53 词，两天覆盖全量——风控降频第三轮）。
      属地词表覆盖全部主题范围（topics.yaml 4 大主题 ⊂ shudi 词表），无需第二轮关键词。
   2. 入库（按帖子 ID 去重，INSERT OR IGNORE，抓取层零损失）。
   3. 剪枝出窗新帖（连同其评论）—— MediaCrawler 无时间过滤，窗口后置生效。
   4. 7 天热帖评论增量刷新：每平台热度 Top 30，detail 模式（--specified_id）直采帖+评论；
      已有帖的新评论按评论 ID 去重入库，旧评论永不删除（铁律 #2/#8）。
-  5. analyze（不限条数）→ 应用层（打标 + AND 预警）→ 批次简报写 reports/ 并邮件推送。
+  5. analyze（仅本批新入库帖：--mode new 6h 采集窗；积压由独立任务 ai-sentiment-backlog 消化）
+     → 应用层（打标 + AND 预警）→ 批次简报写 reports/ 并邮件推送。
 
 用法：
   python pipeline/crawl_full.py                 # 完整流程（发邮件）
@@ -36,13 +38,14 @@ PIPE = ROOT / "pipeline"
 if str(PIPE) not in sys.path:
     sys.path.insert(0, str(PIPE))
 
-from collect_social import crawl, crawl_by_ids, ingest_platform  # noqa: E402
-from crawl_common import (_ci, acquire_lock, all_post_ids,               # noqa: E402
-                          hits_any, hot_items_by_platform,
+import gbk_guard  # noqa: F401  (计划任务 GBK 控制台守卫)
+from collect_social import crawl, crawl_by_ids, ingest_platform, last_risk_marker  # noqa: E402
+from crawl_common import (acquire_lock, all_post_ids,               # noqa: E402
+                          hot_items_by_platform, is_shudi_text,
                           max_comments_from_topics, new_post_ids,
-                          platforms_from_topics, post_content, prune_posts,
+                          platforms_from_topics, prune_posts,
                           push_batch_brief, release_lock, shudi_words,
-                          window_for)
+                          shudi_words_daily, window_for)
 from db import get_conn, log_run  # noqa: E402
 
 
@@ -77,11 +80,13 @@ def main() -> int:
 
 
 def _run(args, start: datetime, end: datetime) -> int:
-    shudi = shudi_words()
+    shudi = shudi_words_daily()   # 搜索关键词：隔天半量轮换（风控降频第三轮）
+    shudi_full = shudi_words()    # 属地判定：全量（不因当日只搜一半而漏判/误删）
     platforms = ([p.strip() for p in args.platforms.split(",") if p.strip()]
                  if args.platforms else platforms_from_topics())
     max_c = max_comments_from_topics()
-    print(f"[full] 属地词 {len(shudi)} 个 | 平台 {platforms} | 单帖评论 ≤{max_c}")
+    print(f"[full] 属地词 {len(shudi)}/{len(shudi_full)}（隔天轮换） | "
+          f"平台 {platforms} | 单帖评论 ≤{max_c}")
 
     conn = get_conn()
     snap = all_post_ids(conn)
@@ -97,10 +102,12 @@ def _run(args, start: datetime, end: datetime) -> int:
     # ---- 3. 窗口剪枝（仅本次新增：出窗 + 正文属地过滤） ----
     # 只看正文 content 是否命中属地词——搜索词「太原」不代表帖子本身属地，
     # 否则全国性热帖（如育儿视频、全国新闻）会混入属地库（2026-08-27 用户反馈）。
+    # 口径 = is_shudi_text 两档判定（2026-08-29 统一）：地标词分专属/需伴随，
+    # 仅命中需伴随档词（解放路/滨河路/双塔…）且无城市名同帖共现的新增帖在此出窗，
+    # 与报告/简报层一致（此前用粗口径 hits_any，本溪「滨河路」帖即漏至此层）。
     new_ids = new_post_ids(conn, snap)
-    shudi_ci = _ci(shudi)
     prune = prune_posts(conn, new_ids, start, end,
-                        keep_filter=lambda row: hits_any(post_content(row), shudi_ci))
+                        keep_filter=lambda row: is_shudi_text(row.get("content") or ""))
 
     # ---- 4. 7 天热帖评论增量刷新（detail 直采） ----
     hot = hot_items_by_platform(conn, per_platform=args.hot_top)
@@ -109,6 +116,10 @@ def _run(args, start: datetime, end: datetime) -> int:
         if pf not in platforms:
             print(f"[full][hot] {pf} 不在本次平台范围，跳过")
             continue
+        if last_risk_marker(pf):
+            print(f"[full][hot] {pf} 本批检测到风控/登录标记，跳过 detail 直采（避免 461/blocked 叠加）")
+            hot_stats[pf] = {"ids": len(ids), "rc": -2, "new_posts": 0, "new_comments": 0, "risk": True}
+            continue
         rc = crawl_by_ids(pf, ids, max_comments=max_c)
         np_, nc_ = ingest_platform(conn, pf)
         hot_stats[pf] = {"ids": len(ids), "rc": rc, "new_posts": np_, "new_comments": nc_}
@@ -116,6 +127,10 @@ def _run(args, start: datetime, end: datetime) -> int:
                 f"{pf} ids={len(ids)} new_posts={np_} new_comments={nc_}")
     if not hot_stats:
         print("[full][hot] 无可刷新的热帖（或均无 URL）")
+
+    # 采集阶段结束即释放锁：analyze/应用层/简报只用 DB（WAL 安全），不再占锁，
+    # 避免长耗时分析拖长锁持有时间（2026-08-28 P0-3）；main 的 finally 兜底幂等。
+    release_lock()
 
     # ---- 5. 分析 + 应用层 + 简报 ----
     if args.dry_run:
@@ -126,7 +141,11 @@ def _run(args, start: datetime, end: datetime) -> int:
                 f"dry-run new={len(new_ids)} kept={prune['kept']} "
                 f"window={start:%m-%d %H:%M}~{end:%m-%d %H:%M}")
     else:
-        r = subprocess.run([sys.executable, str(PIPE / "analyze.py"), "--limit", "0"],
+        # 只分析本批新入库帖（2026-08-28 建议②）：--mode new 6h 采集窗；
+        # 积压消化交给独立计划任务 ai-sentiment-backlog（*/30，--mode backlog，运维笔记 #36）
+        r = subprocess.run([sys.executable, str(PIPE / "analyze.py"),
+                            "--mode", "new", "--window-hours", "6",
+                            "--limit", "0", "--max-run", "500"],
                            cwd=ROOT)
         if r.returncode != 0:
             print(f"[full] analyze 退出码 {r.returncode}（继续后续步骤）")

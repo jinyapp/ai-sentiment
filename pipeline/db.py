@@ -53,6 +53,15 @@ CREATE TABLE IF NOT EXISTS analyses (
   points      TEXT,                      -- JSON 数组：代表性网友观点
   analyzed_at TEXT
 );
+-- analyze 失败台账（2026-08-28 建议③ 断点续跑/失败隔离，见 运维笔记 #36）：
+-- JSON 解析连续失败 >=3 次判「隔离」（不再进 analyze 待分析集，--show-failed 查看，
+-- --retry-failed 强制重试）；LLM/环境类失败清零不累计；分析成功即删行（与 analyses 同事务）
+CREATE TABLE IF NOT EXISTS analyze_failures (
+  post_id        TEXT PRIMARY KEY,
+  attempts       INTEGER DEFAULT 0,       -- JSON 解析连续失败次数（llm/exc 类清零）
+  last_error     TEXT,
+  last_attempt_at TEXT
+);
 CREATE TABLE IF NOT EXISTS run_log (
   id     INTEGER PRIMARY KEY AUTOINCREMENT,
   kind   TEXT,                           -- crawl | ingest | analyze | report | push | batch | app_layer

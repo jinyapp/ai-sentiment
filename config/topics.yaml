@@ -29,8 +29,9 @@ settings:
   # 晨报全网热点过滤：命中 topics 任一组即入晨报；另附全网 TOP10 不受关键词限制
   morning_top_n: 10
   # 晚报社媒分析：每个主题最多分析帖子数 / 每帖最多评论数
+  # 评论端点最易触发风控（461 主要打评论端点），30→10（2026-08-29 风控降频第三轮）
   max_posts_per_topic: 50
-  max_comments_per_post: 30
+  max_comments_per_post: 10
   # 负面预警阈值：负面概率 >= 该值 且 热度分 >= heat_min 才告警
   negative_threshold: 0.6
   heat_min: 1000
