@@ -255,14 +255,21 @@ def crawl_toutiao_search(keyword: str, out_file: Path) -> int:
         except Exception:
             pass
     seen: set[str] = set()
+    last_stat: dict[str, tuple] = {}   # note_id → 文件内末次记录的 (like, comment, share)
     if out_file.exists():
         for line in out_file.read_text(encoding="utf-8").splitlines():
             try:
-                seen.add(str(json.loads(line).get("note_id")))
+                d = json.loads(line)
+                nid = str(d.get("note_id"))
+                seen.add(nid)
+                last_stat[nid] = (int(d.get("like_count") or 0),
+                                  int(d.get("comment_count") or 0),
+                                  int(d.get("share_count") or 0))
             except Exception:
                 pass
 
     records: list[dict[str, Any]] = []
+    bumped = 0
     try:
         for page in range(TT_MAX_PAGES):
             offset = page * TT_PAGE_COUNT
@@ -276,10 +283,21 @@ def crawl_toutiao_search(keyword: str, out_file: Path) -> int:
             added = 0
             for card in cards:
                 rec = _card_to_record(card, keyword, crawl_time)
-                if rec and rec["note_id"] not in seen:
+                if not rec:
+                    continue
+                nid = rec["note_id"]
+                cur = (rec["like_count"], rec["comment_count"], rec["share_count"])
+                if nid not in seen:
                     records.append(rec)
-                    seen.add(rec["note_id"])
+                    seen.add(nid)
+                    last_stat[nid] = cur
                     added += 1
+                elif any(c > o for c, o in zip(cur, last_stat.get(nid, (0, 0, 0)))):
+                    # 2026-09 计数回写：seen 帖搜到更高互动数 → 追加一行新快照。
+                    # 入库端 INSERT OR IGNORE 忽略重复帖行、bump_post_stats 单调升计数。
+                    records.append(rec)
+                    last_stat[nid] = cur
+                    bumped += 1
             if page < TT_MAX_PAGES - 1:
                 time.sleep(random.uniform(2, 4))
     finally:
@@ -289,7 +307,8 @@ def crawl_toutiao_search(keyword: str, out_file: Path) -> int:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
     if records:
-        LOG.info(f"[tt] {keyword} 新增 {len(records)} 条 → {out_file}")
+        LOG.info(f"[tt] {keyword} 新增 {len(records) - bumped} 条"
+                 f" + 计数快照 {bumped} 条 → {out_file}")
     return len(records)
 
 

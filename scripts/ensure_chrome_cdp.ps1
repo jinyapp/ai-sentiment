@@ -6,6 +6,13 @@
 # 注意：Chrome 136+ 拒绝「默认 user-data-dir」开远程调试，必须用专用 profile_dir（见 config/cdp.yaml）。
 #
 # 用法：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ensure_chrome_cdp.ps1
+#       powershell ... -File scripts\ensure_chrome_cdp.ps1 -OpenLoginPages   # 需要重新登录时
+#
+# 2026-10-22 修订：启动参数里原本硬编码了三平台首页（小红书/微博/抖音），本脚本每 15 分钟
+# 保活一次、Chrome 一旦重启就会把三个首页重新弹出来——xhs 已停采（config/platforms.yaml），
+# 用户却仍看到小红书窗口天天弹出。现改为：默认只开 about:blank，登录页改为显式开关。
+
+param([switch]$OpenLoginPages)
 
 $ErrorActionPreference = "Continue"
 $root = "E:\workspace\ai-sentiment"
@@ -61,11 +68,16 @@ $chromeArgs = @(
     "--disable-sync",
     "--disable-blink-features=AutomationControlled",
     "--exclude-switches=enable-automation",
-    # 首次登录入口：打开三平台首页，用户在小号登录一次即可（登录态存专用 profile）
-    "https://www.xiaohongshu.com",
-    "https://weibo.com",
-    "https://www.douyin.com"
+    "--hide-crash-restore-bubble"
 )
+# 启动页（2026-10-22）：默认 about:blank，不再自动打开任何平台首页。
+# 需要「在小号里重新登录某个平台」时，手动带 -OpenLoginPages 跑一次即可；
+# 登录态存在专用 profile 里，长期有效，不需要每次重启 Chrome 都开这些页面。
+if ($OpenLoginPages) {
+    $chromeArgs += @("https://www.xiaohongshu.com", "https://weibo.com", "https://www.douyin.com")
+} else {
+    $chromeArgs += "about:blank"
+}
 "=== $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')) 启动 CDP Chrome ($chrome) port=$port ===" | Out-File -Append -FilePath $logFile -Encoding utf8
 
 # 若已有同一 profile 的 Chrome 在跑（无 CDP 参数），先让它退出，避免 profile 锁冲突

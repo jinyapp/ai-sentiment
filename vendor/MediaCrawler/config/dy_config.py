@@ -18,7 +18,13 @@
 # 使用本代码即表示您同意遵守上述原则和LICENSE中的所有条款。
 
 # Douyin platform configuration
-PUBLISH_TIME_TYPE = 0
+# ai-sentiment patch（2026-10-20）：发布时限支持环境变量 MC_PUBLISH_TIME_TYPE 覆盖
+# （0 不限 / 1 一天内 / 7 一周内 / 180 半年内）。默认 0 与厂商原语义一致；
+# collect_social._mc_run_once 在 dy 搜索时注入 1 —— 不限时间会搜回历史热门视频，
+# 入库后全被 ID 去重/窗口剪枝清掉，表现为「采了一整批、新增 0」。
+import os  # noqa: E402
+
+PUBLISH_TIME_TYPE = int(os.getenv("MC_PUBLISH_TIME_TYPE", "0") or 0)
 
 # Specify DY video URL list (supports multiple formats)
 # Supported formats:

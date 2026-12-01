@@ -4,6 +4,11 @@
 
 执行指令第19条（建议）：
 每周复盘一次：统计各词库的抓取命中量、噪音率、预警命中率、漏抓率，动态增删关键词；新出现的谐音、规避变体及时入库。
+
+口径（2026-10-22 起）：除「总抓取稿件/总评论」为采集量外，所有统计（平台分布、关键词命中、
+情感分布、预警质量、词库增删建议）一律按**太原属地**计算 —— 属地判定 = posts.is_local
+（is_shudi_text 物化列，见 pipeline/local_flag.py）。改前全量口径会让「拖欠工资教程」
+这类全国内容主导词库建议，把本地高频场景词误判成高噪音。
 """
 
 import sys
@@ -14,8 +19,40 @@ from collections import defaultdict
 
 # 确保项目根目录在路径中
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__))))
+
+import gbk_guard  # noqa: F401  (计划任务 GBK 控制台守卫，待做事项#3 收口)
 
 from pipeline.db import get_db
+from pipeline.crawl_common import is_shudi_text
+
+
+def _install_local_temp(cursor, start_str: str, end_str: str) -> int:
+    """把窗口内「太原属地」帖的 id 装进 TEMP 表 _local_ids，供各统计 SQL JOIN。
+
+    属地口径 = posts.is_local（is_shudi_text 物化列，见 pipeline/local_flag.py）。
+    is_local 为 NULL 的帖（刚入库、应用层还没跑到）在本函数里按正文补判，
+    既避免漏算新帖，也避免把未判定的全当成属地。
+
+    为什么周报要加这个口径（2026-10-22）：改前所有统计都是全库全量，噪音率/漏抓率
+    和词库增删建议被「拖欠工资怎么办」「劳动仲裁教程」这类全国内容带偏——周报会
+    建议停用明明是本地高频的场景词。改为属地口径后，建议只反映太原本地信号。
+    """
+    ids = [r[0] for r in cursor.execute(
+        """SELECT id FROM posts
+           WHERE published_at >= ? AND published_at < ? AND is_local = 1""",
+        (start_str, end_str))]
+    for pid, content in cursor.execute(
+            """SELECT id, content FROM posts
+               WHERE published_at >= ? AND published_at < ? AND is_local IS NULL""",
+            (start_str, end_str)):
+        if is_shudi_text(content or ""):
+            ids.append(pid)
+    cursor.execute("CREATE TEMP TABLE IF NOT EXISTS _local_ids(post_id TEXT PRIMARY KEY)")
+    cursor.execute("DELETE FROM _local_ids")
+    cursor.executemany("INSERT OR IGNORE INTO _local_ids(post_id) VALUES (?)",
+                       [(i,) for i in ids])
+    return len(ids)
 
 
 def get_weekly_stats(weeks_ago: int = 1) -> Dict:
@@ -36,14 +73,19 @@ def get_weekly_stats(weeks_ago: int = 1) -> Dict:
     
     db = get_db()
     cursor = db.cursor()
-    
+    # 属地口径（2026-10-22）：本表后续所有 SQL 都 JOIN _local_ids，
+    # 只有「正文命中属地词」的帖参与统计（total_articles 例外，保留采集量口径）
+    local_n = _install_local_temp(cursor, start_str, end_str)
+
     stats = {
         "period": {
             "start": start_str,
             "end": end_str,
         },
         "total_articles": 0,
+        "local_articles": local_n,
         "total_comments": 0,
+        "local_comments": 0,
         "platform_stats": {},
         "keyword_hit_stats": {},
         "negative_stats": {
@@ -72,40 +114,49 @@ def get_weekly_stats(weeks_ago: int = 1) -> Dict:
     """, (start_str, end_str))
     stats["total_articles"] = cursor.fetchone()[0]
     
-    # 总评论数
+    # 总评论数（全量 + 属地帖评论）
     cursor.execute("""
         SELECT COUNT(*) FROM comments
         WHERE published_at >= ? AND published_at < ?
     """, (start_str, end_str))
     stats["total_comments"] = cursor.fetchone()[0]
-    
-    # 平台分布
     cursor.execute("""
-        SELECT platform, COUNT(*) as cnt 
-        FROM posts
-        WHERE published_at >= ? AND published_at < ?
-        GROUP BY platform
+        SELECT COUNT(*) FROM comments c
+        JOIN _local_ids l ON l.post_id = c.post_id
+        WHERE c.published_at >= ? AND c.published_at < ?
+    """, (start_str, end_str))
+    stats["local_comments"] = cursor.fetchone()[0]
+
+    # 平台分布（属地口径）
+    cursor.execute("""
+        SELECT p.platform, COUNT(*) as cnt
+        FROM posts p
+        JOIN _local_ids l ON l.post_id = p.id
+        WHERE p.published_at >= ? AND p.published_at < ?
+        GROUP BY p.platform
         ORDER BY cnt DESC
     """, (start_str, end_str))
     stats["platform_stats"] = {row[0]: row[1] for row in cursor.fetchall()}
     
-    # 关键词命中分布
+    # 关键词命中分布（属地口径）
     cursor.execute("""
-        SELECT keyword, COUNT(*) as cnt
-        FROM posts
-        WHERE published_at >= ? AND published_at < ?
-        GROUP BY keyword
+        SELECT p.keyword, COUNT(*) as cnt
+        FROM posts p
+        JOIN _local_ids l ON l.post_id = p.id
+        WHERE p.published_at >= ? AND p.published_at < ?
+        GROUP BY p.keyword
         ORDER BY cnt DESC
         LIMIT 20
     """, (start_str, end_str))
     stats["keyword_hit_stats"] = {row[0]: row[1] for row in cursor.fetchall()}
     stats["top_keywords"] = list(stats["keyword_hit_stats"].items())[:10]
     
-    # 情感分布
+    # 情感分布（属地口径）
     cursor.execute("""
         SELECT a.sentiment, COUNT(*) as cnt
         FROM analyses a
         JOIN posts p ON a.post_id = p.id
+        JOIN _local_ids l ON l.post_id = a.post_id
         WHERE p.published_at >= ? AND p.published_at < ?
         GROUP BY a.sentiment
     """, (start_str, end_str))
@@ -119,12 +170,21 @@ def get_weekly_stats(weeks_ago: int = 1) -> Dict:
         elif sentiment == "neu":
             stats["negative_stats"]["neu"] = count
     
-    # 预警相关统计（warnings 表：场景词 AND 负面信号词）
-    cursor.execute("""
+    # 预警相关统计（warnings 表：场景词 AND 负面信号词；属地口径 join）
+    # created_at 是 now_iso() 写的 ISO 格式（"2026-10-22T15:39:33"，带 T），而本函数
+    # 的窗口串是 "YYYY-MM-DD HH:MM:SS"（带空格）。直接字符串比较时 'T'(84) > ' '(32)，
+    # 当天写入的预警会被判成「晚于窗口终点」全部漏掉——周报预警质量长期为 0 的根因
+    # （2026-10-22 查实）。此处统一把 T 归一成空格再比。
+    _CA = "replace(w.created_at, 'T', ' ')"
+    # 2026-10-27：预警改双路后，真/假阳性指标只评「词表路」（source='kw'）——
+    # model 行本身就是模型判负面的产物，拿它算精确率是恒真、会虚高质量分。
+    _KW = "COALESCE(w.source, 'kw') = 'kw'"
+    cursor.execute(f"""
         SELECT w.scene_word, w.neg_word, a.sentiment, COUNT(DISTINCT w.post_id) AS cnt
         FROM warnings w
         LEFT JOIN analyses a ON a.post_id = w.post_id
-        WHERE w.created_at >= ? AND w.created_at < ?
+        JOIN _local_ids l ON l.post_id = w.post_id
+        WHERE {_CA} >= ? AND {_CA} < ? AND {_KW}
         GROUP BY w.scene_word, w.neg_word, a.sentiment
     """, (start_str, end_str))
     ws = stats["warning_stats"]
@@ -135,12 +195,20 @@ def get_weekly_stats(weeks_ago: int = 1) -> Dict:
         else:
             ws["false_positive"] += cnt
     ws["total_warnings"] = ws["true_positive"] + ws["false_positive"]
+    # 模型路单列计数（不进精确率分母）：供周报「本期模型驱动预警 N 条」使用
+    cursor.execute(f"""
+        SELECT COUNT(DISTINCT w.post_id) FROM warnings w
+        JOIN _local_ids l ON l.post_id = w.post_id
+        WHERE {_CA} >= ? AND {_CA} < ? AND COALESCE(w.source, 'kw') = 'model'
+    """, (start_str, end_str))
+    ws["model_warnings"] = cursor.fetchone()[0]
 
-    # 漏抓：情感为负面但未触发预警的稿件
+    # 漏抓：情感为负面但未触发预警的稿件（属地口径）
     cursor.execute("""
         SELECT COUNT(DISTINCT a.post_id)
         FROM analyses a
         JOIN posts p ON a.post_id = p.id
+        JOIN _local_ids l ON l.post_id = a.post_id
         LEFT JOIN warnings w ON w.post_id = a.post_id
         WHERE a.sentiment = 'neg'
           AND p.published_at >= ? AND p.published_at < ?
@@ -184,16 +252,23 @@ def analyze_variants_and_suggestions(stats: Dict) -> Dict:
         if keyword and count <= 2:
             suggestions["remove_keywords"].append(f"{keyword}（一周仅 {count} 次命中）")
 
-    # 高噪音场景词：warnings 表中误报占比 > 80% 且预警 >= 3 次的场景词
+    # 高噪音场景词：warnings 表中误报占比 > 80% 且预警 >= 3 次的场景词（属地口径）
     db = get_db()
     cursor = db.cursor()
-    cursor.execute("""
+    # 建议也必须走属地口径：否则「拖欠工资教程」这类全国内容会把本地高频场景词
+    # 判成高噪音，周报反过来建议停用真正有用的词（2026-10-22）
+    _install_local_temp(cursor, stats["period"]["start"], stats["period"]["end"])
+    _CA = "replace(w.created_at, 'T', ' ')"   # 同上：ISO 的 T 与空格格式对齐
+    # 只评词表路：model 行的 scene_word 是固定占位「模型研判」，混进来会出现在
+    # 高噪音榜里且永不误报，污染词库运营结论（2026-10-27）
+    cursor.execute(f"""
         SELECT w.scene_word,
                SUM(CASE WHEN a.sentiment = 'neg' THEN 1 ELSE 0 END) AS tp,
                COUNT(*) AS total
         FROM warnings w
         LEFT JOIN analyses a ON a.post_id = w.post_id
-        WHERE w.created_at >= ? AND w.created_at < ?
+        JOIN _local_ids l ON l.post_id = w.post_id
+        WHERE {_CA} >= ? AND {_CA} < ? AND COALESCE(w.source, 'kw') = 'kw'
         GROUP BY w.scene_word
         HAVING COUNT(*) >= 3
         ORDER BY (COUNT(*) - SUM(CASE WHEN a.sentiment = 'neg' THEN 1 ELSE 0 END)) * 1.0 / COUNT(*) DESC
@@ -223,6 +298,8 @@ def generate_weekly_report(stats: Dict, suggestions: Dict) -> str:
     Returns:
         Markdown格式报告
     """
+    local_n = stats.get("local_articles", 0)
+    total_n = stats.get("total_articles", 0) or 1
     report = f"""# 太原舆情系统 · 每周复盘报告
 
 **统计周期**：{stats['period']['start']} ~ {stats['period']['end']}
@@ -235,12 +312,19 @@ def generate_weekly_report(stats: Dict, suggestions: Dict) -> str:
 | 指标 | 数量 |
 |------|------|
 | 总抓取稿件 | {stats['total_articles']} 篇 |
+| 其中太原属地（正文命中属地词） | {local_n} 篇（{local_n / total_n:.1%}） |
+| 非属地（全国/外地，不计入后续分析） | {stats['total_articles'] - local_n} 篇 |
 | 总采集评论 | {stats['total_comments']} 条 |
-| 负面稿件 | {stats['negative_stats']['neg']} 篇 |
-| 正面稿件 | {stats['negative_stats']['pos']} 篇 |
-| 中性稿件 | {stats['negative_stats']['neu']} 篇 |
+| 其中属地帖评论 | {stats.get('local_comments', 0)} 条 |
+| 负面稿件（属地） | {stats['negative_stats']['neg']} 篇 |
+| 正面稿件（属地） | {stats['negative_stats']['pos']} 篇 |
+| 中性稿件（属地） | {stats['negative_stats']['neu']} 篇 |
 
-### 平台分布
+> 口径（2026-10-22 起）：除「总抓取/总评论」为采集量外，本报告第二~四章全部按
+> **太原属地**统计（正文命中属地词，含 city/行政区划/专属地标，媒体署名不算）。
+> 非属地帖按「折叠不删除」保留在库，只是不计入分析与统计。
+
+### 平台分布（属地）
 
 """
     
@@ -250,7 +334,7 @@ def generate_weekly_report(stats: Dict, suggestions: Dict) -> str:
     report += f"""
 ---
 
-## 二、关键词命中 TOP 10
+## 二、关键词命中 TOP 10（属地）
 
 | 关键词 | 命中次数 |
 |--------|---------|
@@ -262,15 +346,17 @@ def generate_weekly_report(stats: Dict, suggestions: Dict) -> str:
     report += f"""
 ---
 
-## 三、预警质量分析
+## 三、预警质量分析（属地口径）
 
 - **噪音率**：{stats['noise_rate']:.2%}
 - **预警命中率**：{stats['warning_hit_rate']:.2%}
 - **漏抓率**：{stats['miss_rate']:.2%}
 
 > 说明：
+> - 分母均为**太原属地**预警/负面帖（非属地内容不参与，避免外地教程类内容拉高噪音率）
 > - 噪音率 = 预警中误报数 / 预警总数（越低越好）
 > - 漏抓率 = 实际负面但未预警数 / 总负面数（越低越好）
+> - 2026-10-22 起 warnings 表本身已加属地闸，噪音率可直接用于调词库
 
 ---
 
@@ -343,15 +429,26 @@ def run_weekly_review(output_dir: str = "reports") -> Tuple[str, Dict, Dict]:
     # 生成报告
     report = generate_weekly_report(stats, suggestions)
     
-    # 保存
-    os.makedirs(output_dir, exist_ok=True)
+    # 保存（输出目录用绝对路径：计划任务无 Start In，相对 "reports" 依赖进程 CWD）
+    out_abs = os.path.abspath(output_dir)
+    os.makedirs(out_abs, exist_ok=True)
     date_str = datetime.now().strftime("%Y-%m-%d")
-    report_path = os.path.join(output_dir, f"{date_str}-每周复盘.md")
+    report_path = os.path.join(out_abs, f"{date_str}-每周复盘.md")
     with open(report_path, "w", encoding="utf-8") as f:
         f.write(report)
     
     print(f"[每周复盘] 报告已生成：{report_path}")
     print(f"[每周复盘] 总稿件：{stats['total_articles']} 篇，总评论：{stats['total_comments']} 条")
+
+    # 推送（2026-09-15 接线）：走 notify 汇总入口 = 所有启用渠道（email / 企业微信…）。
+    # 推送失败只打日志，不阻断报告落盘与函数返回（报告本身已安全）。
+    try:
+        from notify import send_report
+        send_report(f"太原舆情·每周复盘 {date_str}", report)
+        print("[每周复盘] 已推送至启用渠道")
+    except Exception as e:  # noqa: BLE001
+        print(f"[每周复盘] 推送失败（报告已落盘 {report_path}）：{e}")
+
     print("=" * 60)
     
     return report_path, stats, suggestions

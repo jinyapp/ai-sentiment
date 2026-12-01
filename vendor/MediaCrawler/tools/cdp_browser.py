@@ -191,6 +191,16 @@ class CDPBrowserManager:
         browser_context = await self._create_browser_context(playwright_proxy, user_agent)
         self.browser_context = browser_context
 
+        # ai-sentiment 2026-10-22：记录连接前已存在的页面，cleanup 时只关「本次新建」的页。
+        # 背景：CDP 连接常驻 Chrome 时原先不关页面，每个分片留一个平台首页标签，
+        # 一天下来堆了 23 个抖音首页标签**全天自动播视频**（实测 4MB/s，关掉后 0.02MB/s）。
+        try:
+            self._pages_before = list(browser_context.pages)
+        except Exception:
+            self._pages_before = []
+        utils.logger.info(
+            f"[CDPBrowserManager] 连接前已存在页面 {len(self._pages_before)} 个（cleanup 时保留）")
+
         utils.logger.info("[CDPBrowserManager] Successfully connected to existing browser")
         return browser_context
 
@@ -447,6 +457,24 @@ class CDPBrowserManager:
             # 真实标签页并断开整个连接），只断开 playwright 连接即可；真实 Chrome 进程保持原样
             # （由计划任务 ai-sentiment-chrome-cdp 保活，常开带登录态）。
             if config.CDP_CONNECT_EXISTING:
+                # ai-sentiment 2026-10-22：先关掉本次新建的页面（只关自己开的，绝不碰用户原有标签）。
+                # 不关的后果：每个分片留一个平台首页，抖音首页标签会在后台无限自动播视频
+                # （实测 23 个残留标签 = 4MB/s 常驻流量，手机出口下直接烧光流量套餐）。
+                closed = 0
+                try:
+                    keep = getattr(self, "_pages_before", []) or []
+                    for p in list(self.browser_context.pages):
+                        if p not in keep:
+                            try:
+                                await p.close()
+                                closed += 1
+                            except Exception:
+                                pass
+                    if closed:
+                        utils.logger.info(f"[CDPBrowserManager] 关闭本次新建页面 {closed} 个"
+                                          f"（保留原有 {len(keep)} 个）")
+                except Exception as e:
+                    utils.logger.debug(f"[CDPBrowserManager] 关闭新建页面失败（忽略）: {e}")
                 if self.browser and self.browser.is_connected():
                     try:
                         # browser.close() on CDP 连接 = 仅断开连接，不关闭远程 Chrome（已实测）

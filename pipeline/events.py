@@ -19,8 +19,9 @@
   5) reduce 二次归并：分块后跨块拆散的同一事件，用一次小 LLM 调用
      （只传事件名/摘要）按语义合并，失败时原样保留分块结果。
 
-用法: python pipeline/events.py [--days 7] [--limit 300] [--chunk 80] [--window-start "YYYY-MM-DD HH:MM:SS"]
-输出: data/events.json
+用法: python pipeline/events.py [--window-start "YYYY-MM-DD HH:MM:SS"] [--window-end ...] [--limit 300] [--chunk 80]
+      （不传窗口时默认当日 00:00 ~ 次日 00:00，与晚报自然日口径一致）
+输出: data/events.json，并同步归属到事件台账（events / event_posts / event_days）
 """
 import argparse
 import json
@@ -33,14 +34,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from llm import chat
-
-# 计划任务控制台为 GBK(cp936)：print 非 GBK 字符(emoji 等)会抛 UnicodeEncodeError 中断本步
-# → 错误处理降级为 replace（不可编码字符输出 ?），中文不受影响、日志仍可读
-for _stream in (sys.stdout, sys.stderr):
-    try:
-        _stream.reconfigure(errors="replace")
-    except (AttributeError, ValueError):  # pragma: no cover
-        pass
+import gbk_guard  # noqa: F401  (计划任务 GBK 控制台守卫；原内联 reconfigure 块固化为模板，待做事项#3 收口)
 
 ROOT = Path(__file__).parent.parent
 DB_PATH = ROOT / "data" / "sentiment.db"
@@ -48,6 +42,10 @@ DB_PATH = ROOT / "data" / "sentiment.db"
 CHUNK_SIZE = 80      # 每块帖子数（控制单次输出规模，防截断）
 MAX_OUT_TOKENS = 4000  # 每块输出预算
 ATTEMPTS = 2         # 每块重试次数
+# 单帖事件下限（2026-11-06）：多帖归组要求 ≥2 帖，但单条高热孤帖不能整条消失
+#（2026-11-05「太原学校招聘薪酬为0」仅 1 帖，事件区完全看不到）。互动热度
+#（赞+评论）≥ 1 万的孤帖补成「单帖」事件，进入晚报热点区。
+SINGLE_HOT_MIN = 10000
 
 
 def _estimate_tokens(text: str) -> int:
@@ -60,15 +58,20 @@ def _estimate_tokens(text: str) -> int:
     return int(cn + en * 1.3 + others * 0.5) + 1
 
 
-def load_posts(days: int, limit: int, window_start: str | None = None):
+def load_posts(days: int, limit: int, window_start: str | None = None,
+               window_end: str | None = None):
     """加载近期帖子，附带情感分析结果；无分析的帖子也带上（情感=未知）。
 
-    window_start: 本地时间 'YYYY-MM-DD HH:MM:SS'。指定时取 published_at >= window_start
-    的帖子（DB 存本地时间字符串，直接比较即可；同时规避 datetime('now') 的
-    UTC 口径偏移），--days 被忽略。用于对齐晚报窗口 [前一日 00:00, now]。
+    window_start / window_end: 本地时间 'YYYY-MM-DD HH:MM:SS'（end 为开区间）。
+    指定 start 时取 published_at >= start 的帖子（--days 被忽略），用于对齐晚报
+    自然日窗口 [当日 00:00, 次日 00:00)。**回填历史日期必须同时给 end**，否则
+    start 之后所有天的帖子都会进来，事件成员跨期混算、as-of 全错。
     """
     conn = sqlite3.connect(DB_PATH)
-    if window_start:
+    if window_start and window_end:
+        where = "WHERE p.published_at >= ? AND p.published_at < ?"
+        params = (window_start, window_end, limit)
+    elif window_start:
         where, params = "WHERE p.published_at >= ?", (window_start, limit)
     else:
         # 本地时间口径：SQLite datetime('now') 是 UTC，与库内本地时间字符串比较偏 8h
@@ -79,7 +82,7 @@ def load_posts(days: int, limit: int, window_start: str | None = None):
         f"""
         SELECT p.id, p.platform, p.keyword, p.content, p.comment_count,
                p.liked_count, p.published_at,
-               a.sentiment, a.risk, a.topic
+               a.sentiment, a.risk, a.topic, a.summary
         FROM posts p
         LEFT JOIN analyses a ON a.post_id = p.id
         {where}
@@ -98,6 +101,7 @@ def load_posts(days: int, limit: int, window_start: str | None = None):
             "platform": r[1],
             "keyword": r[2],
             "content": c[:120],
+            "summary": re.sub(r"\s+", " ", r[10] or "").strip()[:100],
             "comment_count": r[4] or 0,
             "liked_count": r[5] or 0,
             "published_at": (r[6] or "")[:10],
@@ -124,11 +128,13 @@ def build_prompt(chunk, idx: int, total: int) -> list[dict]:
         "1) 事件归组：找出「多个帖子在讨论同一件事」的事件（如火灾事故、维权争议、旅游爆火等），"
         "将相关的帖子 id 归入同一事件；单个独立帖子不归组。\n"
         "2) 对每个事件给出：事件名（8字内）、涉及的帖子 id 列表、总评论数、"
-        "主导情感(正面/中性/负面/争议)、风险等级(高/中/低)、一句话事件摘要、一条处置建议。\n"
+        "主导情感(正面/中性/负面/争议)、风险等级(高/中/低)、一句话事件摘要、一条处置建议、"
+        "责任主体（该事件指向的职能单位/企业/机构，如 市住建局/迎泽区政府/太原地铁/涉事公交公司；"
+        "跨单位或看不出主体时给空字符串，不要猜）。\n"
         "只输出一个 JSON 对象，不要输出任何其他文字，格式：\n"
         '{"events": [{"name": "事件名", "post_ids": ["id1","id2"], '
         '"post_count": 2, "total_comments": 123, "sentiment": "负面", '
-        '"risk": "高", "summary": "……", "suggestion": "……"}]}\n'
+        '"risk": "高", "summary": "……", "suggestion": "……", "owner": "……"}]}\n'
         "注意：post_ids 必须原样使用清单中的 id；post_count 必须等于 post_ids 长度；"
         "没有可归组的事件则 events 为空数组。" % (idx, total, len(chunk))
     )
@@ -212,6 +218,7 @@ def _normalize(evs, valid_ids: set) -> list[dict]:
             "risk": str(ev.get("risk") or "")[:10],
             "summary": str(ev.get("summary") or "")[:200],
             "suggestion": str(ev.get("suggestion") or "")[:200],
+            "owner": str(ev.get("owner") or "").strip()[:30] or None,
         })
     out.sort(key=lambda e: e["total_comments"], reverse=True)
     return out
@@ -369,17 +376,123 @@ def reduce_events(evs: list[dict], posts_by_id: dict) -> list[dict]:
         return evs
 
 
+LEFTOVER_MAX = 160  # 散帖兜底归组的输入上限（控 prompt 规模）
+# 显著词抽取与 report.py 同口径：剥城市/区划词、火灾家族词归一，避免「都是太原xx」误配
+_LEFTOVER_STOP = {"太原", "山西", "迎泽区", "迎泽", "小店区", "小店", "杏花岭",
+                  "尖草坪", "万柏林", "晋源", "清徐", "阳曲", "娄烦", "古交"}
+_LEFTOVER_SYN = {"大火": "火灾", "起火": "火灾", "着火": "火灾"}
+
+
+def _salient_terms(text: str) -> set:
+    try:
+        import jieba
+    except ImportError:
+        return set()
+    return {_LEFTOVER_SYN.get(w, w) for w in jieba.cut(text or "")
+            if len(w) >= 2 and w not in _LEFTOVER_STOP
+            and not re.match(r"^[0-9a-zA-Z]+$", w)}
+
+
+def group_leftovers(posts, posts_by_id, covered, max_n=LEFTOVER_MAX):
+    """散帖兜底归组（2026-11-10）：把「没进任何事件」的零散帖按原文语义再聚一次。
+
+    动机：主归组只看高互动帖（LIMIT 300）且要求 ≥2 帖才成事件，突发事件刚起势时
+    （每条 1 帖、热度个位数）整批漏掉，报告里同一场火被拆成 6 行「单帖」
+    （2026-11-08 柳巷火灾爆发夜实测）。这里对散帖补一次语义比较：输入优先用
+    analyses.summary（LLM 一行摘要，已去 hashtag/表情噪声，保留地点/当事人/伤亡数字），
+    无摘要回退正文；要求「同一地点/同一当事人/同一起事」才归组，宁缺勿滥；
+    失败或模型不可用返回 []，散帖照旧单帖展示，不劣于修复前。
+    """
+    cand = [p for p in posts if p["id"] not in covered]
+    if len(cand) < 2:
+        return []
+    # 候选选择（2026-11-10）：优先「有伴」的帖——与至少另一条散帖共享显著词，才有归组
+    # 可能；纯按热度截断会把突发事件的低热帖整批切掉（11-08 火灾 35 帖只进 17 帖）。
+    terms = {p["id"]: _salient_terms((p.get("summary") or "") + " " + p["content"])
+             for p in cand}
+    freq: dict = {}
+    for ts in terms.values():
+        for t in ts:
+            freq[t] = freq.get(t, 0) + 1
+    linked_ids = {pid for pid, ts in terms.items() if any(freq[t] >= 2 for t in ts)}
+    _heat_key = lambda p: (p["comment_count"] or 0) + (p["liked_count"] or 0)  # noqa: E731
+    linked = sorted([p for p in cand if p["id"] in linked_ids], key=_heat_key, reverse=True)
+    others = sorted([p for p in cand if p["id"] not in linked_ids], key=_heat_key, reverse=True)
+    if len(cand) > max_n:
+        print(f"[events] 散帖 {len(cand)} 条（有伴 {len(linked)}），"
+              f"取有伴帖 + 高热帖共 {max_n} 条做兜底归组")
+    cand = (linked + others)[:max_n]
+    lines = []
+    for i, p in enumerate(cand, 1):
+        gist = p.get("summary") or p["content"][:80]
+        lines.append(f"{i}. [id:{p['id']}] 情感:{p['sentiment']} 评论:{p['comment_count']}\n"
+                     f"   摘要: {gist[:100]}")
+    sys_p = (
+        "你是一名太原舆情分析师。下面是采集到的零散帖子清单（每条都没被归入任何事件）。"
+        "请找出其中在讨论**同一件真实事件**（同一地点、同一当事人或同一起事故/纠纷）的帖子"
+        "（至少 2 帖），把它们归成一个事件。\n"
+        "绝大多数帖子互相无关，请宁缺勿滥：只有明显是同一起事时才归组；"
+        "仅题材相同（都是火灾、都是投诉）但地点或当事人不同的一律不并。\n"
+        "对每个事件给出：事件名（8字内）、帖子 id 列表、主导情感(正面/中性/负面/争议)、"
+        "风险等级(高/中/低)、一句话摘要、一条处置建议、责任主体（看不出主体给空字符串）。\n"
+        "只输出一个 JSON 对象，不要其他文字：\n"
+        '{"events": [{"name": "事件名", "post_ids": ["id1","id2"], "sentiment": "负面", '
+        '"risk": "中", "summary": "……", "suggestion": "……", "owner": "……"}]}\n'
+        "没有可归组的事件则 events 为空数组。"
+    )
+    try:
+        text = chat([{"role": "system", "content": sys_p},
+                     {"role": "user", "content": "\n".join(lines)}],
+                    temperature=0.1, max_tokens=3000)
+        evs = parse_events(text, {p["id"] for p in cand})
+    except Exception as e:  # noqa: BLE001 —— 兜底失败照旧单帖展示
+        print(f"[events] 散帖兜底归组失败（{e}），散帖保持单帖展示")
+        return []
+    # 跨事件抢占去重：一条帖只能属于一个事件；去重后不足 2 帖的事件丢弃
+    claimed: set = set()
+    out = []
+    for ev in evs:
+        pids = [pid for pid in ev["post_ids"] if pid not in claimed]
+        if len(pids) < 2:
+            continue
+        claimed.update(pids)
+        out.append({
+            **ev,
+            "post_ids": pids,
+            "post_count": len(pids),
+            "total_comments": sum(posts_by_id.get(pid, {}).get("comment_count", 0)
+                                  for pid in pids),
+            "leftover": True,
+        })
+    out.sort(key=lambda e: e["total_comments"], reverse=True)
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--days", type=int, default=7)
+    ap.add_argument("--days", type=int, default=0,
+                    help="近 N 天窗口（不传 --window-start 且 --days 为 0 时默认取当日 00:00）")
     ap.add_argument("--limit", type=int, default=300)
     ap.add_argument("--chunk", type=int, default=CHUNK_SIZE)
-    ap.add_argument("--window-start", default=None, metavar="'YYYY-MM-DD HH:MM:SS'",
-                    help="本地时间窗口起点；指定时取 published_at >= 该时间的帖子"
-                         "（--days 被忽略，用于对齐晚报窗口 [前一日 00:00, now]）")
+    ap.add_argument("--window-start", default=None, metavar="'YYYY-MM-DD HH:mm:SS'",
+                    help="本地时间窗口起点；不传则默认当日 00:00（与晚报自然日窗口一致）。"
+                         "必须等于报告窗口起点，否则 report.py 会判定产物不可用")
+    ap.add_argument("--window-end", default=None, metavar="'YYYY-MM-DD HH:mm:SS'",
+                    help="窗口终点（开区间）。回填历史日期时必传，否则会把之后各天的帖子也拉进来")
     args = ap.parse_args()
 
-    posts = load_posts(args.days, args.limit, args.window_start)
+    # 默认窗口 = 当日 00:00（2026-10-27）：旧默认是近 7 天，与晚报自然日窗口不一致，
+    # 产物一旦被 report 按「成员须在报告窗口内」过滤就会被裁光（多帖归组假 0）。
+    window_start = args.window_start
+    if not window_start and not args.days:
+        window_start = datetime.now().strftime("%Y-%m-%d 00:00:00")
+    window_end = args.window_end
+    if window_start and not window_end:
+        # 自然日的次日 00:00 作上界；跨日回填也不会串期
+        window_end = (datetime.fromisoformat(window_start[:10]) + timedelta(days=1)
+                      ).strftime("%Y-%m-%d 00:00:00")
+
+    posts = load_posts(args.days or 7, args.limit, window_start, window_end)
     if not posts:
         print("[events] 无帖子数据")
         return 0
@@ -387,7 +500,7 @@ def main() -> int:
     valid_ids = {p["id"] for p in posts}
     posts_by_id = {p["id"]: p for p in posts}
     chunks = [posts[i:i + args.chunk] for i in range(0, len(posts), args.chunk)]
-    win_desc = (f"窗口 {args.window_start} 起" if args.window_start
+    win_desc = (f"窗口 {window_start} 起" if window_start
                 else f"近 {args.days} 天")
     print(f"[events] 加载 {len(posts)} 帖（{win_desc}），分 {len(chunks)} 块（{args.chunk} 帖/块）调用本地 vLLM 事件归组 ...")
 
@@ -418,10 +531,65 @@ def main() -> int:
     merged = reduce_events(merged, posts_by_id)
     print(f"[events] 归并后 {len(merged)} 事件")
 
+    # 单帖高热带入（2026-11-06）：LLM 归组只产 ≥2 帖事件，单条高热孤帖（单源突发）
+    # 会被整条丢弃。这里把「未被任何事件覆盖、互动热度 ≥ SINGLE_HOT_MIN」的帖补成
+    # 单帖事件，标记 single=True；报告侧据此按「单帖」展示，不冒充多帖归组。
+    _heat_by_id = {p["id"]: (p["comment_count"] or 0) + (p["liked_count"] or 0)
+                   for p in posts}
+    _covered = {pid for e in merged for pid in e.get("post_ids", [])}
+    _singles = []
+    for p in posts:
+        if p["id"] in _covered or _heat_by_id[p["id"]] < SINGLE_HOT_MIN:
+            continue
+        _c = re.sub(r"\s+", " ", p.get("content") or "").strip()
+        _singles.append({
+            "name": _c[:24] or "高热单帖",
+            "post_ids": [p["id"]],
+            "post_count": 1,
+            "single": True,
+            "total_comments": p.get("comment_count") or 0,
+            "sentiment": p.get("sentiment") or "",
+            "risk": p.get("risk") or "",
+            "summary": _c[:120],
+            "suggestion": "",
+        })
+    if _singles:
+        print(f"[events] 单帖高热补入 {len(_singles)} 条（热度 ≥ {SINGLE_HOT_MIN}）")
+        merged = merged + _singles
+
+    # 散帖兜底归组（2026-11-10）：未被任何事件收编的零散帖按原文语义再聚一次。
+    # 11-08 柳巷火灾爆发夜实测：6 条帖子各出一行「单帖」，同一场火在报告里变 6 件。
+    _left = group_leftovers(posts, posts_by_id,
+                            {pid for e in merged for pid in e.get("post_ids", [])})
+    if _left:
+        print(f"[events] 散帖兜底归组：{len(_left)} 个事件，"
+              f"收编 {sum(e['post_count'] for e in _left)} 帖")
+        merged = merged + _left
+
+    # 生命周期归属（2026-10-27）：把本期归组结果并入事件台账（events / event_posts /
+    # event_days）。三级匹配——帖子重叠 > 名称相似 > LLM 语义判定，命中即延续已有事件
+    # （保留首次定名与 first_day），否则作为新事件入库。失败不阻断产物落盘，只是本期
+    # 报告失去「第 N 天」标注（会按首现处理）。
+    run_day = (window_start or datetime.now().strftime("%Y-%m-%d"))[:10]
+    try:
+        from db import get_conn
+        from event_lifecycle import attach_day
+        lc = get_conn()
+        try:
+            attach_day(lc, run_day, merged, posts_by_id)
+        finally:
+            lc.close()
+        n_new = sum(1 for e in merged if e.get("is_new"))
+        print(f"[events] 生命周期归属（{run_day}）：新增 {n_new} 个 · "
+              f"延续 {len([e for e in merged if e.get('eid') and not e.get('is_new')])} 个")
+    except Exception as exc:  # noqa: BLE001 —— 台账不可用不阻断产物
+        print(f"[events] 生命周期归属失败（不影响 events.json）: {type(exc).__name__}: {exc}")
+
     out = {
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "window_days": args.days if not args.window_start else None,
-        "window_start": args.window_start,
+        "window_days": args.days if not window_start else None,
+        "window_start": window_start,
+        "window_end": window_end or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "total_posts": len(posts),
         "chunks": len(chunks),
         "failed_chunks": failed_chunks,
@@ -438,7 +606,10 @@ def main() -> int:
     print("=" * 70)
     for i, ev in enumerate(merged, 1):
         risk_icon = {"高": "[高]", "中": "[中]", "低": "[低]"}.get(ev.get("risk", ""), "[?]")
-        print(f"\n{risk_icon} 事件{i}. {ev['name']}  [{ev.get('sentiment', '')} | 风险{ev.get('risk', '')}]")
+        life = ("" if ev.get("is_new") is None else
+                ("  [新增]" if ev.get("is_new") else f"  [第{ev.get('day_index')}天]"))
+        print(f"\n{risk_icon} 事件{i}. {ev['name']}{life}"
+              f"  [{ev.get('sentiment', '')} | 风险{ev.get('risk', '')}]")
         print(f"   帖数 {ev['post_count']} / 评论 {ev['total_comments']}")
         print(f"   {ev.get('summary', '')[:100]}")
         print(f"   建议: {ev.get('suggestion', '')[:80]}")

@@ -1,0 +1,2965 @@
+<!DOCTYPE html><html><head><meta charset='utf-8'><title>网络舆情属地化监测与事件分析系统 V1.0 源程序</title><style>
+@page { size: A4; margin: 0 }
+* { box-sizing: border-box }
+html, body { margin: 0; padding: 0 }
+body { font-family: "Microsoft YaHei", sans-serif; -webkit-print-color-adjust: exact }
+.page {
+  position: relative; width: 210mm; height: 297mm; overflow: hidden;
+  page-break-after: always; break-after: page;
+}
+.page:last-child { page-break-after: auto; break-after: auto }
+.hd {
+  position: absolute; top: 9mm; left: 16mm; right: 16mm;
+  font-size: 9pt; color: #333; border-bottom: 0.5pt solid #999; padding-bottom: 1.5mm;
+}
+.hd .l { float: left } .hd .r { float: right }
+.code {
+  position: absolute; top: 16mm; left: 16mm; right: 16mm;
+  font-family: Consolas, "Courier New", monospace; font-size: 9.5pt;
+  line-height: 4.75mm; white-space: pre; color: #111;
+}
+.ft {
+  position: absolute; bottom: 8mm; left: 0; right: 0; text-align: center;
+  font-size: 9pt; color: #333;
+}
+</style></head><body><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>&quot;&quot;&quot;每日全量爬取（执行指令最终版 §四 L1275-1318，指令 #4/#5；2026-09-02 起 03:00→
+  00:00）。
+ 
+流程（固定窗口 [前日 00:00, 今日 00:00) ≈ 过去 24 小时，锚点=执行时刻）：
+  1. T3 本地热榜：微博太原同城热搜话题词在 wb 搜索 + 桥接投 dy 搜索
+     （2026-08-31 接入，见 pipeline/weibo_city_hot.py + douyin_city_hot.py +
+     运维笔记 #50/#51；--no-t3 关闭；max_comments=0 只搜不抓评论，防 216/461 风
+  控；
+     2026-09 A 改造：wb 侧话题词走 popular 热门流采话题下头部帖，属地词主批仍综
+  合流；
+     热榜快照同时落库 hot_topics，供晚报「热榜命中」加权，见 pipeline/report.py
+  ）。
+     2026-09-15 顺序前置：原排在属地词批之后必被属地批冷却挡掉（09-03 起 0 次执
+  行），
+     T3 最轻（~50 次纯搜索）故最先跑，见运维笔记 #60。
+  2. 属地词表（shudi，约 106 词，OR）逐平台搜索 + 单帖 Top 10 评论
+     （topics.yaml settings.max_comments_per_post；2026-08-29 起属地词隔天
+     半量轮换，单日只搜约 53 词，两天覆盖全量——风控降频第三轮）。
+     属地词表覆盖全部主题范围（topics.yaml 4 大主题 ⊂ shudi 词表），无需第二轮关
+  键词。
+  2. 入库（按帖子 ID 去重，INSERT OR IGNORE，抓取层零损失）。
+  3. 剪枝出窗新帖（连同其评论）—— MediaCrawler 无时间过滤，窗口后置生效。
+  4. 7 天热帖评论增量刷新：每平台热度 Top 30，detail 模式（--specified_id）直采
+  帖+评论；
+     已有帖的新评论按评论 ID 去重入库，旧评论永不删除（铁律 #2/#8）。
+  平台（2026-08-31 起）：wb/xhs/dy 走 MediaCrawler 浏览器爬取（评论端点有 461/21
+  6/blocked
+  风控风险）；tt（今日头条）走自带 pipeline/toutiao.py 无登录 so.toutiao.com 网
+  页搜索
+  （轻量、无评论、不支持 detail 热帖刷新，第 4 步对 tt 自动跳过）。
+ 
+  5. analyze（仅本批新入库帖：--mode new 6h 采集窗；积压由独立任务 ai-sentiment-
+  backlog 消化）
+     → 应用层（打标 + AND 预警）→ 批次简报写 reports/ 并邮件推送。
+ 
+用法：
+  python pipeline/crawl_full.py                 # 完整流程（发邮件）
+  python pipeline/crawl_full.py --dry-run       # 仅步骤 1-4，不做 analyze/应用
+  层/简报
+  python pipeline/crawl_full.py --no-send       # 简报落盘但不发邮件
+  python pipeline/crawl_full.py --platforms wb,dy
+  python pipeline/crawl_full.py --start &quot;2026-08-26 03:00:00&quot; --end &quot;2026-08-27 
+  03:00:00&quot;
+                                                # 手工补爬窗口（仅剪枝/简报口径
+  ）
+  python pipeline/crawl_full.py --hot-top 30    # 热帖刷新每平台取 Top N（默认 3
+  0）
+ 
+耗时实测（2026-08-29 起，含入库/分析/简报尾部）：6.4 ~ 7.9h，非预估的 3-5h——大头
+  是</div><div class='ft'>第 1 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>各平台 5s/请求的降频与零评论帖重试（vendor 已补 还没有人评论 短路，见
+patches/media_crawler_weibo_zero_comments.md）。故 2026-09-02 起：任务改 00:00 
+  起跑，
+软停 FULL_SOFT_MAX_HOURS=6.5h（到点放弃剩余采集、照常入库/分析/简报），
+硬顶 FULL_MAX_HOURS=8h（08:00 watchdog 自杀释放锁，只兜底真卡死，正常应走软停）
+  。
+运行互斥：logs/.crawl.lock 存在且不足 8 小时、且锁内 pid 进程存活（或不可判定）
+时直接退出码 3，避免两个 MediaCrawler 并行；锁主人已退出（含 PID 被复用）视为
+死锁残留立即自动覆盖，不必干等 8h TTL（2026-08-31 运维笔记 #52）。
+&quot;&quot;&quot;
+from __future__ import annotations
+ 
+import argparse
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+ 
+ROOT = Path(__file__).resolve().parent
+PIPE = ROOT / &quot;pipeline&quot;
+BATCH = &quot;full&quot;   # 分段流量计量的批次标签（logs/traffic_stages.jsonl）
+if str(PIPE) not in sys.path:
+    sys.path.insert(0, str(PIPE))
+ 
+import gbk_guard  # noqa: F401  (计划任务 GBK 控制台守卫)
+import risk_control as rc_ctl  # noqa: E402  (B.1 节流/熔断/解耦开关，config/ris
+  k.yaml)
+import platform_switch  # noqa: E402  (config/platforms.yaml 平台停采开关，2026-
+  10-22)
+import traffic_meter  # noqa: E402  (分段流量计量，logs/traffic_stages.jsonl，20
+  26-10-22)
+from collect_social import crawl, crawl_by_ids, ingest_platform, last_risk_marke
+  r  # noqa: E402
+from comment_backfill import run as run_comment_backfill  # noqa: E402  (B.1 评
+  论补齐批)
+from crawl_common import (acquire_lock, all_post_ids,               # noqa: E402
+                          FULL_SOFT_MAX_HOURS,
+                          full_soft_stop_hit, hot_items_by_platform, is_shudi_te
+  xt,
+                          negative_refresh_ids,
+                          new_post_ids, platforms_from_topics, prune_posts,
+                          push_batch_brief, release_lock, shudi_words,
+                          shudi_words_daily, window_for)
+from db import get_conn, log_run  # noqa: E402
+from weibo_city_hot import crawl_t3_hot_topics  # noqa: E402  (T3 本地热榜：微博
+  同城热搜话题词)
+from douyin_city_hot import crawl_t3_dy_topics  # noqa: E402  (T3 本地热榜：抖音
+  侧，微博话题词桥接)
+ 
+ </div><div class='ft'>第 2 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>def main() -&gt; int:
+    ap = argparse.ArgumentParser(description=&quot;00:00 每日全量爬取（属地词表 OR + 
+  窗口剪枝 + 热帖评论刷新）&quot;)
+    ap.add_argument(&quot;--dry-run&quot;, action=&quot;store_true&quot;,
+                    help=&quot;仅爬取+入库+剪枝+热帖刷新，不做 analyze/应用层/简报&quot;)
+    ap.add_argument(&quot;--no-send&quot;, action=&quot;store_true&quot;, help=&quot;批次简报只写 reports
+  /，不发邮件&quot;)
+    ap.add_argument(&quot;--platforms&quot;, default=None, help=&quot;逗号分隔，如 wb,xhs,dy；
+  默认 topics.yaml&quot;)
+    ap.add_argument(&quot;--start&quot;, default=None, help=&quot;手工窗口起点 &#x27;YYYY-MM-DD HH:M
+  M:SS&#x27;（补爬用）&quot;)
+    ap.add_argument(&quot;--end&quot;, default=None, help=&quot;手工窗口终点 &#x27;YYYY-MM-DD HH:MM:
+  SS&#x27;（补爬用）&quot;)
+    ap.add_argument(&quot;--hot-top&quot;, type=int, default=30,
+                    help=&quot;7 天热帖评论刷新每平台 Top N（默认 30）&quot;)
+    ap.add_argument(&quot;--refresh-neg&quot;, type=int, default=20,
+                    help=&quot;负面帖计数刷新每平台 Top N（2026-09 计数回写；0=关闭）
+  &quot;)
+    ap.add_argument(&quot;--no-t3&quot;, action=&quot;store_true&quot;,
+                    help=&quot;关闭 T3 本地热榜（微博同城热搜话题词搜索）&quot;)
+    args = ap.parse_args()
+ 
+    now = datetime.now()
+    if (args.start and not args.end) or (args.end and not args.start):
+        print(&quot;[full] --start 与 --end 必须同时提供&quot;)
+        return 2
+    if args.start:
+        start = datetime.strptime(args.start, &quot;%Y-%m-%d %H:%M:%S&quot;)
+        end = datetime.strptime(args.end, &quot;%Y-%m-%d %H:%M:%S&quot;)
+    else:
+        start, end = window_for(&quot;full&quot;, now)
+    print(f&quot;[full] 窗口 [{start:%Y-%m-%d %H:%M:%S}, {end:%Y-%m-%d %H:%M:%S})&quot;)
+ 
+    acquire_lock(&quot;full&quot;)
+    try:
+        return _run(args, start, end)
+    finally:
+        release_lock()
+ 
+ 
+def _run(args, start: datetime, end: datetime) -&gt; int:
+    shudi = shudi_words_daily()   # 搜索关键词：隔天半量轮换（风控降频第三轮）
+    shudi_full = shudi_words()    # 属地判定：全量（不因当日只搜一半而漏判/误删
+  ）
+    platforms = ([p.strip() for p in args.platforms.split(&quot;,&quot;) if p.strip()]
+                 if args.platforms else platforms_from_topics())
+    # 停采开关（2026-10-22，config/platforms.yaml）：--platforms 显式指定也服从
+  ，
+    # 避免手跑时又把已停采平台带回来。
+    _kept = platform_switch.filter_enabled(platforms)</div><div class='ft'>第 3 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>    _dropped = sorted(set(platforms) - set(_kept))
+    if _dropped:
+        print(f&quot;[full] 停采平台 {_dropped}（config/platforms.yaml disabled），本
+  批跳过&quot;)
+    platforms = _kept
+    # 单帖评论上限（2026-11-09 P2-4）：统一读 config/risk.yaml，不再读 topics.ya
+  ml。
+    # 重点帖（风险≥premium_risk_min 或 互动≥premium_heat_min）由评论补齐批自动放
+  宽到
+    # premium_max_comments_per_post，这里给的是普通档上限。
+    max_c = int(rc_ctl.section(&quot;comments&quot;).get(&quot;backfill_max_comments_per_post&quot;,
+   10))
+    # B.1（2026-09-02）评论/搜索解耦：解耦口径下**搜索批不抓评论**（max_comments
+  =0，
+    # 另经 MC_ENABLE_GET_COMMENTS=0 双保险），评论由剪枝后的「评论补齐批」按热度
+  定向
+    # detail 直采（见 pipeline/comment_backfill.py）。回滚：config/risk.yaml
+    # comments.decoupled: false。
+    decoupled = bool(rc_ctl.section(&quot;comments&quot;).get(&quot;decoupled&quot;, True))
+    search_max_c = 0 if decoupled else max_c
+    print(f&quot;[full] 属地词 {len(shudi)}/{len(shudi_full)}（隔天轮换） | &quot;
+          f&quot;平台 {platforms} | 单帖评论 ≤{max_c}&quot;
+          + (&quot;｜评论解耦：搜索批不抓评论，剪枝后走评论补齐批&quot; if decoupled else 
+  &quot;｜旧口径：批内抓评论&quot;))
+ 
+    conn = get_conn()
+    snap = all_post_ids(conn)
+    crawl_stats: dict[str, dict] = {}
+    soft_stopped = False
+ 
+    # ---- 1. T3 本地热榜：微博同城热搜话题词搜索（2026-09-15 顺序前置）----
+    # 替代 themes.yaml 文档化的「属地词+热度阈值」代用方案（proxy: true）：
+    # 话题词直接来自微博太原同城热搜（data/hot/weibo_taiyuan_hot.json，pipeline/
+    # weibo_city_hot.py 经 CDP 登录态抓取），天生太原/山西本地，命中率远高于属地
+  词
+    # OR 搜索。wb 用微博话题词直搜；dy 用微博话题词桥接 + 抖音太原过滤词（2026-x
+  x
+    # 接入，见 pipeline/douyin_city_hot.py）。xhs 暂不投（无同城热榜数据源，461 
+  风控最重）。
+    # 任一步骤不可用（CDP 未开/微博未登录/接口异常/平台冷却）→ 静默跳过，绝不阻
+  断批次。
+    # 负载：wb 25 词 + dy 25 词 ≈ 50 次搜索/天（相对属地词半量 53 词/平台量级更
+  轻）。
+    # 只搜帖子不抓评论（max_comments=0）：评论端点最易触发 216/461 风控，
+    # 评论由热帖刷新统一负责（2026-08-31 实测见运维笔记 #50）。
+    #
+    # 【顺序前置（2026-09-15，运维笔记 #60）】T3 原排在属地词批之后 → 属地批一熔
+  断
+    # 就写 2~4h 冷却 → T3 的 in_risk_cooldown 必命中并静默跳过，自 09-03 起 T3
+    # 0 次执行（run_log 全历史仅 1 条）。T3 仅 ~50 次纯搜索、最轻，前置可吃到</div><div class='ft'>第 4 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>    # 未冷却窗口；反向保护仍保留：T3 若先撞风控写下的冷却会让属地批退避——
+    # 同一出口 IP/同一搜索端点，该退避是正确行为，故无需拆独立冷却 key（wb:t3）
+  。
+    t3_stats: dict[str, dict] = {}
+    if args.no_t3:
+        print(&quot;[full] --no-t3：跳过同城热搜话题词搜索&quot;)
+    elif full_soft_stop_hit():
+        soft_stopped = True
+        print(&quot;[full][soft-stop] 跳过 T3 本地热榜搜索&quot;)
+    else:
+        with traffic_meter.stage(&quot;T3-微博同城热搜词&quot;, BATCH):
+            t3_stats.update(crawl_t3_hot_topics([&quot;wb&quot;], conn, window=(start, end
+  )) or {})
+        with traffic_meter.stage(&quot;T3-抖音热点词&quot;, BATCH):
+            t3_stats.update(crawl_t3_dy_topics(conn, window=(start, end)) or {})
+        if t3_stats:
+            crawl_stats.update({f&quot;{pf}_t3&quot;: s for pf, s in t3_stats.items()})
+            log_run(conn, &quot;crawl_full&quot;,
+                    &quot;t3 hot-topics &quot; + &quot;,&quot;.join(
+                        f&quot;{pf}={s[&#x27;topics&#x27;]}词 new={s[&#x27;new_posts&#x27;]} nc={s[&#x27;new_c
+  omments&#x27;]}&quot;
+                        for pf, s in t3_stats.items()))
+ 
+    # ---- 2. 属地词表搜索 + 入库 ----
+    for pf in platforms:
+        if full_soft_stop_hit():
+            soft_stopped = True
+            print(f&quot;[full][soft-stop] 已运行超 {FULL_SOFT_MAX_HOURS:g}h，&quot;
+                  f&quot;跳过剩余采集（自 {pf} 起），直接进剪枝/分析/简报收尾&quot;)
+            break
+        st: dict = {}
+        with traffic_meter.stage(f&quot;搜索-{pf}({len(shudi)}词)&quot;, BATCH):
+            rc = crawl(pf, shudi, max_comments=search_max_c, stats_out=st)
+        np_, nc_ = ingest_platform(conn, pf, window=(start, end))
+        st.update({&quot;rc&quot;: rc, &quot;new_posts&quot;: np_, &quot;new_comments&quot;: nc_})
+        crawl_stats[pf] = st
+    log_run(conn, &quot;crawl_full&quot;, f&quot;search {platforms} 词表=shudi({len(shudi)})&quot;
+            + (&quot; soft-stop&quot; if soft_stopped else &quot;&quot;))
+ 
+    # ---- 3. 窗口剪枝（仅本次新增：出窗 + 正文属地过滤） ----
+    # 只看正文 content 是否命中属地词——搜索词「太原」不代表帖子本身属地，
+    # 否则全国性热帖（如育儿视频、全国新闻）会混入属地库（2026-08-27 用户反馈）
+  。
+    # 口径 = is_shudi_text 两档判定（2026-08-29 统一）：地标词分专属/需伴随，
+    # 仅命中需伴随档词（解放路/滨河路/双塔…）且无城市名同帖共现的新增帖在此出窗
+  ，
+    # 与报告/简报层一致（此前用粗口径 hits_any，本溪「滨河路」帖即漏至此层）。
+    new_ids = new_post_ids(conn, snap)
+    prune = prune_posts(conn, new_ids, start, end,
+                        keep_filter=lambda row: is_shudi_text(row.get(&quot;content&quot;)</div><div class='ft'>第 5 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>   or &quot;&quot;))
+ 
+    # ---- 3.5 评论补齐批（B.1 解耦，2026-09-02）----
+    # 搜索批 max_comments=0 只采帖；本步对「本批新增 ∧ 剪枝后存活 ∧ 搜索快照显示
+  有评论」
+    # 的帖按热度降序 detail 直采评论（每平台上限 comments.backfill_top_per_platf
+  orm，
+    # 阶段共享墙钟预算 comments.backfill_budget_min，自带分片 + 连续风控熔断）。
+    # 放在剪枝之后 = 不给会被报告丢弃的帖白烧评论配额；失败最多丢评论，不丢帖、
+  不丢简报。
+    comment_stats: dict[str, dict] = {}
+    if decoupled:
+        with traffic_meter.stage(&quot;评论补齐&quot;, BATCH):
+            comment_stats = run_comment_backfill(
+                conn, new_ids, platforms, max_comments=max_c, window=(start, end
+  )) or {}
+        if comment_stats:
+            log_run(conn, &quot;crawl_full&quot;, &quot;comment-backfill &quot; + &quot;,&quot;.join(
+                f&quot;{pf}=ids{s.get(&#x27;ids&#x27;, 0)} nc{s.get(&#x27;new_comments&#x27;, 0)}&quot;
+                f&quot;{&#x27;(breaker)&#x27; if s.get(&#x27;breaker_tripped&#x27;) else &#x27;&#x27;}&quot;
+                f&quot;{&#x27;(budget)&#x27; if s.get(&#x27;budget_hit&#x27;) else &#x27;&#x27;}&quot;
+                for pf, s in comment_stats.items()))
+ 
+    # ---- 4. 7 天热帖评论增量刷新（detail 直采） ----
+    # tt（今日头条）不支持 detail 直采（无指定 ID 接口，自带搜索器只走关键词搜索
+  ），
+    # 直接跳过；其增量覆盖完全由 00:00 属地词搜索 + 18:00 增量批承担。
+    # 2026-09 计数回写改造：候选 = 热帖 Top N（min_hot=100）∪ 负面帖 Top N（每平
+  台
+    # --refresh-neg，低热度预警个案也随时间刷新）；重采所得更高互动数由
+    # ingest_platform → bump_post_stats 单调回写 posts 计数。
+    hot = {k: v for k, v in hot_items_by_platform(conn, per_platform=args.hot_to
+  p).items()
+           if k != &quot;tt&quot;}
+    if args.refresh_neg &gt; 0:
+        neg = {k: v for k, v in negative_refresh_ids(conn, per_platform=args.ref
+  resh_neg).items()
+               if k != &quot;tt&quot;}
+        for pf, ids in neg.items():
+            before = len(hot.get(pf, []))
+            hot[pf] = list(dict.fromkeys(hot.get(pf, []) + ids))
+            if len(hot[pf]) &gt; before:
+                print(f&quot;[full][hot] {pf} 并入负面刷新候选 +{len(hot[pf]) - befor
+  e} ids&quot;)
+    hot_stats: dict[str, dict] = {}
+    for pf, ids in hot.items():
+        if pf not in platforms:
+            print(f&quot;[full][hot] {pf} 不在本次平台范围，跳过&quot;)
+            continue
+        if soft_stopped or full_soft_stop_hit():</div><div class='ft'>第 6 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>            soft_stopped = True
+            print(f&quot;[full][soft-stop] 跳过热帖评论刷新（自 {pf} 起）&quot;)
+            break
+        if last_risk_marker(pf):
+            print(f&quot;[full][hot] {pf} 本批检测到风控/登录标记，跳过 detail 直采（
+  避免 461/blocked 叠加）&quot;)
+            hot_stats[pf] = {&quot;ids&quot;: len(ids), &quot;rc&quot;: -2, &quot;new_posts&quot;: 0, &quot;new_com
+  ments&quot;: 0, &quot;risk&quot;: True}
+            continue
+        st: dict = {}
+        with traffic_meter.stage(f&quot;热帖刷新-{pf}({len(ids)}帖)&quot;, BATCH):
+            rc = crawl_by_ids(pf, ids, max_comments=max_c, stats_out=st)
+        np_, nc_ = ingest_platform(conn, pf, window=(start, end))
+        st.update({&quot;ids&quot;: len(ids), &quot;rc&quot;: rc, &quot;new_posts&quot;: np_, &quot;new_comments&quot;: 
+  nc_})
+        hot_stats[pf] = st
+        log_run(conn, &quot;hot_refresh&quot;,
+                f&quot;{pf} ids={len(ids)} new_posts={np_} new_comments={nc_}&quot;
+                + (f&quot; chunks={st.get(&#x27;chunks_done&#x27;)}/{st.get(&#x27;chunks_total&#x27;)}&quot;
+                   f&quot; skipped={st.get(&#x27;chunks_skipped&#x27;)}&quot;
+                   f&quot;{&#x27; breaker&#x27; if st.get(&#x27;breaker_tripped&#x27;) else &#x27;&#x27;}&quot;
+                   if st.get(&quot;chunks_total&quot;) else &quot;&quot;))
+    if not hot_stats:
+        print(&quot;[full][hot] 无可刷新的热帖（或均无 URL）&quot;)
+ 
+    # 分段流量汇总（2026-10-22）：一眼看出本批流量花在哪个平台/阶段，
+    # 明细见 logs/traffic_stages.jsonl（python pipeline/traffic_meter.py 可复查
+  ）
+    print(traffic_meter.report(batch=BATCH))
+ 
+    # 采集阶段结束即释放锁：analyze/应用层/简报只用 DB（WAL 安全），不再占锁，
+    # 避免长耗时分析拖长锁持有时间（2026-08-28 P0-3）；main 的 finally 兜底幂等
+  。
+    release_lock()
+ 
+    # ---- 5. 分析 + 应用层 + 简报 ----
+    if args.dry_run:
+        print(f&quot;[full][dry-run] 完成：新增 {len(new_ids)} 帖 → 保留 {prune[&#x27;kept
+  &#x27;]}；&quot;
+              f&quot;评论补齐 &quot;
+              f&quot;{ {k: v.get(&#x27;new_comments&#x27;, 0) for k, v in comment_stats.items()
+  } }；&quot;
+              f&quot;热帖刷新新增评论 &quot;
+              f&quot;{ {k: v[&#x27;new_comments&#x27;] for k, v in hot_stats.items()} }&quot;)
+        log_run(conn, &quot;crawl_full&quot;,
+                f&quot;dry-run new={len(new_ids)} kept={prune[&#x27;kept&#x27;]} &quot;
+                f&quot;window={start:%m-%d %H:%M}~{end:%m-%d %H:%M}&quot;)
+    else:
+        # 只分析本批新入库帖（2026-08-28 建议②）：--mode new 6h 采集窗；
+        # 积压消化交给独立计划任务 ai-sentiment-backlog（*/30，--mode backlog，</div><div class='ft'>第 7 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>  运维笔记 #36）
+        r = subprocess.run([sys.executable, str(PIPE / &quot;analyze.py&quot;),
+                            &quot;--mode&quot;, &quot;new&quot;, &quot;--window-hours&quot;, &quot;6&quot;,
+                            &quot;--limit&quot;, &quot;0&quot;, &quot;--max-run&quot;, &quot;500&quot;],
+                           cwd=ROOT)
+        if r.returncode != 0:
+            print(f&quot;[full] analyze 退出码 {r.returncode}（继续后续步骤）&quot;)
+        from application_layer import run_application_layer
+        app_stats = run_application_layer(conn)
+        print(f&quot;[full] 应用层: {app_stats}&quot;)
+        push_batch_brief(conn, &quot;full&quot;, start, end, crawl_stats, prune, hot_stats
+  ,
+                         app_stats=app_stats, send=not args.no_send,
+                         comment_stats=comment_stats)
+    return 0
+ 
+ 
+if __name__ == &quot;__main__&quot;:
+    sys.exit(main())
+&quot;&quot;&quot;18:00 增量爬取（执行指令最终版 §四，指令 #4/#5 双分层之增量层）。
+ 
+【2026-10-19 改点】增量批 15:00 → 18:00（用户要求），批次号 = 18，
+  窗口 = [今日 00:00, 今日 18:00) ≈ 过去 18 小时（WINDOW_HOURS[&quot;18&quot;]=18）。
+【2026-09-02 锚点修订】全量改 00:00 起跑后，增量批窗口锚点对齐全量起点，
+  恰好接在全量窗口（[前日 00:00, 今日 00:00)）之后，不重叠、不留凌晨缝。
+【2026-08-27 降频】增量批由 10/16/22 三批改为每日单批（风控降频，见运维笔记#33）
+  。
+ 
+流程（固定窗口，铁律 #1）：
+  1. 按主题（config/themes.yaml T1-T4）逐主题搜索：
+     - 非 proxy 主题用主题关键词；proxy 主题（T3 本地热榜）已停用
+       （platforms 置空，T3 只在 00:00 全量跑——属地词由全量层负责）。
+     - 每主题按其 platforms 配置逐平台搜索 + 单帖 Top N 评论
+       （themes.yaml settings.max_comments_per_post，--max-comments 可覆盖）。
+  2. 入库（按帖子 ID 去重，INSERT OR IGNORE，抓取层零损失）。
+  3. 剪枝出窗/不满足 AND 的「本次新增」帖：
+     保留条件 = 命中属地词 AND（命中任一主题关键词 OR 热度 ≥ heat_min(2000)）。
+     只触碰本次新增，历史帖子与既有评论永不触碰（铁律 #2/#8）。
+  4. analyze（仅本批新入库帖，--mode new 6h 窗；积压由 ai-sentiment-backlog 任务
+  消化）→ 应用层（打标 + AND 预警）→ 批次简报写 reports/
+     并邮件推送（reports/{日期}-18点批次-简报.md）。
+ 
+与全量层的区别：增量批次不做 7 天热帖评论刷新（那是 00:00 全量层职责）。
+ 
+用法：
+  python crawl_incremental.py --batch 18              # 18:00 批次（完整流程，发
+  邮件）
+  python crawl_incremental.py --batch 18 --dry-run   # 仅爬取+入库+剪枝
+  python crawl_incremental.py --batch 18 --no-send   # 简报落盘但不发邮件
+  python crawl_incremental.py --batch 18 --themes T1,T4   # 只跑指定主题</div><div class='ft'>第 8 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>  python crawl_incremental.py --batch 18 --platforms wb,dy # 每主题的平台白名单
+  python crawl_incremental.py --batch 18 --start &quot;2026-10-19 00:00:00&quot; \
+                              --end   &quot;2026-10-19 18:00:00&quot;  # 手工窗口（补爬用
+  ）
+  python crawl_incremental.py --batch 18 --max-comments 5    # 覆盖单帖评论上限
+ 
+耗时预估：约 132 次词搜索（T1/T2/T4 44 词 × 3 平台；T3 停用不参与）
+≈ 1-2 小时 / 批次，每批约 9 次 MediaCrawler 进程。
+运行互斥：logs/.crawl.lock 存在且不足 8 小时、且锁内 pid 进程存活（或不可判定）
+时直接退出码 3，避免两个 MediaCrawler 并行；锁主人已退出（含 PID 被复用）视为
+死锁残留立即自动覆盖，不必干等 8h TTL（2026-08-31 运维笔记 #52）。
+&quot;&quot;&quot;
+from __future__ import annotations
+ 
+import argparse
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+ 
+ROOT = Path(__file__).resolve().parent
+PIPE = ROOT / &quot;pipeline&quot;
+BATCH = &quot;inc&quot;   # 运行期被 _run 覆盖为 inc18 等
+if str(PIPE) not in sys.path:
+    sys.path.insert(0, str(PIPE))
+ 
+import gbk_guard  # noqa: F401  (计划任务 GBK 控制台守卫)
+import risk_control as rc_ctl  # noqa: E402  (B.1 节流/熔断/解耦开关，config/ris
+  k.yaml)
+import platform_switch  # noqa: E402  (config/platforms.yaml 平台停采开关，2026-
+  10-22)
+import traffic_meter  # noqa: E402  (分段流量计量，logs/traffic_stages.jsonl，20
+  26-10-22)
+from collect_social import crawl, ingest_platform  # noqa: E402
+from comment_backfill import run as run_comment_backfill  # noqa: E402  (B.1 评
+  论补齐批)
+from crawl_common import (_ci, acquire_lock, all_post_ids, heat_of,  # noqa: E40
+  2
+                          hits_any, is_shudi_text, load_themes, new_post_ids,
+                          post_content, prune_posts, push_batch_brief,
+                          release_lock, shudi_words, window_for)
+from db import get_conn, log_run  # noqa: E402
+ 
+ 
+def main() -&gt; int:
+    ap = argparse.ArgumentParser(
+        description=&quot;18:00 增量爬取（按主题关键词 + 窗口/AND 剪枝 + 批次简报）&quot;)
+    ap.add_argument(&quot;--batch&quot;, required=True, choices=[&quot;18&quot;, &quot;15&quot;, &quot;10&quot;, &quot;16&quot;, &quot;
+  22&quot;],
+                    help=&quot;批次：18（当前启用）；15/10/16/22 为历史批次（已停用）</div><div class='ft'>第 9 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>  &quot;)
+    ap.add_argument(&quot;--dry-run&quot;, action=&quot;store_true&quot;,
+                    help=&quot;仅爬取+入库+剪枝，不做 analyze/应用层/简报&quot;)
+    ap.add_argument(&quot;--no-send&quot;, action=&quot;store_true&quot;, help=&quot;批次简报只写 reports
+  /，不发邮件&quot;)
+    ap.add_argument(&quot;--themes&quot;, default=None,
+                    help=&quot;逗号分隔主题 ID 白名单，如 T1,T4；默认 themes.yaml 全
+  部主题&quot;)
+    ap.add_argument(&quot;--platforms&quot;, default=None,
+                    help=&quot;逗号分隔平台白名单，如 wb,dy（对每个主题的平台列表取交
+  集）&quot;)
+    ap.add_argument(&quot;--start&quot;, default=None, help=&quot;手工窗口起点 &#x27;YYYY-MM-DD HH:M
+  M:SS&#x27;（补爬用）&quot;)
+    ap.add_argument(&quot;--end&quot;, default=None, help=&quot;手工窗口终点 &#x27;YYYY-MM-DD HH:MM:
+  SS&#x27;（补爬用）&quot;)
+    ap.add_argument(&quot;--max-comments&quot;, type=int, default=None,
+                    help=&quot;单帖评论上限，默认 themes.yaml settings.max_comments_p
+  er_post&quot;)
+    args = ap.parse_args()
+ 
+    now = datetime.now()
+    if (args.start and not args.end) or (args.end and not args.start):
+        print(f&quot;[inc] --start 与 --end 必须同时提供&quot;)
+        return 2
+    if args.start:
+        start = datetime.strptime(args.start, &quot;%Y-%m-%d %H:%M:%S&quot;)
+        end = datetime.strptime(args.end, &quot;%Y-%m-%d %H:%M:%S&quot;)
+    else:
+        start, end = window_for(args.batch, now)
+    print(f&quot;[inc] 窗口 [{start:%Y-%m-%d %H:%M:%S}, {end:%Y-%m-%d %H:%M:%S}) 批次
+  ={args.batch}&quot;)
+ 
+    acquire_lock(f&quot;inc-{args.batch}&quot;)
+    try:
+        return _run(args, start, end)
+    finally:
+        release_lock()
+ 
+ 
+def _qualify(words, qualifier: str) -&gt; list[str]:
+    &quot;&quot;&quot;主题词加属地前缀，仅用于「搜索关键词」（2026-10-22）。
+ 
+    背景：T1/T2/T4 的裸事件词（火灾/坠楼/打人/爆炸…）直搜返回的是全国内容，
+    实测两日 2013 帖里仅 2 帖正文含太原属地词（0.1%），剪枝阶段又全部 AND 删掉
+    —— 等于一半采集配额空转。改为「太原+事件词」组合检索，同量级查询预算换回属地
+  命中。
+ 
+    注意：keep_filter 的 kw_union 仍用**裸词**（见 _run），故只在构造搜索词时加
+  前缀；
+    若把前缀写进 kw_union，hits_any(content, union) 会要求正文出现「太原火灾」整</div><div class='ft'>第 10 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>  串，
+    导致所有帖子被误删。
+    &quot;&quot;&quot;
+    q = (qualifier or &quot;&quot;).strip()
+    if not q:
+        return [str(w).strip() for w in (words or []) if str(w).strip()]
+    out = []
+    for w in words or []:
+        w = str(w).strip()
+        if not w:
+            continue
+        out.append(w if w.startswith(q) else q + w)
+    return out
+ 
+ 
+def _strip_qualifier(words, qualifier: str) -&gt; list[str]:
+    &quot;&quot;&quot;去掉主题词开头的属地前缀，专供 keep_filter 的 kw_union（2026-10-22 防御）
+  。
+ 
+    搜索用「太原火灾」，剪枝判定必须回到裸词「火灾」——hits_any 是**连续子串**匹
+  配，
+    正文只会写「小店区一小区火灾」，永远不会出现「太原火灾」这个整串；一旦把带前
+  缀的
+    词喂给 hits_any，命中率归零 → 剪枝把所有新帖都删掉（表现为「跑完整批、库里 0
+   新增」）。
+ 
+    这里做一次幂等归一：词表里已经带前缀（人工手改 themes.yaml / 以后换限定词）
+  时
+    自动剥掉，保证 kw_union 恒为裸词；不带前缀的原样返回。
+    &quot;&quot;&quot;
+    q = (qualifier or &quot;&quot;).strip()
+    out = []
+    for w in words or []:
+        w = str(w).strip()
+        if not w:
+            continue
+        out.append(w[len(q):] if q and w.startswith(q) and len(w) &gt; len(q) else 
+  w)
+    return out
+ 
+ 
+def _run(args, start: datetime, end: datetime) -&gt; int:
+    cfg = load_themes()
+    settings = cfg.get(&quot;settings&quot;, {}) or {}
+    heat_min = int(settings.get(&quot;heat_min&quot;, 1000))
+    max_c = args.max_comments if args.max_comments is not None \
+        else int(rc_ctl.section(&quot;comments&quot;).get(&quot;backfill_max_comments_per_post&quot;
+  , 10))
+    # 单帖上限统一真源（2026-11-09 P2-4）：原先读 themes.yaml settings.max_comme
+  nts_per_post</div><div class='ft'>第 11 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>    # （=5），与全量批读 topics.yaml（=10）各写一份、改一处另一处不生效。重点帖
+    # （风险≥premium_risk_min 或 互动≥premium_heat_min）由评论补齐批放宽到 premi
+  um 档。
+    # 2026-10-22：主题词搜索加属地前缀（真源 word_sources.yaml themes.settings.s
+  earch_qualifier）
+    qualifier = str(settings.get(&quot;search_qualifier&quot;) or &quot;&quot;).strip()
+    shudi = shudi_words()
+ 
+    themes = cfg.get(&quot;themes&quot;, []) or []
+    theme_ids = [t.strip() for t in args.themes.split(&quot;,&quot;) if t.strip()] \
+        if args.themes else None
+    themes = [t for t in themes
+              if not theme_ids
+              or (t.get(&quot;id&quot;) or t.get(&quot;theme_id&quot;)) in theme_ids
+              or (t.get(&quot;name&quot;) or &quot;&quot;).strip() in theme_ids]
+    if not themes:
+        print(f&quot;[inc] 没有匹配的主题（--themes {args.themes}）&quot;)
+        return 2
+    pf_whitelist = {p.strip() for p in args.platforms.split(&quot;,&quot;) if p.strip()} \
+        if args.platforms else None
+    # 停采开关（2026-10-22，config/platforms.yaml）：themes.yaml 的 platforms 是
+  词表生成物，
+    # 停采走独立开关，避免改生成物、也便于一键恢复。
+    pf_off = platform_switch.disabled()
+    if pf_off:
+        print(f&quot;[inc] 停采平台 {sorted(pf_off)}（config/platforms.yaml disabled
+  ）&quot;)
+ 
+    kw_union: list[str] = []  # 非 proxy 主题关键词并集（keep_filter 用，必须是
+  裸词）
+    for t in themes:
+        if not (bool(t.get(&quot;proxy&quot;)) or not t.get(&quot;keywords&quot;)):
+            # 归一去前缀：即使词表被手改成「太原火灾」，剪枝仍按「火灾」判定
+            kw_union.extend(_strip_qualifier(t.get(&quot;keywords&quot;) or [], qualifier)
+  )
+ 
+    print(f&quot;[inc] 主题 {[t.get(&#x27;id&#x27;) or t.get(&#x27;theme_id&#x27;) for t in themes]} | 热
+  度阈值 ≥{heat_min} | &quot;
+          f&quot;单帖评论 ≤{max_c} | 属地词 {len(shudi)} 个 | 主题词并集 {len(_ci(kw_
+  union))} 个&quot;)
+ 
+    conn = get_conn()
+    snap = all_post_ids(conn)
+ 
+    # ---- 1-2. 逐主题逐平台搜索 + 入库（抓取层零过滤） ----
+    # B.1（2026-09-02）评论/搜索解耦：解耦口径下搜索批 max_comments=0，
+    # 评论由剪枝后的「评论补齐批」统一 detail 直采（见 pipeline/comment_backfill
+  .py）。
+    decoupled = bool(rc_ctl.section(&quot;comments&quot;).get(&quot;decoupled&quot;, True))
+    search_max_c = 0 if decoupled else max_c</div><div class='ft'>第 12 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>    if decoupled:
+        print(&quot;[inc] 评论解耦已启用：搜索批不抓评论，剪枝后走评论补齐批&quot;
+              &quot;（回滚 config/risk.yaml comments.decoupled: false）&quot;)
+    crawl_stats: dict[str, dict] = {}
+    for t in themes:
+        tid = t.get(&quot;id&quot;) or t.get(&quot;theme_id&quot;) or &quot;?&quot;
+        name = t.get(&quot;name&quot;, &quot;&quot;)
+        kws = t.get(&quot;keywords&quot;) or []
+        proxy = bool(t.get(&quot;proxy&quot;)) or not kws
+        # 主题词搜索用「属地+事件词」组合；属地词主题（proxy）本身已是属地词，不
+  加前缀
+        words = shudi if proxy else _qualify(kws, qualifier)
+        pfs = [p for p in (t.get(&quot;platforms&quot;) or [])
+               if p not in pf_off and (not pf_whitelist or p in pf_whitelist)]
+        if not pfs:
+            print(f&quot;[inc] {tid} {name}: 无平台在本次白名单内，跳过&quot;)
+            continue
+        rc_worst = 0
+        np_sum = nc_sum = 0
+        for pf in pfs:
+            st: dict = {}
+            # 分段流量计量（2026-10-22）：本主题本平台一段，便于按主题/平台归因
+            with traffic_meter.stage(f&quot;搜索-{pf}-{tid}({len(words)}词)&quot;, BATCH):
+                rc = crawl(pf, words, max_comments=search_max_c, stats_out=st)
+            np_, nc_ = ingest_platform(conn, pf, window=(start, end))
+            st.update({&quot;rc&quot;: rc, &quot;new_posts&quot;: np_, &quot;new_comments&quot;: nc_})
+            rc_worst = max(rc_worst, rc)
+            np_sum += np_
+            nc_sum += nc_
+            # 简报「爬取与入库」表按平台聚合（与 crawl_full 一致）——
+            # 不能以主题名作 key，否则表格会把主题名渲染成&quot;平台&quot;列。
+            agg = crawl_stats.setdefault(pf, {&quot;rc&quot;: 0, &quot;new_posts&quot;: 0, &quot;new_comm
+  ents&quot;: 0,
+                                              &quot;chunks_total&quot;: 0, &quot;chunks_done&quot;: 
+  0,
+                                              &quot;chunks_skipped&quot;: 0, &quot;markers&quot;: []
+  })
+            agg[&quot;rc&quot;] = max(agg[&quot;rc&quot;], rc)
+            agg[&quot;new_posts&quot;] += np_
+            agg[&quot;new_comments&quot;] += nc_
+            for k in (&quot;chunks_total&quot;, &quot;chunks_done&quot;, &quot;chunks_skipped&quot;):
+                agg[k] = agg.get(k, 0) + int(st.get(k, 0) or 0)
+            agg[&quot;markers&quot;] = (agg.get(&quot;markers&quot;) or []) + list(st.get(&quot;markers&quot;)
+   or [])
+            agg[&quot;breaker_tripped&quot;] = bool(agg.get(&quot;breaker_tripped&quot;)) or bool(st
+  .get(&quot;breaker_tripped&quot;))
+            agg[&quot;budget_hit&quot;] = bool(agg.get(&quot;budget_hit&quot;)) or bool(st.get(&quot;budg
+  et_hit&quot;))
+        log_run(conn, &quot;crawl_inc&quot;,
+                f&quot;batch={args.batch} {tid} platforms={pfs} &quot;</div><div class='ft'>第 13 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>                f&quot;words={len(words)} proxy={proxy} rc={rc_worst} &quot;
+                f&quot;new_posts={np_sum} new_comments={nc_sum}&quot;)
+ 
+    # ---- 3. 剪枝（仅本次新增）：属地 AND（主题词 OR 热度） ----
+    # 属地口径 = is_shudi_text 两档判定（2026-08-29 统一，与全量爬取/报告/简报一
+  致）：
+    # 仅命中需伴随档词（解放路/滨河路/双塔…）且无城市名同帖共现的新增帖在此出窗
+  。
+    new_ids = new_post_ids(conn, snap)
+    union_ci = _ci(kw_union)
+ 
+    def keep_filter(row, _u=union_ci, _h=heat_min) -&gt; bool:
+        # 只看正文：keyword 是搜索词，不作为属地/主题证据（否则全国性热帖被误判
+  属地）
+        if not is_shudi_text(post_content(row)):
+            return False
+        if _u:
+            return hits_any(post_content(row), _u) or heat_of(row) &gt;= _h
+        return heat_of(row) &gt;= _h  # 主题词并集为空（仅 proxy 主题）→ 仅热度门槛
+ 
+    prune = prune_posts(conn, new_ids, start, end, keep_filter)
+ 
+    # ---- 3.4 域外热榜话题补采（2026-11-09）：标题不带属地词的本地大事 ----
+    # 背景：out 话题被 classify 完全丢弃 → 11-07「无薪酬招募跟岗老师小学已叫停」
+    # 上同城榜第 1 位却从未转采。折中：只取榜前 3 的 out 话题、每话题每天 1 次、
+    # real_time 流补搜；搜回的帖**不走 AND 剪枝**（它们本来就无属地词，剪了等于
+  白搜），
+    # 由事件级属地继承（window_events/_load_events）决定是否进事件区展示。
+    # 必须放在 prune_posts 之后：本批 new_ids 已定，补采帖不在其列，不会被剪掉。
+    ots_ids: list[str] = []      # 补采入库的帖（2026-11-09：要并进评论补齐候选
+  ，见 3.5）
+    if &quot;wb&quot; not in pf_off:
+        try:
+            from weibo_city_hot import out_top_topics, mark_out_topics
+            ots = out_top_topics()
+            if ots:
+                ots_kws = [t[&quot;keyword&quot;] for t in ots]
+                ots_desc = &quot; ｜ &quot;.join(f&quot;#{t[&#x27;rank&#x27;]} {t[&#x27;keyword&#x27;]}&quot; for t in o
+  ts)
+                print(f&quot;[inc] 域外热榜话题补采（每话题每天 1 次）：{ots_desc}&quot;)
+                _st: dict = {}
+                _snap_ots = all_post_ids(conn)   # 记补采前的 id 快照，用于取回
+  补采入库的帖
+                with traffic_meter.stage(&quot;域外话题补采-wb&quot;, BATCH):
+                    _rc = crawl(&quot;wb&quot;, ots_kws, max_comments=0, stats_out=_st,
+                                weibo_search_type=&quot;real_time&quot;)
+                _np, _nc = ingest_platform(conn, &quot;wb&quot;, window=(start, end))
+                ots_ids = new_post_ids(conn, _snap_ots)
+                mark_out_topics(ots_kws)
+                log_run(conn, &quot;crawl_inc&quot;,</div><div class='ft'>第 14 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>                        f&quot;out-topics batch={args.batch} kws={len(ots_kws)} &quot;
+                        f&quot;rc={_rc} new_posts={_np} new_comments={_nc}&quot;)
+                print(f&quot;[inc] 域外话题补采完成：新增帖 {_np}（rc={_rc}）；&quot;
+                      f&quot;其中 {len(ots_ids)} 帖并入评论补齐候选&quot;)
+        except Exception as exc:  # noqa: BLE001 —— 补采失败不阻断批次
+            print(f&quot;[inc] 域外话题补采跳过（{type(exc).__name__}: {exc}）&quot;)
+    # 分段流量汇总（2026-10-22）：明细 logs/traffic_stages.jsonl
+    print(traffic_meter.report(batch=BATCH))
+ 
+    # ---- 3.5 评论补齐批（B.1 解耦）：本批新增 ∧ 存活 ∧ 搜索快照有评论 → detail
+   直采 ----
+    # 平台范围 = 本批实际爬到的平台（crawl_stats 的 key）；tt 无 detail 通道，ru
+  n() 内部已排除。
+    # 2026-11-09：补采帖（ots_ids）不在 new_ids 里 → 旧实现跳过它们，恰恰是「最
+  该看评论的
+    # 核心事件帖」评论为空。现并入候选；补采只有 wb，批次主题没带 wb 时也要把 wb
+   补进平台列表。
+    comment_stats: dict[str, dict] = {}
+    if decoupled and (crawl_stats or ots_ids):
+        _pfs = list(crawl_stats.keys())
+        if ots_ids and &quot;wb&quot; not in _pfs:
+            _pfs.append(&quot;wb&quot;)
+        _cand_ids = list(dict.fromkeys([*new_ids, *ots_ids]))
+        if ots_ids:
+            print(f&quot;[inc] 评论补齐候选 {len(_cand_ids)} 帖（含域外补采 {len(ots_
+  ids)} 帖）&quot;)
+        with traffic_meter.stage(&quot;评论补齐&quot;, BATCH):
+            comment_stats = run_comment_backfill(conn, _cand_ids, _pfs,
+                                                 max_comments=max_c, window=(sta
+  rt, end)) or {}
+        if comment_stats:
+            log_run(conn, &quot;crawl_inc&quot;, &quot;comment-backfill batch=&quot; + args.batch + 
+  &quot; &quot; + &quot;,&quot;.join(
+                f&quot;{pf}=ids{s.get(&#x27;ids&#x27;, 0)} nc{s.get(&#x27;new_comments&#x27;, 0)}&quot;
+                f&quot;{&#x27;(breaker)&#x27; if s.get(&#x27;breaker_tripped&#x27;) else &#x27;&#x27;}&quot;
+                f&quot;{&#x27;(budget)&#x27; if s.get(&#x27;budget_hit&#x27;) else &#x27;&#x27;}&quot;
+                for pf, s in comment_stats.items()))
+ 
+    # 采集+剪枝阶段结束即释放锁：analyze/应用层/简报只用 DB，不再占锁（2026-08-2
+  8 P0-3）
+    release_lock()
+ 
+    # ---- 4. 分析 + 应用层 + 简报（增量批次无热帖刷新，hot_stats={}） ----
+    hot_stats: dict[str, dict] = {}
+    if args.dry_run:
+        print(f&quot;[inc][dry-run] 完成：新增 {len(new_ids)} 帖 → 保留 {prune[&#x27;kept&#x27;
+  ]}；&quot;
+              f&quot;出窗删 {prune[&#x27;dropped_window&#x27;]} | AND 删 {prune[&#x27;dropped_filter
+  &#x27;]}&quot;)
+        log_run(conn, &quot;crawl_inc&quot;,</div><div class='ft'>第 15 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>                f&quot;dry-run batch={args.batch} new={len(new_ids)} kept={prune[&#x27;kep
+  t&#x27;]} &quot;
+                f&quot;window={start:%m-%d %H:%M}~{end:%m-%d %H:%M}&quot;)
+    else:
+        # 只分析本批新入库帖（2026-08-28 建议②）：--mode new 6h 采集窗；
+        # 积压消化交给独立计划任务 ai-sentiment-backlog（*/30，--mode backlog，
+  运维笔记 #36）
+        r = subprocess.run([sys.executable, str(PIPE / &quot;analyze.py&quot;),
+                            &quot;--mode&quot;, &quot;new&quot;, &quot;--window-hours&quot;, &quot;6&quot;,
+                            &quot;--limit&quot;, &quot;0&quot;, &quot;--max-run&quot;, &quot;500&quot;],
+                           cwd=ROOT)
+        if r.returncode != 0:
+            print(f&quot;[inc] analyze 退出码 {r.returncode}（继续后续步骤）&quot;)
+        from application_layer import run_application_layer
+        app_stats = run_application_layer(conn)
+        print(f&quot;[inc] 应用层: {app_stats}&quot;)
+        push_batch_brief(conn, args.batch, start, end, crawl_stats, prune, hot_s
+  tats,
+                         app_stats=app_stats, send=not args.no_send,
+                         comment_stats=comment_stats)
+    return 0
+ 
+ 
+if __name__ == &quot;__main__&quot;:
+    sys.exit(main())
+&quot;&quot;&quot;爬取层共享原语（crawl_full / crawl_incremental 共用）。
+ 
+- 属地词表 / 主题配置 / 平台与评论上限读取
+- 时间窗口计算（xlsx L1314-1318 铁律 #1：固定窗口）
+- 属地（shudi）/ 主题词命中判定（大小写不敏感子串，与应用层语义一致）
+- 新帖剪枝（时间窗口 / AND 逻辑；删帖同步删评论，只增不删）
+- 近 7 天热度 Top N（热帖评论刷新用）
+- 批次简报 markdown + 邮件推送
+ 
+设计约束（执行指令 #6/#7/#8 + 铁律）：
+- 抓取层零过滤：入库仅按帖子 ID 去重（INSERT OR IGNORE）；
+  时间窗口与 AND 剪枝只作用于「本次运行新增」的帖子，
+  历史帖子及其全部评论永不触碰（评论跟随帖子，按 ID 去重保留首个）。
+- MediaCrawler 无时间过滤 / 无热榜 API：窗口与热度都是后置过滤；
+  主题3「本地热榜」用 属地词 + 热度阈值 作为文档化代用（themes.yaml proxy: true
+  ）。
+&quot;&quot;&quot;
+from __future__ import annotations
+ 
+import difflib
+import os
+import re
+import sys
+import threading
+import time</div><div class='ft'>第 16 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>from datetime import datetime, timedelta
+from pathlib import Path
+ 
+import yaml
+ 
+ROOT = Path(__file__).resolve().parent.parent
+PIPE = ROOT / &quot;pipeline&quot;
+if str(PIPE) not in sys.path:
+    sys.path.insert(0, str(PIPE))
+ 
+import platform_switch  # noqa: E402  (config/platforms.yaml 平台停采开关，2026-
+  10-22)
+from db import get_hot_articles, log_run  # noqa: E402
+from keyword_utils import load_wordlist, load_wordlib  # noqa: E402
+ 
+THEMES_PATH = ROOT / &quot;config&quot; / &quot;themes.yaml&quot;
+CONFIG_DIR = ROOT / &quot;config&quot;
+TOPICS_PATH = ROOT / &quot;config&quot; / &quot;topics.yaml&quot;
+REPORTS = ROOT / &quot;reports&quot;
+LOCK_FILE = ROOT / &quot;logs&quot; / &quot;.crawl.lock&quot;
+LOCK_STALE_HOURS = 8.0
+# 看门狗（2026-09-02 修订，03:00→00:00 起批 + 历史实测常态 6.4~7.9h）：
+# 硬顶 8h（00:00 启动 → 08:00 自杀释放锁），避免超长停滞饿死 15:00 增量批次；
+# 软停 6.5h——到点只放弃「剩余采集步骤」（见 crawl_full 各步前 full_soft_stop_hit
+  ()），
+# 让已采数据照常入库/分析/简报收尾，不再出现「掐死在采集中间=当日简报整丢」。
+FULL_MAX_HOURS = 8.0
+FULL_SOFT_MAX_HOURS = 6.5
+ 
+# 锁心跳：合法长任务（03:00 全量 3 平台 + 热帖刷新可达 8~12h）期间持续刷新锁文件
+# mtime，避免超过 LOCK_STALE_HOURS 后被 15:00 增量误判为 stale 并覆盖 → 双
+# MediaCrawler 并行（2026-08-28 P0-3）。进程崩溃/被强杀时守护线程随之终止，
+# mtime 停止刷新，锁按 8h TTL 兜底过期。
+# 2026-08-31 运维笔记 #52 增强：TTL 兜底有盲区——父进程死亡后心跳即停，但 8h
+# 内死锁仍会静默跳过真实批次（08-31 实例：03:00 全量 08:58 死亡，15:00 批次被
+# 6.0h 死锁跳过，当日简报丢失）。故取锁前先探测锁内 pid 的存活状态：主人在
+# [最后心跳, 8h) 窗口内已死亡 → 立即视为崩溃残留覆盖，不必干等 TTL。
+_HEARTBEAT_INTERVAL = 60.0
+_heartbeat_thread: threading.Thread | None = None
+_heartbeat_stop = threading.Event()
+_lock_started: str | None = None
+ 
+ 
+# ---------------- 锁主人存活探测（运维笔记 #52） ----------------
+# 注意：Windows 上禁用 os.kill(pid, 0)——CPython 对非 CTRL_* 信号走
+# TerminateProcess(handle, sig)，&quot;探测&quot;会真的杀掉目标进程。必须用
+# OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) + GetExitCodeProcess。
+ 
+def parse_lock_content(content: str) -&gt; dict:
+    &quot;&quot;&quot;解析锁文件文本 `pid=123 label=full started=YYYY-MM-DD HH:MM:SS last_hb=…`</div><div class='ft'>第 17 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>  。
+ 
+    容错：缺字段/格式异常 → 对应键为 None（调用方按「不可判定」保守处理）。
+    &quot;&quot;&quot;
+    out: dict = {&quot;pid&quot;: None, &quot;started_dt&quot;: None, &quot;label&quot;: None}
+    m = re.search(r&quot;pid=(\d+)&quot;, content)
+    if m:
+        out[&quot;pid&quot;] = int(m.group(1))
+    m = re.search(r&quot;label=(\S+)&quot;, content)
+    if m:
+        out[&quot;label&quot;] = m.group(1)
+    m = re.search(r&quot;started=(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})&quot;, content)
+    if m:
+        try:
+            out[&quot;started_dt&quot;] = datetime.strptime(m.group(1), &quot;%Y-%m-%d %H:%M:%S
+  &quot;)
+        except ValueError:
+            pass
+    return out
+ 
+ 
+def _owner_alive_windows(pid: int, started_dt: datetime | None) -&gt; bool | None:
+    import ctypes
+    from ctypes import wintypes
+ 
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    STILL_ACTIVE = 259
+ 
+    class FILETIME(ctypes.Structure):
+        _fields_ = [(&quot;dwLowDateTime&quot;, wintypes.DWORD),
+                    (&quot;dwHighDateTime&quot;, wintypes.DWORD)]
+ 
+    k32 = ctypes.WinDLL(&quot;kernel32&quot;, use_errno=True)
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        # OpenProcess 失败一律判死：锁主人恒为本计划任务同用户（Administrator）
+  的
+        # venv python 进程，PROCESS_QUERY_LIMITED_INFORMATION 对其必然可打开。
+        # 打不开只有两种情况——① pid 不存在（INVALID_PARAMETER，主人已退出）；
+        # ② 属他人进程（ACCESS_DENIED，主人已退出且 pid 已被复用）。均为死锁。
+        return False
+    try:
+        exit_code = wintypes.DWORD()
+        k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(winty
+  pes.DWORD)]
+        if not k32.GetExitCodeProcess(h, ctypes.byref(exit_code)):
+            return None
+        if exit_code.value != STILL_ACTIVE:</div><div class='ft'>第 18 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>            return False   # 已退出但内核对象未回收
+        if started_dt is not None:
+            # PID 复用防护：进程创建时间晚于锁 started（+3min 时钟容差）→
+            # 锁主人的 pid 已被新进程占用，按「主人已死」处理
+            ct = FILETIME(); tmp = FILETIME()
+            k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(F
+  ILETIME)] * 4
+            if k32.GetProcessTimes(h, ctypes.byref(ct), ctypes.byref(tmp),
+                                   ctypes.byref(tmp), ctypes.byref(tmp)):
+                creation_100ns = (ct.dwHighDateTime &lt;&lt; 32) | ct.dwLowDateTime
+                creation_unix = (creation_100ns - 116444736000000000) / 1e7  # F
+  ILETIME→unix 秒
+                try:
+                    if creation_unix &gt; started_dt.timestamp() + 180:
+                        return False
+                except (OSError, OverflowError):
+                    pass
+        return True
+    finally:
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle(h)
+ 
+ 
+def lock_owner_alive(content: str) -&gt; bool | None:
+    &quot;&quot;&quot;锁主人（锁内 pid 字段）进程是否存活。
+ 
+    返回 True 存活 / False 已死 / None 不可判定（无 pid 字段、API 失败、
+    权限不足等）。调用方：False → 死锁，直接覆盖；True/None → 保守当活。
+    &quot;&quot;&quot;
+    info = parse_lock_content(content)
+    pid = info[&quot;pid&quot;]
+    if pid is None:
+        return None
+    if os.name != &quot;nt&quot;:
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return None  # PermissionError：进程存在但无权限探测
+    try:
+        return _owner_alive_windows(pid, info[&quot;started_dt&quot;])
+    except Exception:
+        return None
+ 
+ 
+def _write_lock(label: str, started: str) -&gt; None:
+    LOCK_FILE.write_text(
+        f&quot;pid={os.getpid()} label={label} started={started} &quot;</div><div class='ft'>第 19 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>        f&quot;last_hb={datetime.now():%Y-%m-%d %H:%M:%S}\n&quot;, encoding=&quot;utf-8&quot;)
+ 
+ 
+def full_soft_stop_hit() -&gt; bool:
+    &quot;&quot;&quot;全量批是否已到软停线（运行超 FULL_SOFT_MAX_HOURS）。
+ 
+    crawl_full 各采集步骤间检查：True → 放弃剩余采集、直进入库/分析/简报收尾
+    （硬顶 8h 的 os._exit 只作最后保险丝，正常不该碰到）。未持锁/非 full 保守 Fa
+  lse。
+    &quot;&quot;&quot;
+    if _lock_started is None:
+        return False
+    try:
+        started_dt = datetime.strptime(_lock_started, &quot;%Y-%m-%d %H:%M:%S&quot;)
+    except ValueError:
+        return False
+    return (datetime.now() - started_dt).total_seconds() / 3600.0 &gt; FULL_SOFT_MA
+  X_HOURS
+ 
+ 
+def _heartbeat_loop(label: str, started: str) -&gt; None:
+    started_dt = datetime.strptime(started, &quot;%Y-%m-%d %H:%M:%S&quot;)
+    while not _heartbeat_stop.wait(_HEARTBEAT_INTERVAL):
+        # 看门狗：全量超 FULL_MAX_HOURS 自杀，避免超长停滞饿死后续批次
+        if label == &quot;full&quot;:
+            elapsed_h = (datetime.now() - started_dt).total_seconds() / 3600.0
+            if elapsed_h &gt; FULL_MAX_HOURS:
+                sys.stderr.write(
+                    f&quot;[watchdog] 全量已运行 {elapsed_h:.1f}h &gt; {FULL_MAX_HOURS:g
+  }h，&quot;
+                    f&quot;强制自杀释放锁\n&quot;)
+                os._exit(130)
+        try:
+            _write_lock(label, started)
+        except OSError:
+            pass  # 锁文件被外部删除：不重试，等下次心跳/正常释放
+ 
+ 
+def acquire_lock(label: str) -&gt; None:
+    &quot;&quot;&quot;运行互斥（计划任务无人值守保护）。
+ 
+    锁文件存在，且「主人进程存活（或不可判定）」并在 LOCK_STALE_HOURS 内
+    → 本次运行退出码 3（另一 MediaCrawler 在跑：共用浏览器 user-data-dir
+    会锁档冲突、SQLite 并写锁冲突）。
+    视为崩溃残留并覆盖的两种情况：① mtime 超 LOCK_STALE_HOURS（旧兜底）；
+    ② 锁内 pid 进程已死（含 PID 被新进程复用；运维笔记 #52，不必干等 8h）。
+    获取成功后启动心跳线程持续刷新 mtime，见 _heartbeat_loop。
+    看门狗：label==&#x27;full&#x27; 且心跳检测到已运行超 FULL_MAX_HOURS（8h）→ os._exit(13
+  0) 强制
+    自杀释放锁，避免超长停滞（如网络/平台风控慢/子进程卡住）饿死后续 15:00 增量</div><div class='ft'>第 20 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>  批次；
+    正常超时应先由软停 FULL_SOFT_MAX_HOURS（6.5h）收尾采集步进分析/简报，硬顶只
+  兜真卡死。
+    &quot;&quot;&quot;
+    global _heartbeat_thread, _heartbeat_stop, _lock_started
+    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    if LOCK_FILE.exists():
+        try:
+            age_h = max(0.0, (time.time() - LOCK_FILE.stat().st_mtime) / 3600.0)
+        except OSError:
+            age_h = 0.0
+        try:
+            content = LOCK_FILE.read_text(encoding=&quot;utf-8&quot;, errors=&quot;replace&quot;)
+        except OSError:
+            content = &quot;&quot;
+        alive = lock_owner_alive(content)
+        info = parse_lock_content(content)
+        who = f&quot;pid={info[&#x27;pid&#x27;]} label={info[&#x27;label&#x27;]}&quot; if info[&quot;pid&quot;] else &quot;主
+  人未知&quot;
+        if age_h &lt; LOCK_STALE_HOURS and alive is not False:
+            sys.stderr.write(
+                f&quot;[lock] 已有另一爬取在运行（锁文件 {LOCK_FILE.name} {who}，&quot;
+                f&quot;{age_h:.1f} 小时前写入，存活探测: &quot;
+                f&quot;{&#x27;进程存活&#x27; if alive else &#x27;不可判定&#x27;}），本次运行跳过。\n&quot;)
+            sys.exit(3)
+        if alive is False:
+            print(f&quot;[lock] 锁文件 {who} 主人进程已退出（写入仅 {age_h:.1f}h，&quot;
+                  f&quot;&lt; {LOCK_STALE_HOURS:g}h TTL），视为死锁残留并覆盖（运维笔记 
+  #52）&quot;)
+        else:
+            print(f&quot;[lock] 锁文件已 {age_h:.1f} 小时（&gt; {LOCK_STALE_HOURS:g}h）
+  且&quot;
+                  f&quot;主人存活不可证，视为崩溃残留并覆盖&quot;)
+    _lock_started = datetime.now().strftime(&quot;%Y-%m-%d %H:%M:%S&quot;)
+    _write_lock(label, _lock_started)
+    _heartbeat_stop = threading.Event()
+    _heartbeat_thread = threading.Thread(
+        target=_heartbeat_loop, args=(label, _lock_started), daemon=True)
+    _heartbeat_thread.start()
+ 
+ 
+def release_lock() -&gt; None:
+    &quot;&quot;&quot;释放运行互斥（finally 中调用）；文件已被删/被覆盖时静默。幂等。&quot;&quot;&quot;
+    _heartbeat_stop.set()
+    try:
+        LOCK_FILE.unlink()
+    except OSError:
+        pass
+ 
+ </div><div class='ft'>第 21 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'># ---------------- 词表与配置 ----------------
+ 
+def shudi_words() -&gt; list[str]:
+    &quot;&quot;&quot;属地词表（去重后约 106 词）—— 全量爬取与主题3代用的关键词来源。&quot;&quot;&quot;
+    return load_wordlist(&quot;shudi&quot;)
+ 
+ 
+def shudi_words_daily(now: datetime | None = None) -&gt; list[str]:
+    &quot;&quot;&quot;属地词「隔天半量」：按日期奇偶把词表拆成两组轮换，单日只搜一半关键词，
+    两天覆盖全量（风控降频第三轮，2026-08-29——把单账号单日搜索量砍半）。
+ 
+    仅用于「搜索关键词」；属地判定 keep_filter 仍用全量 shudi_words()
+    （当日只搜了一半，但剪枝不因半量而漏判/误删）。拆分依赖 load_wordlist
+    的稳定顺序（文件序，去重后）。
+    &quot;&quot;&quot;
+    words = shudi_words()
+    n = len(words)
+    if n &lt;= 1:
+        return words
+    now = now or datetime.now()
+    half = (n + 1) // 2
+    group = 0 if now.toordinal() % 2 == 0 else 1
+    subset = words[group * half:(group + 1) * half]
+    print(f&quot;[shudi-daily] 隔天轮换 {&#x27;偶&#x27; if group == 0 else &#x27;奇&#x27;}日组：{len(subs
+  et)}/{n} 词&quot;)
+    return subset
+ 
+ 
+def load_themes() -&gt; dict:
+    &quot;&quot;&quot;config/themes.yaml → {&quot;settings&quot;: {...}, &quot;themes&quot;: [{id,name,keywords,pla
+  tforms,heat_min,proxy,note}]}。
+    主题键为 id（T1-T4），yaml 原样透传、不做键名改写——消费方读 id 优先
+    （历史 bug：docstring 曾误写 theme_id 致白名单恒不匹配，#35 更正，见运维笔记
+  ）。&quot;&quot;&quot;
+    with open(THEMES_PATH, encoding=&quot;utf-8&quot;) as f:
+        return yaml.safe_load(f)
+ 
+ 
+def load_topics() -&gt; dict:
+    with open(TOPICS_PATH, encoding=&quot;utf-8&quot;) as f:
+        return yaml.safe_load(f)
+ 
+ 
+def platforms_from_topics() -&gt; list[str]:
+    &quot;&quot;&quot;采集平台列表（topics.yaml settings.platforms）再剔除停采平台。
+ 
+    2026-10-22：config/platforms.yaml 的 disabled 列表在此统一生效——
+    全量批、增量批的入口都经过本函数/同源过滤，停一个平台只需改那一行。
+    &quot;&quot;&quot;
+    pf = list(load_topics().get(&quot;settings&quot;, {}).get(&quot;platforms&quot;, [&quot;wb&quot;, &quot;xhs&quot;, &quot;</div><div class='ft'>第 22 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>  dy&quot;]))
+    return platform_switch.filter_enabled(pf)
+ 
+ 
+def max_comments_from_topics() -&gt; int:
+    &quot;&quot;&quot;全量爬取单帖评论上限（topics.yaml settings.max_comments_per_post，默认 30
+  ）。&quot;&quot;&quot;
+    return int(load_topics().get(&quot;settings&quot;, {}).get(&quot;max_comments_per_post&quot;, 30
+  ))
+ 
+ 
+# ---------------- 命中判定 ----------------
+ 
+def _ci(words) -&gt; list[str]:
+    &quot;&quot;&quot;小写去重排序，供子串命中。&quot;&quot;&quot;
+    return sorted({w.strip().lower() for w in words if w and w.strip()})
+ 
+ 
+def hits_any(text: str, words_ci: list[str]) -&gt; bool:
+    if not text:
+        return False
+    t = text.lower()
+    return any(w in t for w in words_ci)
+ 
+ 
+def post_content(row: dict) -&gt; str:
+    &quot;&quot;&quot;属地/主题判定文本 = 帖子正文 content。
+ 
+    刻意不含 keyword：keyword 只是搜索词（如「太原」「太原曝光」），把搜索词
+    当作帖子属地证据会导致全国性热帖被误判为太原属地（2026-08-27 用户反馈的
+    「甲醛白菜/交通事故/宁宁和孩子」等非属地帖进入报告即由此而来）。
+    &quot;&quot;&quot;
+    return row.get(&quot;content&quot;) or &quot;&quot;
+ 
+ 
+# ---------------- 属地判定（三档，2026-08-29）----------------
+# 背景：本溪消防帖（「滨河路消防救援站」，辽宁）命中属地词「滨河路」误入太原简报
+  ——
+# 滨河路为全国通名，外地误命中概率高。修复：属地词库（属地兜底词库.txt）按
+# 「判定档位」列分三档，逻辑内聚于词库单一文件：
+#   ① 强档（城市标准名及别称 + 行政区划 + 官方媒体）：单命中即属地
+#      （太原/并州/晋阳/小店区/太原发布…，无歧义）
+#   ② 专属档（地标/俗称中判定档位=专属）：单命中即属地
+#      （晋祠/汾河/柳巷/钟楼街/晋阳湖/南中环/太钢…，全国唯一或含城市名）
+#   ③ 需伴随档（地标/俗称中判定档位=需伴随）：命中 + 同帖出现「城市标准名及别称
+  」
+#      才属地（解放路/体育路/城中村/双塔/龙城大街/滨河路…，全国通名或多城同名）
+# 判定仅在展示/剪枝层生效（is_shudi_text）；抓取层 shudi_words() 仍为 OR 全量，
+# 不因分级而漏抓（抓取靠搜索词召回，判定靠正文证据，2026-08-27 铁律）。
+# 已知边界：专属档判定用子串匹配，「钟楼街」会匹配「钟楼街区」（无歧义、方向正确</div><div class='ft'>第 23 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>  ），
+# 「汾河」会匹配「汾河水库」/「汾河边」等（均为太原语境、方向正确）。
+ 
+_SHUDI_TIERS: dict[str, frozenset[str]] | None = None
+ 
+# 官方媒体与政务账号子类词（黄河新闻网/山西晚报/太原晚报…）单独成档 &quot;media&quot;，
+# 不再无条件强命中（2026-08-31 文燕帖事故）：这类媒体常以「（媒体名）」署名或
+# #话题标签# 形式转发全国/外地新闻，正文本身不指向日志发生地，单独命中会把
+# 全国性灾害报道误判为太原属地（如「女警文燕吉隆口岸失联」帖仅署名黄河新闻网）。
+# 判定改法：命中前先剥离署名/媒体话题（见 _strip_signature），
+#   - 仅以剥离形式出现（纯署名/纯媒体标签）→ 不算独立属地证据；
+#   - 内联正文出现（如「黄河新闻网记者调查…」）→ 仍算强命中。
+# 已知边界：含城市名的媒体词（太原晚报/太原发布…）即使纯署名出现，其子串「太原」
+# 仍命中城市强档（不剥标签里的城市名是有意的——#太原身边事# 类标签是真属地信号）
+  。
+# 此类「本地媒体转发全国新闻」残留误判由第二道闸兜底：分析层 is_local_issue
+# （见 analyze.py prompt 与 report.py 关注事件子节）。
+_DECOR_HASHTAG = re.compile(r&quot;#[^#\n]+#&quot;)
+_DECOR_PAREN = re.compile(r&quot;[（(]([^（）()]*)[）)]&quot;)
+ 
+ 
+def _strip_signature(text: str, media_words: frozenset[str]) -&gt; str:
+    &quot;&quot;&quot;剥离「（媒体名）」署名与含媒体名的 #话题标签#，返回剥离后的正文（小写）。
+ 
+    只剥离**含媒体词**的括号/标签片段，避免误伤带真实属地信号的括号（如
+    「（来源：太原市疫情防控指挥部）」不含媒体词 → 原样保留）：
+      - #…# 标签：含媒体词才剥（保留 #太原身边事# 这类含城市名的真实属地标签）；
+      - （…）/(…)：短署名式（≤24 字）且含媒体词才剥。
+    &quot;&quot;&quot;
+    text = _DECOR_HASHTAG.sub(
+        lambda m: &quot; &quot; if any(w in m.group(0) for w in media_words) else m.group(
+  0), text)
+    text = _DECOR_PAREN.sub(
+        lambda m: &quot; &quot; if len(m.group(1)) &lt;= 24
+        and any(w in m.group(1) for w in media_words) else m.group(0), text)
+    return text
+ 
+ 
+def derive_shudi_tiers(entries) -&gt; dict:
+    &quot;&quot;&quot;纯函数：属地词库条目 → 判定集合（供 _shudi_tiers 与校验工具共用）。
+ 
+    entries: keyword_utils.load_wordlib(&quot;shudi&quot;) 形态的 dict 列表
+             （word/category/word_type/match_logic/judgment_tier/note）。
+ 
+    返回 dict，键：
+      &quot;city&quot;:      城市标准名及别称（强档中子类=城市标准名及别称的词，小写集合）
+      &quot;strong&quot;:    单命中即属地（城市标准名及别称 + 行政区划，不含官方媒体词）
+      &quot;media&quot;:     官方媒体与政务账号子类词（需先剥离署名/媒体标签再判命中，见上
+  ）
+      &quot;exclusive&quot;: 单命中即属地（档位=专属且匹配逻辑非「与X共现」）</div><div class='ft'>第 24 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>      &quot;paired&quot;:    需伴随档（匹配逻辑=「与X共现」或档位=需伴随）
+      &quot;pair_anchors&quot;: 伴随锚点集（从匹配逻辑列解析的具体伴随目标词 + city 档）
+    需伴随档命中时须同帖命中 pair_anchors 中任一词才判属地；
+    默认伴随目标为 city 档（城市标准名及别称），匹配逻辑列可声明具体词列表
+    （如「太原/并州/晋阳」）覆盖之。
+    &quot;&quot;&quot;
+    city: set[str] = set()
+    strong: set[str] = set()
+    media: set[str] = set()
+    exclusive: set[str] = set()
+    paired: set[str] = set()
+    pair_anchors: set[str] = set()
+    for e in entries:
+        w = (e[&quot;word&quot;] or &quot;&quot;).strip().lower()
+        tier = (e.get(&quot;judgment_tier&quot;) or &quot;&quot;).strip()
+        logic = (e.get(&quot;match_logic&quot;) or &quot;&quot;).strip()
+        cat = (e.get(&quot;category&quot;) or &quot;&quot;).strip()
+        if not w:
+            continue
+        # 判定档位为主，匹配逻辑列作覆盖：
+        # 词库「匹配逻辑」列对绝大多数词统一写「单独命中即全量抓取（OR）」
+        # ——这是抓取层语义（搜索召回，OR 全量），不改变判定层档位；
+        # 仅当匹配逻辑声明「与X共现」时才覆盖档位 → 需伴随档（X=伴随目标）。
+        if logic.startswith(&quot;与&quot;) and &quot;共现&quot; in logic:
+            paired.add(w)
+            target = logic[1:].split(&quot;共现&quot;)[0].strip()
+            if target == &quot;城市标准名及别称&quot;:
+                pass  # 默认伴随 city 档
+            elif target:
+                # 具体词列表（/、,，分隔）→ 各自成为伴随锚点
+                for t in re.split(r&quot;[/、,，]&quot;, target):
+                    t = t.strip().lower()
+                    if t:
+                        pair_anchors.add(t)
+        elif cat == &quot;官方媒体与政务账号&quot;:
+            # 媒体词单独成档（不并入无条件强命中）；档位判断优先于子类的例外
+            media.add(w)
+        elif tier == &quot;强&quot;:
+            strong.add(w)
+            if cat == &quot;城市标准名及别称&quot;:
+                city.add(w)
+        elif tier == &quot;专属&quot;:
+            exclusive.add(w)
+        elif tier == &quot;需伴随&quot;:
+            paired.add(w)
+        else:
+            # 未标注档位/逻辑（旧词库兼容）：按子类兜底
+            if cat == &quot;城市标准名及别称&quot;:
+                strong.add(w)
+                city.add(w)</div><div class='ft'>第 25 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>            elif cat == &quot;行政区划&quot;:
+                strong.add(w)
+            else:
+                exclusive.add(w)
+    # city 档词默认也是伴随锚点（「城市标准名及别称」即伴随目标）
+    pair_anchors |= city
+    return {&quot;city&quot;: frozenset(city), &quot;strong&quot;: frozenset(strong),
+            &quot;media&quot;: frozenset(media),
+            &quot;exclusive&quot;: frozenset(exclusive), &quot;paired&quot;: frozenset(paired),
+            &quot;pair_anchors&quot;: frozenset(pair_anchors)}
+ 
+ 
+def _shudi_tiers() -&gt; dict:
+    &quot;&quot;&quot;属地词判定集合（懒加载缓存）。推导逻辑见 derive_shudi_tiers。&quot;&quot;&quot;
+    global _SHUDI_TIERS
+    if _SHUDI_TIERS is not None:
+        return _SHUDI_TIERS
+    _SHUDI_TIERS = derive_shudi_tiers(load_wordlib(&quot;shudi&quot;))
+    return _SHUDI_TIERS
+ 
+ 
+ 
+def is_shudi_text(text: str) -&gt; bool:
+    &quot;&quot;&quot;帖子正文是否太原属地（三档判定 + 媒体署名降档，正文 content 为唯一证据，
+  搜索词不作证据）。
+ 
+    - 命中强档（城市名/别称、行政区划，匹配逻辑=单独命中）→ 属地
+    - 命中专属档地标词（晋祠/汾河/柳巷/钟楼街/晋阳湖/南中环/太钢…）→ 属地
+    - 命中官方媒体词（media 档，黄河新闻网/山西晚报…）：**先剥离「（媒体名）」
+      署名与含媒体词的 #话题标签# 再判**——内联正文出现才算独立属地证据；
+      仅署名/标签形式出现不算（2026-08-31 文燕帖：全国性灾害稿仅以
+      「（黄河新闻网）」结尾署名，此前被误判太原属地混入晚报负面预警）
+    - 仅命中需伴随档词（解放路/体育路/城中村/双塔/龙城大街/滨河路…）→
+      须同帖命中伴随锚点（城市标准名及别称 或 匹配逻辑列声明的具体词）才属地
+    三档划分由词库「判定档位」+「匹配逻辑」列声明（属地兜底词库.txt），
+    媒体降档为代码层统一规则（对全部官方媒体与政务账号子类词生效）。
+    逻辑内聚于单一文件。口径与 report.py 展示层、批次简报预警层一致（共用本函数
+  ）；
+    2026-08-29 本溪帖事故后引入（原 _SHUDI_WEAK 弱信号集被本逻辑覆盖）。
+    &quot;&quot;&quot;
+    if not text:
+        return False
+    t = text.lower()
+    tiers = _shudi_tiers()
+    if any(w in t for w in tiers[&quot;strong&quot;]):
+        return True
+    if any(w in t for w in tiers[&quot;exclusive&quot;]):
+        return True
+    body = _strip_signature(t, tiers[&quot;media&quot;])
+    if any(w in body for w in tiers[&quot;media&quot;]):</div><div class='ft'>第 26 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>        return True
+    if any(w in body for w in tiers[&quot;paired&quot;]):
+        return any(a in body for a in tiers[&quot;pair_anchors&quot;])
+    return False
+ 
+ 
+# ---------------- 采集渠道分桶（属地率口径拆分，2026-10-27）----------------
+# 背景：晚报/大屏的「属地率」把四类性质完全不同的采集输入混在同一个分母里：
+#   ① local   本地定向词（太原/并州/晋祠/迎泽区…）——搜索词本身即本地专名，
+#             抓回来的正文必然含本地名，属地率实测稳定在 78~96%
+#   ② media   官方媒体账号词（太原晚报/黄河新闻网…）——常以署名形式转发全国新闻，
+#             属地率 24~69%，且随当日新闻结构变化
+#   ③ paired  需伴随档地标词（双塔/解放路/城中村/太重…）——判定规则本身要求
+#             同帖另有城市锚点，属地率天然只有 0~7%
+#   ④ generic 通用主题词（火灾/坠楼/医保/绕路/热榜…）——按「太原 X」搜，
+#             平台仍返回全国内容，属地率 1~64%，随当日跑了哪批词剧烈跳动
+# 四类混算的结果：属地率在 5.7%~75.7% 之间跳 13 倍（2026-10-20~26 实测），
+# 既解释不了也无法做趋势。拆桶后**只用 ① 计算「定向命中率」**——这是跨日可比的
+# 采集质量指标；②③④ 只报条数，不参与比率。
+# 注意：分桶只影响「怎么读这个数」，不影响 is_local 判定本身（后者仍只看正文）。
+CHANNEL_LOCAL = &quot;local&quot;
+CHANNEL_MEDIA = &quot;media&quot;
+CHANNEL_PAIRED = &quot;paired&quot;
+CHANNEL_GENERIC = &quot;generic&quot;
+CHANNEL_LABELS = {
+    CHANNEL_LOCAL: &quot;本地定向词&quot;,
+    CHANNEL_MEDIA: &quot;媒体账号词&quot;,
+    CHANNEL_PAIRED: &quot;需伴随地标词&quot;,
+    CHANNEL_GENERIC: &quot;通用主题词&quot;,
+}
+ 
+ 
+def keyword_channel(keyword: str | None) -&gt; str:
+    &quot;&quot;&quot;采集关键词 → 采集渠道桶（local/media/paired/generic）。
+ 
+    判定依据与 is_shudi_text 同源（都来自属地词库档位），因此改词库时分桶自动跟
+  随。
+    「热榜」是热榜通道的占位关键词（T3），归 generic（其正文来自域外流量池）。
+    &quot;&quot;&quot;
+    k = (keyword or &quot;&quot;).strip().lower()
+    if not k:
+        return CHANNEL_GENERIC
+    tiers = _shudi_tiers()
+    if k in tiers[&quot;strong&quot;] or k in tiers[&quot;exclusive&quot;]:
+        return CHANNEL_LOCAL
+    if k in tiers[&quot;media&quot;]:
+        return CHANNEL_MEDIA
+    if k in tiers[&quot;paired&quot;]:
+        return CHANNEL_PAIRED
+    return CHANNEL_GENERIC</div><div class='ft'>第 27 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'> 
+ 
+def channel_stats(rows) -&gt; dict:
+    &quot;&quot;&quot;按采集渠道统计「投放量 / 属地命中」，供报告与体检共用。
+ 
+    rows: 至少含 keyword 与 is_local（或属地判定结果）的行；本函数不做判定，
+          属地一律取行上的 is_local（与报告口径同源，已物化）。
+    返回 {channel: {&quot;posts&quot;: n, &quot;local&quot;: m}}，另附 &quot;total&quot; 汇总与 &quot;local_hit_rat
+  e&quot;。
+    &quot;&quot;&quot;
+    stats = {c: {&quot;posts&quot;: 0, &quot;local&quot;: 0} for c in CHANNEL_LABELS}
+    for r in rows:
+        ch = keyword_channel(r[&quot;keyword&quot;] if &quot;keyword&quot; in r.keys() else &quot;&quot;)
+        stats[ch][&quot;posts&quot;] += 1
+        if int(r[&quot;is_local&quot;] or 0):
+            stats[ch][&quot;local&quot;] += 1
+    total = {&quot;posts&quot;: sum(v[&quot;posts&quot;] for v in stats.values()),
+             &quot;local&quot;: sum(v[&quot;local&quot;] for v in stats.values())}
+    stats[&quot;total&quot;] = total
+    # 定向命中率 = 本地定向词采集内的属地占比（分母为 0 时返回 None，避免假 0）
+    stats[&quot;local_hit_rate&quot;] = (stats[CHANNEL_LOCAL][&quot;local&quot;] / stats[CHANNEL_LOC
+  AL][&quot;posts&quot;]
+                               if stats[CHANNEL_LOCAL][&quot;posts&quot;] else None)
+    return stats
+ 
+ 
+def heat_of(row: dict) -&gt; int:
+    &quot;&quot;&quot;热度 = 点赞 + 评论 + 转发（posts 表字段口径，与 get_hot_articles 一致）。
+  &quot;&quot;&quot;
+    return (int(row.get(&quot;liked_count&quot;) or 0) + int(row.get(&quot;comment_count&quot;) or 0
+  )
+            + int(row.get(&quot;share_count&quot;) or 0))
+ 
+ 
+# ---------------- 同城热搜话题的属地分档（2026-10-22 P3）----------------
+# 背景：微博「太原同城热搜」是官方按经纬度定位的榜单，但内容来自本地流量池，
+# 域外话题同样会入榜（实测 12 条里 5 条纯域外：河南交通广播的社会新闻、
+# 澎湃的劳动争议案、大皖的幼儿园视频、三湘的山西大同降雪…）。此前报告只在
+# 文案里注一句「话题未必是太原事件」，实际仍把域外话题当本地热度加权，
+# T3 采集也照单全收拿去当搜索词（域外话题的属地正文命中率接近 0，纯烧配额）。
+# 分档口径（可解释、可回查，不用模型）：
+#   ty   太原属地：话题含太原强/专属档词，或该话题已有属地帖命中（铁证）
+#   prov 山西省内：话题含「山西」或省内地市名（省级政策/省内事件，对太原仍有相关
+  性）
+#   out  域外流量池：其余 → 报告折叠、不计热榜加权、不作 T3 搜索词
+PROV_MARKERS = (&quot;山西&quot;, &quot;晋地&quot;, &quot;三晋&quot;, &quot;晋商&quot;, &quot;晋剧&quot;, &quot;晋菜&quot;,
+                &quot;大同&quot;, &quot;朔州&quot;, &quot;忻州&quot;, &quot;阳泉&quot;, &quot;晋中&quot;, &quot;吕梁&quot;,
+                &quot;临汾&quot;, &quot;运城&quot;, &quot;长治&quot;, &quot;晋城&quot;)
+ 
+ </div><div class='ft'>第 28 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>def classify_hot_topic(keyword: str, local_hits: int = 0) -&gt; str:
+    &quot;&quot;&quot;同城热搜话题属地分档 → &#x27;ty&#x27; / &#x27;prov&#x27; / &#x27;out&#x27;（见上注释）。
+ 
+    local_hits：该话题下「正文命中属地词的帖数」，&gt;0 视为铁证（即使话题词本身
+    不含地名，如「闪身到太原赏秋景」被改写、或本地梗话题）。
+    &quot;&quot;&quot;
+    kw = str(keyword or &quot;&quot;).strip()
+    if local_hits &gt; 0:
+        return &quot;ty&quot;
+    if not kw:
+        return &quot;out&quot;
+    if is_shudi_text(kw):
+        return &quot;ty&quot;
+    if any(m in kw for m in PROV_MARKERS):
+        return &quot;prov&quot;
+    return &quot;out&quot;
+ 
+ 
+# ---------------- 时间窗口 ----------------
+ 
+# xlsx L1314-1318：full [前日启动锚点,今日启动锚点)≈(now-24h,now)（2026-09-02 起
+   00:00 起跑）；
+# 18 [今日00:00, 今日18:00)≈(now-18h,now)——2026-10-19 由 15:00 批改点，锚点仍对
+  齐 00:00 全量起点
+# 15 [今日00:00, 今日15:00)≈(now-15h,now)——锚点对齐全量起点，消除 00:00~03:00 缝
+#（旧 12h 配 03:00 全量；全量改 00:00 起后若仍取 12h，凌晨 0~3 点发布的帖子
+#  会被 15:00 批出窗剪掉、要到次日全量才补回，晚报当日口径缺一截，2026-09-02 修
+  订）。
+# 10 [前日22:00,今日10:00)≈(now-12h,now)；16 [今日10:00,16:00)；22 [今日16:00,22
+  :00)。【10/16/22 已停用】
+WINDOW_HOURS = {&quot;full&quot;: 24, &quot;18&quot;: 18, &quot;15&quot;: 15, &quot;10&quot;: 12, &quot;16&quot;: 6, &quot;22&quot;: 6}
+ 
+ 
+def window_for(batch: str, now: datetime | None = None) -&gt; tuple[datetime, datet
+  ime]:
+    &quot;&quot;&quot;固定窗口（铁律 #1）。batch ∈ full/18/15（10/16/22 已停用，现跑 18）。&quot;&quot;&quot;
+    if batch not in WINDOW_HOURS:
+        raise ValueError(f&quot;未知窗口类型: {batch}（可选 full/18/15/10/16/22）&quot;)
+    now = now or datetime.now()
+    return now - timedelta(hours=WINDOW_HOURS[batch]), now
+ 
+ 
+# ---------------- 新帖与剪枝 ----------------
+ 
+def all_post_ids(conn) -&gt; set[str]:
+    return {r[0] for r in conn.execute(&quot;SELECT id FROM posts&quot;)}
+ 
+ 
+def new_post_ids(conn, snapshot: set[str]) -&gt; list[str]:
+    return sorted(all_post_ids(conn) - snapshot)</div><div class='ft'>第 29 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'> 
+ 
+def prune_posts(conn, new_ids: list[str], start: datetime, end: datetime,
+                keep_filter=None) -&gt; dict:
+    &quot;&quot;&quot;剪枝不合规的「本次新增」帖子（时间窗口 / AND 条件），删帖同步删其评论。
+ 
+    只触碰 new_ids（本次运行新增），历史帖子与既有评论永不触碰（铁律 #2/#8）。
+    keep_filter: fn(post_row dict) -&gt; bool；None 时仅时间窗口过滤。
+    published_at 为 None 的帖子无法验证窗口 → 按出窗处理（严格窗口）。
+    返回 {&quot;kept&quot;, &quot;dropped_window&quot;, &quot;dropped_filter&quot;}。
+    &quot;&quot;&quot;
+    if not new_ids:
+        return {&quot;kept&quot;: 0, &quot;dropped_window&quot;: 0, &quot;dropped_filter&quot;: 0}
+    s = start.strftime(&quot;%Y-%m-%d %H:%M:%S&quot;)
+    e = end.strftime(&quot;%Y-%m-%d %H:%M:%S&quot;)
+    kept = dw = df = 0
+    drop: list[str] = []
+    for pid in new_ids:
+        row = conn.execute(&quot;SELECT * FROM posts WHERE id=?&quot;, (pid,)).fetchone()
+        if row is None:
+            continue
+        d = dict(row)
+        pa = d.get(&quot;published_at&quot;)
+        if not (pa is not None and s &lt;= pa &lt; e):
+            drop.append(pid)
+            dw += 1
+            continue
+        if keep_filter is not None and not keep_filter(d):
+            drop.append(pid)
+            df += 1
+            continue
+        kept += 1
+    for pid in drop:
+        conn.execute(&quot;DELETE FROM comments WHERE post_id=?&quot;, (pid,))
+        # 2026-10-22：派生行同步清理（旧版漏删 → 实测 12306 条孤儿预警，
+        # 把负面临界统计放大 7 倍；app_layer 每次运行也会兜底清一次）
+        conn.execute(&quot;DELETE FROM warnings WHERE post_id=?&quot;, (pid,))
+        conn.execute(&quot;DELETE FROM post_tags WHERE post_id=?&quot;, (pid,))
+        # 2026-10-22 补：分析与失败台账也是帖子派生数据，漏删会留下 1711 条孤儿
+  分析行，
+        # 污染周报/情感分布等按 analyses 全表统计的口径（同 warnings 孤儿问题的
+  同类）
+        conn.execute(&quot;DELETE FROM analyses WHERE post_id=?&quot;, (pid,))
+        conn.execute(&quot;DELETE FROM analyze_failures WHERE post_id=?&quot;, (pid,))
+        conn.execute(&quot;DELETE FROM posts WHERE id=?&quot;, (pid,))
+    conn.commit()
+    print(f&quot;[prune] 新增帖 {len(new_ids)}: 保留 {kept} | 出窗删 {dw} | AND 不满
+  足删 {df}&quot;)
+    return {&quot;kept&quot;: kept, &quot;dropped_window&quot;: dw, &quot;dropped_filter&quot;: df}
+ </div><div class='ft'>第 30 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'> 
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:
+    print(&quot;[sync] 需用 MediaCrawler venv 的 python 运行：&quot;,
+          r&quot;vendor\MediaCrawler\.venv\Scripts\python.exe scripts\xhs_cookie_from
+  _cdp.py&quot;)
+    sys.exit(2)
+ 
+ 
+def main():
+    import yaml
+    cfg = yaml.safe_load((ROOT / &quot;config&quot; / &quot;cdp.yaml&quot;).read_text(encoding=&quot;utf-
+  8&quot;)) or {}
+    port = int(cfg.get(&quot;debug_port&quot;, 9222))
+    with sync_playwright() as p:
+        try:
+            browser = p.chromium.connect_over_cdp(f&quot;http://127.0.0.1:{port}&quot;)
+        except Exception as e:  # noqa: BLE001
+            print(f&quot;[sync] CDP 连接失败（Chrome 未开？）：{e}&quot;)
+            return 1
+        ctx = browser.contexts[0] if browser.contexts else None
+        if ctx is None:
+            print(&quot;[sync] 无浏览器上下文 → 不动文件&quot;)
+            browser.close()
+            return 1
+        cookies = ctx.cookies(&quot;https://www.xiaohongshu.com&quot;)
+        ws = next((c for c in cookies if c[&quot;name&quot;] == &quot;web_session&quot;), None)
+        browser.close()  # connect_over_cdp 的 close 仅断开 CDP 连接，不关真实 C
+  hrome（#48 已验证）
+    if not ws or not ws.get(&quot;value&quot;):
+        print(&quot;[sync] Chrome 里无 xiaohongshu web_session（未登录？）→ 不动文件&quot;
+  )
+        return 3
+    val = ws[&quot;value&quot;]
+    f = ROOT / &quot;config&quot; / &quot;xhs_cookies.txt&quot;
+    old = f.read_text(encoding=&quot;utf-8&quot;, errors=&quot;replace&quot;) if f.exists() else &quot;&quot;
+    same = bool(re.search(re.escape(val), old))
+    if not same and f.exists():
+        # 2026-11-09：值变了才备份。修失败时能一键回滚到上一枚 cookie。
+        bak = f.with_suffix(f&quot;.txt.bak-{datetime.now():%Y%m%d-%H%M%S}&quot;)
+        shutil.copy2(f, bak)
+        print(f&quot;[sync] 旧值已备份 → config/{bak.name}&quot;)
+    f.write_text(f&quot;web_session={val}\n&quot;, encoding=&quot;utf-8&quot;)
+    exp = ws.get(&quot;expires&quot;, -1)
+    exp_s = &quot;session&quot; if exp &lt; 0 else datetime.fromtimestamp(exp).strftime(&quot;%Y-%
+  m-%d&quot;)
+    fp = hashlib.md5(val.encode()).hexdigest()[:8]
+    print(f&quot;[sync] {&#x27;已一致，仅规范格式&#x27; if same else &#x27;已刷新&#x27;}：config/xhs_cook
+  ies.txt &quot;</div><div class='ft'>第 31 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>          f&quot;(web_session len={len(val)}, fp={fp}, domain={ws.get(&#x27;domain&#x27;)}, exp
+  ires={exp_s})&quot;)
+    if same:
+        print(&quot;[sync] 值未变化 → 说明**登录动作没发生**（Chrome 里仍是那枚旧会话
+  ），&quot;
+              &quot;不是 cookie 过期；请先在专用 Chrome 扫码登录，再跑本脚本。&quot;)
+    return 0
+ 
+ 
+if __name__ == &quot;__main__&quot;:
+    sys.exit(main())
+&quot;&quot;&quot;xhs 最小验证探针（2026-10-23）
+ 
+目的：在不入库、不发简报、不动词表/config 的前提下，用少量属地词跑一片 xhs 搜索
+  ，
+判断「461 到底是不是采集量导致的」——这是决定要不要恢复 xhs 采集的前置实验。
+ 
+为什么只跑 3 个词：xhs 搜索一页固定返回 20 条，且 `core.py:147` 会把
+CRAWLER_MAX_NOTES_COUNT &lt; 20 的值强制抬回 20（config/platforms.yaml 的
+notes_per_keyword 对 xhs 不生效）。所以 xhs 的采集量只能靠「词数」线性压，
+3 词 × 1 页 = 3 次搜索 + ≤60 次详情，是能产生有效判读的最小样本。
+ 
+判读口径（三种结局，对应三种完全不同的处置）：
+  ① `Login state result: False`         → cookie 失效，换 web_session 即可（与量
+  无关）
+  ② 有 CAPTCHA/461 且搜索成功页数为 0    → 账号/设备/出口已被标记，**压量无用**
+  ③ 搜索有返回、能落 note                → 链路可用，可以谈恢复
+ 
+用法：
+  .venv\\Scripts\\python.exe scripts\\xhs_probe.py
+  .venv\\Scripts\\python.exe scripts\\xhs_probe.py --words 太原,小店区
+&quot;&quot;&quot;
+from __future__ import annotations
+ 
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+ 
+ROOT = Path(__file__).resolve().parent.parent
+PIPE = ROOT / &quot;pipeline&quot;
+if str(PIPE) not in sys.path:
+    sys.path.insert(0, str(PIPE))
+ 
+import gbk_guard  # noqa: F401  (计划任务 GBK 控制台守卫)</div><div class='ft'>第 32 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>import platform_switch  # noqa: E402
+from collect_social import RISK_COOLDOWN_FILE, crawl  # noqa: E402
+ 
+CRAWL_LOG = ROOT / &quot;logs&quot; / &quot;xhs_crawl.log&quot;
+# 默认取「大词 + 两个核心城区」：大词最容易被风控盯，城区词最贴近真实的属地发现
+  需求
+DEFAULT_WORDS = [&quot;太原&quot;, &quot;小店区&quot;, &quot;迎泽区&quot;]
+ 
+ 
+def _log_size() -&gt; int:
+    try:
+        return CRAWL_LOG.stat().st_size
+    except OSError:
+        return 0
+ 
+ 
+def clear_cooldown(platform: str = &quot;xhs&quot;) -&gt; str:
+    &quot;&quot;&quot;清掉该平台的冷却记录。
+ 
+    为什么默认要清：探针常在「刚失败一次、冷却 4h」之后马上重测（比如刚换了新 co
+  okie），
+    不清的话 crawl() 第一件事就是 in_risk_cooldown → 直接跳过，什么都验证不出来
+  。
+    &quot;&quot;&quot;
+    try:
+        data = json.loads(RISK_COOLDOWN_FILE.read_text(encoding=&quot;utf-8&quot;))
+    except (OSError, ValueError):
+        return &quot;无冷却文件&quot;
+    if platform not in data:
+        return &quot;无冷却记录&quot;
+    try:
+        until = datetime.fromtimestamp(float(data[platform].get(&quot;until&quot;)))
+        old = f&quot;原至 {until:%m-%d %H:%M}&quot;
+    except (TypeError, ValueError, OSError):
+        old = &quot;时间不可解析&quot;
+    data.pop(platform, None)
+    RISK_COOLDOWN_FILE.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2), encoding=&quot;utf-8&quot;)
+    return f&quot;已清除 {platform} 冷却（{old}）&quot;
+ 
+ 
+def _read_since(offset: int) -&gt; str:
+    &quot;&quot;&quot;读本轮新增的 vendor 日志。
+ 
+    2026-10-23 修复：crawl 启动时会把 xhs_crawl.log 截断重写，文件新尺寸可能小于
+    运行前记下的 offset —— 此时 f.seek(offset) 落在 EOF 之后，读到空串，探针误判
+    「无新增日志 / 采到帖子 0 条 / 判定 NO_LOGIN」，而实际采集是成功的
+    （10-23 11:22 那轮即此情况：3 词 60 帖全部落库，报告却是 0）。
+    判据：尺寸回缩即视为日志已轮转，从头读。
+    &quot;&quot;&quot;</div><div class='ft'>第 33 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>    try:
+        size = CRAWL_LOG.stat().st_size
+        if size &lt; offset:
+            offset = 0
+        with open(CRAWL_LOG, &quot;rb&quot;) as f:
+            f.seek(offset)
+            return f.read().decode(&quot;utf-8&quot;, errors=&quot;ignore&quot;)
+    except OSError:
+        return &quot;&quot;
+ 
+ 
+def _today_notes() -&gt; int:
+    &quot;&quot;&quot;今日 search_contents jsonl 的累计行数——日志轮转/偏移失误时的兜底证据。
+ 
+    探针只认「跑前 → 跑后」的差值，所以这个值本身没有意义，差值才有。
+    &quot;&quot;&quot;
+    p = ROOT / &quot;data&quot; / &quot;social_raw&quot; / &quot;xhs&quot; / &quot;jsonl&quot; / f&quot;search_contents_{date
+  time.now():%Y-%m-%d}.jsonl&quot;
+    if not p.exists():
+        return 0
+    try:
+        with open(p, &quot;rb&quot;) as f:
+            return sum(1 for _ in f)
+    except OSError:
+        return 0
+ 
+ 
+def _cookie_meta() -&gt; str:
+    &quot;&quot;&quot;config/xhs_cookies.txt 里这枚 web_session 的概况（长度/指纹/写入时间，不
+  含明文）。
+ 
+    pong=False 时用它区分两种完全不同的情况：
+      · 指纹和你刚粘贴的一致 → 这枚 cookie 本身已经死了（需要重新登录后再取）；
+      · 指纹还是旧的         → 你换了但没生效（文件没保存 / 被注释 / 路径不对）
+  。
+    &quot;&quot;&quot;
+    p = ROOT / &quot;config&quot; / &quot;xhs_cookies.txt&quot;
+    try:
+        mtime = datetime.fromtimestamp(p.stat().st_mtime)
+        txt = p.read_text(encoding=&quot;utf-8&quot;, errors=&quot;ignore&quot;)
+    except OSError:
+        return &quot;文件缺失（会回落 qrcode 扫码）&quot;
+    for line in txt.splitlines():
+        line = line.strip()
+        if line.startswith(&quot;web_session=&quot;):
+            v = line.split(&quot;=&quot;, 1)[1]
+            fp = hashlib.md5(v.encode()).hexdigest()[:8]
+            return f&quot;web_session 长度 {len(v)} / 指纹 {fp} / 写入 {mtime:%Y-%m-%
+  d %H:%M}&quot;
+    return &quot;未填 web_session（会回落 qrcode 扫码）&quot;</div><div class='ft'>第 34 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'> 
+ 
+def analyze(seg: str) -&gt; dict:
+    &quot;&quot;&quot;从本片新增的 vendor 日志段里抽取判读指标。&quot;&quot;&quot;
+    pong_false = &quot;Login state result: False&quot; in seg
+    pong_true = &quot;Login state result: True&quot; in seg
+    captcha = len(re.findall(r&quot;CAPTCHA appeared&quot;, seg))
+    verify_types = sorted(set(re.findall(r&quot;Verifytype:\s*(\d+)&quot;, seg)))
+    # 搜索请求序列（词, 页）；「Search notes response」= 该页真正拿到了数据
+    tries = re.findall(r&quot;search Xiaohongshu keyword:\s*(.+?),\s*page:\s*(\d+)&quot;, 
+  seg)
+    ok_pages = len(re.findall(r&quot;Search notes response&quot;, seg))
+    notes = len(re.findall(r&quot;\[store\.xhs\.update_xhs_note\]&quot;, seg))
+    details = len(re.findall(r&quot;\[get_note_detail_async_task\] Begin get note det
+  ail&quot;, seg))
+    guard = re.findall(r&quot;\[risk-guard:xhs\]\s*(.+)&quot;, seg)
+    first_try = tries[0] if tries else None
+    return {
+        &quot;pong_true&quot;: pong_true,
+        &quot;pong_false&quot;: pong_false,
+        &quot;captcha&quot;: captcha,
+        &quot;verify_types&quot;: verify_types,
+        &quot;tries&quot;: tries,
+        &quot;ok_pages&quot;: ok_pages,
+        &quot;notes&quot;: notes,
+        &quot;details&quot;: details,
+        &quot;guard&quot;: guard,
+        &quot;first_try&quot;: first_try,
+    }
+ 
+ 
+def verdict(a: dict) -&gt; tuple[str, str]:
+    &quot;&quot;&quot;→ (结论短标签, 给人看的一句话解释)&quot;&quot;&quot;
+    if a[&quot;pong_false&quot;]:
+        return (&quot;COOKIE_EXPIRED&quot;,
+                &quot;登录态 pong=False：这枚 web_session 已失效。重新在浏览器登录小
+  红书、&quot;
+                &quot;复制新的 web_session 覆盖 config/xhs_cookies.txt 后再跑本探针。
+  &quot;
+                &quot;（若报告里的指纹与你刚粘贴的一致，说明取到的这枚本身也过期了。
+  ）&quot;)
+    if not a[&quot;pong_true&quot;]:
+        return (&quot;NO_LOGIN&quot;,
+                &quot;日志里没有 pong 结果——浏览器/登录态没跑起来，先查 CDP 9222 与 C
+  hrome 登录状态。&quot;)
+    if a[&quot;captcha&quot;] and a[&quot;ok_pages&quot;] == 0:
+        vt = &quot;/&quot;.join(a[&quot;verify_types&quot;]) or &quot;?&quot;
+        return (&quot;BLOCKED_ON_FIRST&quot;,
+                f&quot;登录态有效，但第一次搜索就被 CAPTCHA(Verifytype {vt}) 拦下 —— 
+  &quot;</div><div class='ft'>第 35 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>                &quot;账号/设备指纹/出口 IP 已被标记，**压缩采集量无效**，只能换出口
+  或换号。&quot;)
+    if a[&quot;ok_pages&quot;] and a[&quot;notes&quot;]:
+        return (&quot;USABLE&quot;,
+                f&quot;搜索成功 {a[&#x27;ok_pages&#x27;]} 页、落库 {a[&#x27;notes&#x27;]} 条帖 —— 链路可
+  用，可以谈恢复采集。&quot;)
+    if a[&quot;ok_pages&quot;] and not a[&quot;notes&quot;]:
+        return (&quot;PARTIAL&quot;,
+                &quot;搜索能通但没落到帖子（多为结果全被去重/剪枝），链路本身是通的，
+  值得再跑一次看。&quot;)
+    return (&quot;NO_DATA&quot;,
+            &quot;没有搜索请求记录 —— 进程可能没真正启动，或超时被杀，看日志尾部。&quot;)
+ 
+ 
+def main() -&gt; int:
+    ap = argparse.ArgumentParser(description=&quot;xhs 最小验证探针（少量词 / 不入库
+  ）&quot;)
+    ap.add_argument(&quot;--words&quot;, default=&quot;,&quot;.join(DEFAULT_WORDS),
+                    help=&quot;逗号分隔关键词（默认 3 个：太原,小店区,迎泽区）&quot;)
+    ap.add_argument(&quot;--out&quot;, default=None, help=&quot;报告落盘路径（默认 logs/xhs_pro
+  be_&lt;ts&gt;.log）&quot;)
+    ap.add_argument(&quot;--keep-cooldown&quot;, action=&quot;store_true&quot;,
+                    help=&quot;保留既有冷却记录（默认先清掉，否则冷却期内会直接跳过验
+  证）&quot;)
+    args = ap.parse_args()
+ 
+    words = [w.strip() for w in args.words.split(&quot;,&quot;) if w.strip()]
+    if not words:
+        print(&quot;[probe] 关键词为空&quot;)
+        return 2
+ 
+    stamp = datetime.now().strftime(&quot;%Y-%m-%d_%H%M&quot;)
+    out = Path(args.out) if args.out else ROOT / &quot;logs&quot; / f&quot;xhs_probe_{stamp}.lo
+  g&quot;
+    lines: list[str] = []
+ 
+    def emit(s: str = &quot;&quot;) -&gt; None:
+        print(s)
+        lines.append(s)
+ 
+    off = _log_size()
+    notes_before = _today_notes()
+    emit(f&quot;=== xhs 最小验证探针 {datetime.now():%Y-%m-%d %H:%M:%S} ===&quot;)
+    emit(f&quot;关键词 {len(words)} 个：{words}&quot;)
+    emit(f&quot;停采开关：{&#x27;xhs 仍停采（config/platforms.yaml）&#x27; if &#x27;xhs&#x27; in platform
+  _switch.disabled() else &#x27;xhs 已启用&#x27;}&quot;)
+    emit(f&quot;cookie：{_cookie_meta()}&quot;)
+    emit(f&quot;每词条数：{platform_switch.notes_per_keyword(&#x27;xhs&#x27;) or &#x27;未配置（vendo
+  r 默认 20，xhs 实际恒 ≥20）&#x27;}&quot;)
+    emit(&quot;说明：本探针只发搜索请求，不入库、不写简报、不改词表。&quot;)</div><div class='ft'>第 36 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>    emit(&quot;⚠ 注意：本探针**复用 CDP 浏览器会话**，证明的是「浏览器里登录着」，&quot;
+         &quot;**不代表 config/xhs_cookies.txt 对批次有效**——批次会走 login_by_cookie
+  s 注入该文件。&quot;
+         &quot;2026-11-09 的 16 天零产出正是这种情况：文件 cookie 已于 10-24 失效，&quot;
+         &quot;而浏览器会话被平台续期、探针恒为 True。要验文件 cookie 是否可用，&quot;
+         &quot;看批次日志里的 `Login state result`（或跑 scripts/xhs_cookie_from_cdp.
+  py 同步后再看）。&quot;)
+    if not args.keep_cooldown:
+        emit(f&quot;冷却处理：{clear_cooldown(&#x27;xhs&#x27;)}&quot;)
+    emit(&quot;&quot;)
+ 
+    st: dict = {}
+    # 探针目的是复现「这个词的真实供给」，必须关掉详情去重，否则第二次跑同一个词
+    # 会被当成已采过而全部跳过，报告变成「采到 0 条」，看着像词没量。
+    # 预算按「词数 × 20」给足，闸门的其余两档（标题词表）保持生产配置。
+    os.environ[&quot;MC_XHS_DEDUP_DAYS&quot;] = &quot;0&quot;
+    os.environ.setdefault(&quot;MC_XHS_DETAIL_BUDGET&quot;, str(len(words) * 20))
+    t0 = time.time()
+    try:
+        rc = crawl(&quot;xhs&quot;, words, max_comments=0, stats_out=st)
+    except Exception as exc:  # 探针不能让异常吞掉判读
+        emit(f&quot;[probe] crawl 抛异常：{type(exc).__name__}: {exc}&quot;)
+        rc = -999
+    dur = time.time() - t0
+ 
+    seg = _read_since(off)
+    a = analyze(seg)
+    fell_back = 0
+    if not seg.strip():
+        # 日志读不到（轮转/被外部清空）时，用 jsonl 增量兜底，避免把「成功」判成
+   NO_LOGIN
+        fell_back = max(0, _today_notes() - notes_before)
+    tag, why = verdict(a)
+ 
+    emit(&quot;--- 结果 ---&quot;)
+    emit(f&quot;耗时 {dur / 60:.1f} min | crawl rc={rc} | 分片 {st.get(&#x27;chunks_done&#x27;,
+   &#x27;?&#x27;)}/&quot;
+         f&quot;{st.get(&#x27;chunks_total&#x27;, &#x27;?&#x27;)} 完成，跳过 {st.get(&#x27;chunks_skipped&#x27;, &#x27;?
+  &#x27;)}&quot;)
+    emit(f&quot;登录态 pong：{&#x27;True（有效）&#x27; if a[&#x27;pong_true&#x27;] else &#x27;无记录&#x27;}&quot;
+         f&quot;{&#x27; / False（已失效）&#x27; if a[&#x27;pong_false&#x27;] else &#x27;&#x27;}&quot;)
+    emit(f&quot;搜索请求 {len(a[&#x27;tries&#x27;])} 次 → 拿到数据 {a[&#x27;ok_pages&#x27;]} 页&quot;)
+    if a[&quot;first_try&quot;]:
+        emit(f&quot;首个请求：词「{a[&#x27;first_try&#x27;][0]}」第 {a[&#x27;first_try&#x27;][1]} 页&quot;)
+    emit(f&quot;CAPTCHA/461：{a[&#x27;captcha&#x27;]} 次&quot;
+         + (f&quot;（Verifytype {&#x27;/&#x27;.join(a[&#x27;verify_types&#x27;])}）&quot; if a[&quot;verify_types&quot;]
+   else &quot;&quot;))
+    emit(f&quot;采到帖子 {a[&#x27;notes&#x27;]} 条 / 详情请求 {a[&#x27;details&#x27;]} 次&quot;)
+    if fell_back:
+        emit(f&quot;日志不可读，改按 jsonl 增量统计：新增 {fell_back} 条&quot;</div><div class='ft'>第 37 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>             &quot;（判定仅供参考，请看上面的 rc 与耗时）&quot;)
+    if a[&quot;guard&quot;]:
+        emit(&quot;风控护栏：&quot; + &quot; | &quot;.join(a[&quot;guard&quot;][:3]))
+    emit(&quot;&quot;)
+    emit(f&quot;判定【{tag}】{why}&quot;)
+    emit(&quot;&quot;)
+ 
+    # 原始段一并留档：判读有争议时可直接回看，不必翻 3MB 的 xhs_crawl.log
+    emit(&quot;--- 原始日志段（截前 6000 字符）---&quot;)
+    emit(seg[:6000] if seg else &quot;(无新增日志)&quot;)
+ 
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(&quot;\n&quot;.join(lines), encoding=&quot;utf-8&quot;)
+    print(f&quot;\n[probe] 报告已写入 {out}&quot;)
+    return 0 if tag in (&quot;USABLE&quot;, &quot;PARTIAL&quot;) else 1
+ 
+ 
+if __name__ == &quot;__main__&quot;:
+    sys.exit(main())
+﻿# 太原舆情系统 - 双层爬取任务计划配置脚本
+# 以管理员身份运行：右键 -&gt; 使用PowerShell运行（管理员）
+# 按照Excel配置要求创建四个抓取层任务 + 保留原有晚报任务
+#
+# ⚠️ 2026-10-19 注意：本脚本用内置 here-string 覆盖生成 run_*.ps1，
+#    而线上 run_full_crawl.ps1 / run_inc_18.ps1 已加入「出口租约」（批次切手机热
+  点，
+#    见 scripts\egress_lib.ps1、运维笔记 #69/#70）。直接运行会把这些改动冲掉！
+#    需要重建任务时：先备份 run_*.ps1，只取本文件里的任务定义（Action/Trigger/Se
+  ttings），
+#    或改用 scripts\apply_task_changes.ps1 做增量修改。
+ 
+$ErrorActionPreference = &quot;Stop&quot;
+$root = &quot;E:\workspace\ai-sentiment&quot;
+$py = Join-Path $root &quot;.venv\Scripts\python.exe&quot;
+$logDir = Join-Path $root &quot;logs&quot;
+New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+ 
+# 隐藏窗口启动器（2026-09-15）：所有任务动作统一经 wscript 拉起 PowerShell（窗口
+  隐藏），
+# 解决 Interactive 任务每次触发弹蓝框/黑框的问题。启动器 = scripts\run_hidden.vb
+  s
+$vbs = Join-Path $root &quot;scripts\run_hidden.vbs&quot;
+ 
+# ============================================
+# 1. 每日00:00 - 全量爬取任务（2026-09-02 起 03:00→00:00：实测常态 6.4~7.9h，
+#    00:00~08:00 给足低峰预算；软停 6.5h/硬顶 8h 见 crawl_common）
+# ============================================
+$taskName = &quot;ai-sentiment-full&quot;
+$scriptPath = Join-Path $root &quot;run_full_crawl.ps1&quot;
+ </div><div class='ft'>第 38 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'># 创建执行脚本
+@&quot;
+# 全量爬取 - 每日00:00执行
+`$ErrorActionPreference = &quot;Continue&quot;
+`$root = &quot;E:\workspace\ai-sentiment&quot;
+`$py   = Join-Path `$root &quot;.venv\Scripts\python.exe&quot;
+`$stamp   = Get-Date -Format &quot;yyyy-MM-dd_HHmm&quot;
+`$logFile = Join-Path (`$root + &quot;\logs&quot;) &quot;full_`$stamp.log&quot;
+ 
+&quot;=== 全量爬取开始 `$(Get-Date -Format &#x27;yyyy-MM-dd HH:mm:ss&#x27;) ===&quot; | Out-File -Fi
+  lePath `$logFile -Encoding utf8
+ 
+# 全量爬取：过去24小时所有命中属地词的内容（入口：顶层 crawl_full.py）
+&amp; `$py (Join-Path `$root &quot;crawl_full.py&quot;) 2&gt;&amp;1 | Out-File -Append -FilePath `$lo
+  gFile -Encoding utf8
+ 
+&quot;=== 全量爬取结束 `$(Get-Date -Format &#x27;yyyy-MM-dd HH:mm:ss&#x27;) ===&quot; | Out-File -Ap
+  pend -FilePath `$logFile -Encoding utf8
+&quot;@ | Out-File -FilePath $scriptPath -Encoding utf8
+ 
+# 创建任务计划
+$action = New-ScheduledTaskAction -Execute &quot;wscript.exe&quot; -Argument &quot;`&quot;$vbs`&quot; `&quot;$
+  scriptPath`&quot;&quot;
+$trigger = New-ScheduledTaskTrigger -Daily -At 00:00
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
+  ngOnBatteries -StartWhenAvailable
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Se
+  ttings $settings -Description &quot;太原舆情系统 - 每日00:00全量爬取（过去24小时，
+  全主题兜底）&quot; -RunLevel Highest -Force
+Write-Host &quot;✅ 已创建任务：$taskName (每日 00:00 执行)&quot; -ForegroundColor Green
+ 
+ 
+# ============================================
+# 2. 每日10:00 - 高频增量爬取
+# 【08-27 风控降频】已停用：上午 10:00 批次是 xhs 461 风控高发时段
+#   （08-26 09:25 / 08-27 10:26 两次 461 均落在上午），且 03:00 全量已覆盖
+#   [前日03:00, 今日03:00) 窗口，10:00 增量与全量间隔过密。
+#   保留 16:00 + 22:00 两个增量批次（每日 4 采集窗口 → 3）。
+#   如需恢复：取消下面整段注释后重新以管理员运行本脚本。
+# ============================================
+# $taskName = &quot;ai-sentiment-inc-10&quot;
+# $scriptPath = Join-Path $root &quot;run_inc_10.ps1&quot;
+#
+# @&quot;
+# # 高频增量爬取 - 每日10:00执行
+# `$ErrorActionPreference = &quot;Continue&quot;
+# `$root = &quot;E:\workspace\ai-sentiment&quot;
+# `$py   = Join-Path `$root &quot;.venv\Scripts\python.exe&quot;
+# `$stamp   = Get-Date -Format &quot;yyyy-MM-dd_HHmm&quot;
+# `$logFile = Join-Path (`$root + &quot;\logs&quot;) &quot;inc_10_`$stamp.log&quot;</div><div class='ft'>第 39 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>#
+# &quot;=== 高频增量(10:00)开始 `$(Get-Date -Format &#x27;yyyy-MM-dd HH:mm:ss&#x27;) ===&quot; | Out
+  -File -FilePath `$logFile -Encoding utf8
+#
+# # 高频增量：过去12小时四大主题专项抓取（入口：顶层 crawl_incremental.py）
+# &amp; `$py (Join-Path `$root &quot;crawl_incremental.py&quot;) --batch 10 2&gt;&amp;1 | Out-File -A
+  ppend -FilePath `$logFile -Encoding utf8
+#
+# &quot;=== 高频增量(10:00)结束 `$(Get-Date -Format &#x27;yyyy-MM-dd HH:mm:ss&#x27;) ===&quot; | Out
+  -File -Append -FilePath `$logFile -Encoding utf8
+# &quot;@ | Out-File -FilePath $scriptPath -Encoding utf8
+#
+# $action = New-ScheduledTaskAction -Execute &quot;wscript.exe&quot; -Argument &quot;`&quot;$vbs`&quot; `
+  &quot;$scriptPath`&quot;&quot;
+# $trigger = New-ScheduledTaskTrigger -Daily -At 10:00
+# $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfG
+  oingOnBatteries -StartWhenAvailable
+# Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -
+  Settings $settings -Description &quot;太原舆情系统 - 每日10:00高频增量爬取（过去12
+  小时，四大主题）&quot; -RunLevel Highest -Force
+# Write-Host &quot;✅ 已创建任务：$taskName (每日 10:00 执行)&quot; -ForegroundColor Green
+ 
+ 
+ 
+# ============================================
+# 3. 每日18:00 - 高频增量爬取（2026-10-19 由 15:00 改点；08-27 降频：10/16/22 三
+  批 → 单批）
+#    窗口 [今日00:00, 今日18:00)，批次号 18（WINDOW_HOURS[&quot;18&quot;]=18）
+# ============================================
+$taskName = &quot;ai-sentiment-inc-18&quot;
+$scriptPath = Join-Path $root &quot;run_inc_18.ps1&quot;
+ 
+@&quot;
+# 高频增量爬取 - 每日18:00执行
+`$ErrorActionPreference = &quot;Continue&quot;
+`$root = &quot;E:\workspace\ai-sentiment&quot;
+`$py   = Join-Path `$root &quot;.venv\Scripts\python.exe&quot;
+`$stamp   = Get-Date -Format &quot;yyyy-MM-dd_HHmm&quot;
+`$logFile = Join-Path (`$root + &quot;\logs&quot;) &quot;inc_18_`$stamp.log&quot;
+ 
+&quot;=== 高频增量(18:00)开始 `$(Get-Date -Format &#x27;yyyy-MM-dd HH:mm:ss&#x27;) ===&quot; | Out-F
+  ile -FilePath `$logFile -Encoding utf8
+ 
+# 高频增量：窗口 [今日00:00, 今日18:00)（WINDOW_HOURS[&quot;18&quot;]=18）四大主题专项抓取
+  （入口：顶层 crawl_incremental.py）
+&amp; `$py (Join-Path `$root &quot;crawl_incremental.py&quot;) --batch 18 2&gt;&amp;1 | Out-File -App
+  end -FilePath `$logFile -Encoding utf8
+ 
+&quot;=== 高频增量(18:00)结束 `$(Get-Date -Format &#x27;yyyy-MM-dd HH:mm:ss&#x27;) ===&quot; | Out-F
+  ile -Append -FilePath `$logFile -Encoding utf8</div><div class='ft'>第 40 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>&quot;@ | Out-File -FilePath $scriptPath -Encoding utf8
+ 
+$action = New-ScheduledTaskAction -Execute &quot;wscript.exe&quot; -Argument &quot;`&quot;$vbs`&quot; `&quot;$
+  scriptPath`&quot;&quot;
+$trigger = New-ScheduledTaskTrigger -Daily -At 18:00
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
+  ngOnBatteries -StartWhenAvailable
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Se
+  ttings $settings -Description &quot;太原舆情系统 - 每日18:00增量爬取（窗口[今日00:0
+  0,18:00)，四大主题）&quot; -RunLevel Highest -Force
+Write-Host &quot;✅ 已创建任务：$taskName (每日 18:00 执行)&quot; -ForegroundColor Green
+ 
+ 
+# ============================================
+# 4. 原每日16:00/22:00 - 高频增量爬取
+# 【08-27 风控降频】已停用：与 15:00 单批合并，10/16/22 三批 → 15:00 单批。
+#   如需恢复：取消下面整段注释后重新以管理员运行本脚本。
+# ============================================
+# $taskName = &quot;ai-sentiment-inc-16&quot;
+# $scriptPath = Join-Path $root &quot;run_inc_16.ps1&quot;
+#
+# @&quot;
+# # 高频增量爬取 - 每日16:00执行
+# `$ErrorActionPreference = &quot;Continue&quot;
+# `$root = &quot;E:\workspace\ai-sentiment&quot;
+# `$py   = Join-Path `$root &quot;.venv\Scripts\python.exe&quot;
+# `$stamp   = Get-Date -Format &quot;yyyy-MM-dd_HHmm&quot;
+# `$logFile = Join-Path (`$root + &quot;\logs&quot;) &quot;inc_16_`$stamp.log&quot;
+#
+# &quot;=== 高频增量(16:00)开始 `$(Get-Date -Format &#x27;yyyy-MM-dd HH:mm:ss&#x27;) ===&quot; | Out
+  -File -FilePath `$logFile -Encoding utf8
+#
+# # 高频增量：过去6小时四大主题专项抓取（入口：顶层 crawl_incremental.py）
+# &amp; `$py (Join-Path `$root &quot;crawl_incremental.py&quot;) --batch 16 2&gt;&amp;1 | Out-File -A
+  ppend -FilePath `$logFile -Encoding utf8
+#
+# &quot;=== 高频增量(16:00)结束 `$(Get-Date -Format &#x27;yyyy-MM-dd HH:mm:ss&#x27;) ===&quot; | Out
+  -File -Append -FilePath `$logFile -Encoding utf8
+# &quot;@ | Out-File -FilePath $scriptPath -Encoding utf8
+#
+# $action = New-ScheduledTaskAction -Execute &quot;wscript.exe&quot; -Argument &quot;`&quot;$vbs`&quot; `
+  &quot;$scriptPath`&quot;&quot;
+# $trigger = New-ScheduledTaskTrigger -Daily -At 16:00
+# $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfG
+  oingOnBatteries -StartWhenAvailable
+# Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -
+  Settings $settings -Description &quot;太原舆情系统 - 每日16:00高频增量爬取（过去6小
+  时，四大主题）&quot; -RunLevel Highest -Force
+# Write-Host &quot;✅ 已创建任务：$taskName (每日 16:00 执行)&quot; -ForegroundColor Green
+#</div><div class='ft'>第 41 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'># $taskName = &quot;ai-sentiment-inc-22&quot;
+# $scriptPath = Join-Path $root &quot;run_inc_22.ps1&quot;
+#
+# @&quot;
+# # 高频增量爬取 - 每日22:00执行
+# `$ErrorActionPreference = &quot;Continue&quot;
+# `$root = &quot;E:\workspace\ai-sentiment&quot;
+# `$py   = Join-Path `$root &quot;.venv\Scripts\python.exe&quot;
+# `$stamp   = Get-Date -Format &quot;yyyy-MM-dd_HHmm&quot;
+# `$logFile = Join-Path (`$root + &quot;\logs&quot;) &quot;inc_22_`$stamp.log&quot;
+#
+# &quot;=== 高频增量(22:00)开始 `$(Get-Date -Format &#x27;yyyy-MM-dd HH:mm:ss&#x27;) ===&quot; | Out
+  -File -FilePath `$logFile -Encoding utf8
+#
+# # 高频增量：过去6小时四大主题专项抓取（入口：顶层 crawl_incremental.py）
+# &amp; `$py (Join-Path `$root &quot;crawl_incremental.py&quot;) --batch 22 2&gt;&amp;1 | Out-File -A
+  ppend -FilePath `$logFile -Encoding utf8
+#
+# &quot;=== 高频增量(22:00)结束 `$(Get-Date -Format &#x27;yyyy-MM-dd HH:mm:ss&#x27;) ===&quot; | Out
+  -File -Append -FilePath `$logFile -Encoding utf8
+# &quot;@ | Out-File -FilePath $scriptPath -Encoding utf8
+#
+# $action = New-ScheduledTaskAction -Execute &quot;wscript.exe&quot; -Argument &quot;`&quot;$vbs`&quot; `
+  &quot;$scriptPath`&quot;&quot;
+# $trigger = New-ScheduledTaskTrigger -Daily -At 22:00
+# $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfG
+  oingOnBatteries -StartWhenAvailable
+# Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -
+  Settings $settings -Description &quot;太原舆情系统 - 每日22:00高频增量爬取（过去6小
+  时，四大主题）&quot; -RunLevel Highest -Force
+# Write-Host &quot;✅ 已创建任务：$taskName (每日 22:00 执行)&quot; -ForegroundColor Green
+ 
+ 
+# ============================================
+# 5. 每周一 09:00 - 每周复盘（周度统计 + 关键词增删建议，报告落盘 reports/）
+# ============================================
+$taskName = &quot;ai-sentiment-weekly&quot;
+$scriptPath = Join-Path $root &quot;run_weekly_review.ps1&quot;
+ 
+$action = New-ScheduledTaskAction -Execute &quot;wscript.exe&quot; -Argument &quot;`&quot;$vbs`&quot; `&quot;$
+  scriptPath`&quot;&quot;
+$trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday -At 09:00
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
+  ngOnBatteries -StartWhenAvailable
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Se
+  ttings $settings -Description &quot;太原舆情系统 - 每周一09:00周复盘（统计+关键词建
+  议，报告落盘 reports/）&quot; -RunLevel Highest -Force
+Write-Host &quot;✅ 已创建任务：$taskName (每周一 09:00 执行)&quot; -ForegroundColor Green
+ 
+ </div><div class='ft'>第 42 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'># ============================================
+# 6. 每30分钟 - 积压消化（2026-08-28 建议②：积压消化与批次流程解耦，运维笔记 #36
+  ）
+#    触发器：每日 00:00 + CIM 重复模式（Interval=PT30M，无 End = 永久每 30 分钟
+  ）
+#    （PS 5.1 的 -Daily 参数集无重复参数，须 New-CimInstance MSFT_TaskRepetition
+  Pattern 设置）
+#    互斥：logs\.analyze.lock（analyze 内部处理；上一轮未结束则本轮跳过）
+# ============================================
+$taskName = &quot;ai-sentiment-backlog&quot;
+$scriptPath = Join-Path $root &quot;run_backlog.ps1&quot;
+ 
+@&quot;
+# 积压消化 - 每30分钟执行（计划任务 ai-sentiment-backlog，运维笔记 #36，2026-08-
+  28 建议②）
+# 跑 analyze --mode backlog --max-run 400 --workers 6，消化全部未分析帖（热度优
+  先）。
+# 互斥：logs\.analyze.lock（上一轮未结束则本轮直接跳过，analyze 内部 exit 3）。
+# 日志：单滚动文件 logs\backlog_digest.log（每轮带时间戳头尾；超 5MB 轮转为 .old
+  ）。
+`$ErrorActionPreference = &quot;Continue&quot;
+`$root = &quot;E:\workspace\ai-sentiment&quot;
+`$py   = Join-Path `$root &quot;.venv\Scripts\python.exe&quot;
+`$logFile = Join-Path (`$root + &quot;\logs&quot;) &quot;backlog_digest.log&quot;
+ 
+if ((Test-Path `$logFile) -and ((Get-Item `$logFile).Length -gt 5MB)) {
+    Move-Item -Force `$logFile (Join-Path (`$root + &quot;\logs&quot;) &quot;backlog_digest.log
+  .old&quot;)
+}
+ 
+&quot;=== 积压消化开始 `$$(Get-Date -Format &#x27;yyyy-MM-dd HH:mm:ss&#x27;) ===&quot; | Add-Content
+   -Path `$logFile -Encoding utf8
+ 
+&amp; `$py (Join-Path `$root &quot;pipeline\analyze.py&quot;) --mode backlog --limit 0 --max-r
+  un 400 --workers 6 2&gt;&amp;1 | Add-Content -Path `$logFile -Encoding utf8
+ 
+&quot;=== 积压消化结束 `$$(Get-Date -Format &#x27;yyyy-MM-dd HH:mm:ss&#x27;) ===&quot; | Add-Content
+   -Path `$logFile -Encoding utf8
+&quot;@ | Out-File -FilePath $scriptPath -Encoding utf8
+ 
+$action = New-ScheduledTaskAction -Execute &quot;wscript.exe&quot; -Argument &quot;`&quot;$vbs`&quot; `&quot;$
+  scriptPath`&quot;&quot;
+$trigger = New-ScheduledTaskTrigger -Daily -At 00:00
+$rep = New-CimInstance -ClassName &quot;MSFT_TaskRepetitionPattern&quot; -Namespace &quot;Root/
+  Microsoft/Windows/TaskScheduler&quot; -Property @{ Interval = &quot;PT30M&quot; } -ClientOnly
+$trigger.Repetition = $rep
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
+  ngOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeL
+  imit (New-TimeSpan -Hours 1)
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Se</div><div class='ft'>第 43 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>  ttings $settings -Description &quot;太原舆情系统 - 每30分钟积压消化（analyze --mode
+   backlog，与批次流程解耦，运维笔记 #36）&quot; -RunLevel Highest -Force
+Write-Host &quot;✅ 已创建任务：$taskName (每 30 分钟 执行)&quot; -ForegroundColor Green
+ 
+ 
+# ============================================
+# 7. 每30分钟 - 系统健康检查（2026-08-28 待做事项 #4）
+#    检项：积压/锁残留/vLLM 探活/采集日志新鲜度/xhs 会话过期/run_log 尾部
+#    （批次失败 failures= + 近 14h 无 push/brief → 邮件推送停摆）
+#    告警去重：同一指纹 3h 内不重发（state 表 health_last_alerts），恢复发一次&quot;
+  已恢复&quot;
+#    日志：单滚动文件 logs\health_check.log（超 5MB 轮转为 .old）
+# ============================================
+$taskName = &quot;ai-sentiment-health&quot;
+$scriptPath = Join-Path $root &quot;run_health_check.ps1&quot;
+ 
+@&quot;
+# 系统健康检查 - 每30分钟执行（待做事项 #4）
+# 检项：积压/锁/vLLM/采集新鲜度/xhs 会话/run_log 尾部（批次失败+推送停摆）
+# --quiet --send：正常静默；异常发告警邮件（3h 去重），恢复发一次&quot;已恢复&quot;
+`$ErrorActionPreference = &quot;Continue&quot;
+`$root = &quot;E:\workspace\ai-sentiment&quot;
+`$py   = Join-Path `$root &quot;.venv\Scripts\python.exe&quot;
+`$logFile = Join-Path (`$root + &quot;\logs&quot;) &quot;health_check.log&quot;
+ 
+if ((Test-Path `$logFile) -and ((Get-Item `$logFile).Length -gt 5MB)) {
+    Move-Item -Force `$logFile (Join-Path (`$root + &quot;\logs&quot;) &quot;health_check.log.o
+  ld&quot;)
+}
+ 
+&quot;=== 健康检查 `$$(Get-Date -Format &#x27;yyyy-MM-dd HH:mm:ss&#x27;) ===&quot; | Add-Content -Pa
+  th `$logFile -Encoding utf8
+ 
+&amp; `$py (Join-Path `$root &quot;pipeline\health_check.py&quot;) --quiet --send 2&gt;&amp;1 | Add-C
+  ontent -Path `$logFile -Encoding utf8
+`$code = `$LASTEXITCODE
+ 
+&quot;=== 健康检查结束 `$$(Get-Date -Format &#x27;yyyy-MM-dd HH:mm:ss&#x27;) exit=`$$code ===&quot; 
+  | Add-Content -Path `$logFile -Encoding utf8
+exit `$code
+&quot;@ | Out-File -FilePath $scriptPath -Encoding utf8
+ 
+$action = New-ScheduledTaskAction -Execute &quot;wscript.exe&quot; -Argument &quot;`&quot;$vbs`&quot; `&quot;$
+  scriptPath`&quot;&quot;
+$trigger = New-ScheduledTaskTrigger -Daily -At 00:00
+$rep = New-CimInstance -ClassName &quot;MSFT_TaskRepetitionPattern&quot; -Namespace &quot;Root/
+  Microsoft/Windows/TaskScheduler&quot; -Property @{ Interval = &quot;PT30M&quot; } -ClientOnly
+$trigger.Repetition = $rep
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
+  ngOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeL</div><div class='ft'>第 44 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>  imit (New-TimeSpan -Minutes 10)
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Se
+  ttings $settings -Description &quot;太原舆情系统 - 每30分钟健康检查（积压/锁/vLLM/x
+  hs/run_log 尾部，3h 去重告警邮件）&quot; -RunLevel Highest -Force
+Write-Host &quot;✅ 已创建任务：$taskName (每 30 分钟 执行)&quot; -ForegroundColor Green
+ 
+ 
+# ============================================
+# 8. CDP 真实 Chrome 保活（2026-08-31 方案 B，运维笔记 #48）
+#    触发器：登录时 + 每 15 分钟（CIM 重复模式）
+#    作用：确保专用 profile 的真实 Chrome 带 --remote-debugging-port=9222 常开；
+#         MediaCrawler 经 CDP_CONNECT_EXISTING 连它（真实指纹 + 登录态 → 免每日
+  扫码）。
+#    幂等：ensure_chrome_cdp.ps1 检测端口已监听则直接退出，Chrome 挂了才拉起。
+# ============================================
+$taskName = &quot;ai-sentiment-chrome-cdp&quot;
+$scriptPath = Join-Path $root &quot;scripts\ensure_chrome_cdp.ps1&quot;
+ 
+$action = New-ScheduledTaskAction -Execute &quot;wscript.exe&quot; -Argument &quot;`&quot;$vbs`&quot; `&quot;$
+  scriptPath`&quot;&quot;
+$triggerLogon = New-ScheduledTaskTrigger -AtLogOn
+$triggerKeep = New-ScheduledTaskTrigger -Daily -At 00:00
+$repKeep = New-CimInstance -ClassName &quot;MSFT_TaskRepetitionPattern&quot; -Namespace &quot;R
+  oot/Microsoft/Windows/TaskScheduler&quot; -Property @{ Interval = &quot;PT15M&quot; } -Client
+  Only
+$triggerKeep.Repetition = $repKeep
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
+  ngOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeL
+  imit (New-TimeSpan -Minutes 5)
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($triggerLo
+  gon, $triggerKeep) -Settings $settings -Description &quot;太原舆情系统 - CDP 专用真
+  实 Chrome 保活（--remote-debugging-port=9222 常开，方案 B 运维笔记 #48）&quot; -Run
+  Level Highest -Force
+Write-Host &quot;✅ 已创建任务：$taskName (登录时 + 每 15 分钟保活)&quot; -ForegroundColor 
+  Green
+ 
+ 
+# ============================================
+# 9. 每120分钟(2小时) - 微博太原同城热搜榜单刷新（2026-xx 接入；2026-09-15 60→12
+  0 分钟降频）
+#    产物：data/hot/weibo_taiyuan_{hot.json,topics.txt,newsnow.json}
+#    用途：① TrendRadar 晨报线 local_file 数据源（weibo-taiyuan 平台）消费
+#          data/hot/weibo_taiyuan_newsnow.json；② crawl_full 的 T3 本地热榜
+#          用 topics.txt 话题词做微博搜索关键词。
+#    依赖：CDP 真实 Chrome（任务 ai-sentiment-chrome-cdp）在跑且 m.weibo.cn 已登
+  录；
+#          不可用/微博未登录/接口被拦 → 模块静默失败并回落旧榜单，不阻断任何批次
+  。
+#    负载：2 次请求/小时 → 1 次（12 次/天）。同城榜本身 1~2h 才更新，每小时抓重
+  复度高，</div><div class='ft'>第 45 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>#          且本任务走 CDP 登录态打微博接口，降频可减少自动化特征暴露（2026-09-15
+   降频）。
+# ============================================
+$taskName = &quot;ai-sentiment-wb-city-hot&quot;
+$scriptPath = Join-Path $root &quot;run_wb_city_hot.ps1&quot;
+ 
+@&quot;
+# 同城/本地热榜榜单刷新 - 每120分钟(2小时)执行（2026-09-15 从 60 分钟降频）
+# ① weibo_city_hot.py --refresh：微博太原同城热搜（CDP 登录态）
+# ② douyin_city_hot.py --refresh：抖音全国热搜 + 山西/太原过滤（免登录）
+# 产物 data/hot/weibo_taiyuan_*.{json,txt} / douyin_taiyuan_*.{json,txt}
+# 供 TrendRadar 晨报 local_file 源（weibo-taiyuan / douyin-taiyuan）+ crawl_full
+   T3 消费。
+`$ErrorActionPreference = &quot;Continue&quot;
+`$root = &quot;E:\workspace\ai-sentiment&quot;
+`$py   = Join-Path `$root &quot;.venv\Scripts\python.exe&quot;
+`$logFile = Join-Path (`$root + &quot;\logs&quot;) &quot;wb_city_hot.log&quot;
+ 
+if ((Test-Path `$logFile) -and ((Get-Item `$logFile).Length -gt 5MB)) {
+    Move-Item -Force `$logFile (Join-Path (`$root + &quot;\logs&quot;) &quot;wb_city_hot.log.ol
+  d&quot;)
+}
+ 
+&quot;=== 同城热搜刷新 `$$(Get-Date -Format &#x27;yyyy-MM-dd HH:mm:ss&#x27;) ===&quot; | Add-Content
+   -Path `$logFile -Encoding utf8
+ 
+&amp; `$py (Join-Path `$root &quot;pipeline\weibo_city_hot.py&quot;) --refresh 2&gt;&amp;1 | Add-Cont
+  ent -Path `$logFile -Encoding utf8
+&amp; `$py (Join-Path `$root &quot;pipeline\douyin_city_hot.py&quot;) --refresh 2&gt;&amp;1 | Add-Con
+  tent -Path `$logFile -Encoding utf8
+ 
+&quot;=== 刷新结束 `$$(Get-Date -Format &#x27;yyyy-MM-dd HH:mm:ss&#x27;) ===&quot; | Add-Content -Pa
+  th `$logFile -Encoding utf8
+&quot;@ | Out-File -FilePath $scriptPath -Encoding utf8
+ 
+$action = New-ScheduledTaskAction -Execute &quot;wscript.exe&quot; -Argument &quot;`&quot;$vbs`&quot; `&quot;$
+  scriptPath`&quot;&quot;
+$trigger = New-ScheduledTaskTrigger -Daily -At 00:00
+$rep = New-CimInstance -ClassName &quot;MSFT_TaskRepetitionPattern&quot; -Namespace &quot;Root/
+  Microsoft/Windows/TaskScheduler&quot; -Property @{ Interval = &quot;PT2H&quot; } -ClientOnly
+$trigger.Repetition = $rep
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
+  ngOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeL
+  imit (New-TimeSpan -Minutes 5)
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Se
+  ttings $settings -Description &quot;太原舆情系统 - 每2小时刷新微博太原同城热搜榜单
+  （data/hot/，供 TrendRadar 晨报 + T3 采集消费）&quot; -RunLevel Highest -Force
+Write-Host &quot;✅ 已创建任务：$taskName (每 120 分钟 刷新同城热搜榜单)&quot; -ForegroundC
+  olor Green
+ </div><div class='ft'>第 46 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'> 
+Write-Host &quot;&quot;
+Write-Host &quot;🎉 所有任务计划创建完成！&quot; -ForegroundColor Cyan
+Write-Host &quot;&quot;
+Write-Host &quot;当前所有任务：&quot;
+Get-ScheduledTask -TaskName &quot;ai-sentiment*&quot; | Select-Object TaskName, State | Fo
+  rmat-Table -AutoSize
+Write-Host &quot;&quot;
+Write-Host &quot;注意：任务脚本调用顶层 crawl_full.py / crawl_incremental.py（入口已
+  实现）。&quot;
+Write-Host &quot;     全量爬取完成后会自动跑 分析 -&gt; 应用层 -&gt; 批次简报（邮件推送）。
+  &quot;
+/* 烟测：web/index.html × web/data/reports.js（2026-10-23 评论改版） */
+const { JSDOM, VirtualConsole } = require(&quot;jsdom&quot;);
+const fs = require(&quot;fs&quot;);
+const path = require(&quot;path&quot;);
+ 
+const ROOT = &quot;E:/workspace/ai-sentiment/web&quot;;
+const html = fs.readFileSync(path.join(ROOT, &quot;index.html&quot;), &quot;utf-8&quot;);
+ 
+let pass = 0, fail = 0;
+const A = (cond, msg) =&gt; {
+  if (cond) { pass++; console.log(&quot;  OK  &quot; + msg); }
+  else { fail++; console.log(&quot;  FAIL &quot; + msg); }
+};
+ 
+const errors = [];
+const vc = new VirtualConsole();
+vc.on(&quot;jsdomError&quot;, e =&gt; errors.push(String(e &amp;&amp; e.message || e)));
+vc.on(&quot;error&quot;, (...a) =&gt; errors.push(a.map(String).join(&quot; &quot;)));
+ 
+const dom = new JSDOM(html, {
+  runScripts: &quot;dangerously&quot;,
+  pretendToBeVisual: true,
+  url: &quot;file:///E:/workspace/ai-sentiment/web/index.html&quot;,
+  resources: &quot;usable&quot;,
+  virtualConsole: vc,
+  beforeParse(w) {
+    w.matchMedia = q =&gt; ({ matches: false, media: q, onchange: null,
+      addListener(){}, removeListener(){}, addEventListener(){}, removeEventList
+  ener(){}, dispatchEvent(){ return false; } });
+    // 页面顶层用了 IntersectionObserver 做目录高亮，jsdom 无实现
+    w.IntersectionObserver = class {
+      constructor(cb){ this.cb = cb; }
+      observe(){} unobserve(){} disconnect(){} takeRecords(){ return []; }
+    };
+  },
+});
+ 
+const d = dom.window.document;</div><div class='ft'>第 47 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>const w = dom.window;
+ 
+// 外层脚本 script src=data/reports.js 由 resources:usable 异步拉取，等它执行完
+setTimeout(() =&gt; {
+  console.log(&quot;== 基础 ==&quot;);
+  A(errors.length === 0, &quot;无 jsdomError / console.error&quot; + (errors.length ? &quot; → 
+  &quot; + errors.slice(0,3).join(&quot; | &quot;) : &quot;&quot;));
+  A(typeof w.__REPORTS__ === &quot;object&quot; &amp;&amp; w.__REPORTS__, &quot;reports.js 已加载（wind
+  ow.__REPORTS__ 存在）&quot;);
+  const repDays = Object.keys(w.__REPORTS__.days).filter(k =&gt; w.__REPORTS__.days
+  [k] &amp;&amp; w.__REPORTS__.days[k].negative);
+  A((d.getElementById(&quot;day&quot;) || {options:[]}).options.length === repDays.length,
+    &quot;日报下拉期数 == 含日报数据的期数（实际 &quot; + d.getElementById(&quot;day&quot;).options.
+  length + &quot; / &quot; + repDays.length + &quot;）&quot;);
+ 
+  // 默认期 = 最新一期（不写死日期，2026-10-27 起口径改为自然日后默认期会随数据
+  移动）。
+  // 注意最新一期常是「当天分时生成」的未完成报告（13:00 只有半天数据、负面/评论
+  全 0）。
+  // 烟测不能因为它整片挂掉，也不能假装验过 —— 数据敏感断言在无样例时打 SKIP（不
+  计 fail）。
+  const DEF_DAY = Object.keys(w.__REPORTS__.days).sort().reverse()[0];
+  const SKIP = (msg) =&gt; { console.log(&quot;  SKIP &quot; + msg); };
+  console.log(&quot;== 日报视图（默认 &quot; + DEF_DAY + &quot;） ==&quot;);
+  const title = (d.getElementById(&quot;doc-title&quot;) || {}).textContent || &quot;&quot;;
+  A(title.indexOf(DEF_DAY) &gt;= 0, &quot;标题含日期：&quot; + title + &quot;（期望 &quot; + DEF_DAY + 
+  &quot;）&quot;);
+  A(d.querySelectorAll(&quot;#kpis .kpi&quot;).length === 6, &quot;KPI 卡 6 张（实际 &quot; + d.quer
+  ySelectorAll(&quot;#kpis .kpi&quot;).length + &quot;）&quot;);
+  const kpiTxt = (d.getElementById(&quot;kpis&quot;) || {}).textContent || &quot;&quot;;
+  A(kpiTxt.indexOf(&quot;相关评论&quot;) &gt;= 0, &quot;KPI 含「相关评论」&quot;);
+  A(kpiTxt.indexOf(&quot;情感判别积累中&quot;) &gt;= 0 || kpiTxt.indexOf(&quot;已判情感&quot;) &gt;= 0, &quot;
+  评论 KPI 副注含情感口径&quot;);
+  // 采集渠道分桶（2026-10-27）：属地帖副注必须是「定向命中 X%」而不是混算的「占
+  采集 X%」，
+  // 采集总量副注要给出四桶条数——这是让属地率跨日可比的关键，退回去就又开始跳 13
+   倍。
+  const dOv = (w.__REPORTS__.days[DEF_DAY] || {}).overview || {};
+  A(dOv.local_hit_rate == null || kpiTxt.indexOf(&quot;定向命中&quot;) &gt;= 0,
+    &quot;属地帖 KPI 副注用定向命中率（&quot; + dOv.local_hit_rate + &quot;）&quot;);
+  A(!dOv.channels || kpiTxt.indexOf(&quot;本地定向&quot;) &gt;= 0, &quot;采集总量 KPI 副注含渠道分
+  桶&quot;);
+ 
+  // 区域热力（2026-10-28）：10 区县 path 全渲染；点击区县出事件明细
+  const geoPaths = d.querySelectorAll(&quot;#geo-map .geo-path&quot;);
+  A(geoPaths.length === 10, &quot;区域图 10 区县 path（实际 &quot; + geoPaths.length + &quot;）
+  &quot;);
+  const geoLbl = d.querySelectorAll(&quot;#geo-map .geo-lbl&quot;).length;
+  A(geoLbl === 10, &quot;区域图 10 区县标注（实际 &quot; + geoLbl + &quot;）&quot;);
+  const geoRow0 = d.querySelector(&quot;#geo-list .geo-row&quot;);</div><div class='ft'>第 48 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>  if (geoRow0) {
+    geoRow0.click();
+    A(!d.getElementById(&quot;geo-detail&quot;).hidden, &quot;点击区县行出事件明细&quot;);
+    d.getElementById(&quot;geo-detail&quot;).hidden = true;
+  }
+ 
+  const negCards = d.querySelectorAll(&quot;#neg-list .ev&quot;);
+  const data = w.__REPORTS__.days[DEF_DAY];
+  A(data &amp;&amp; negCards.length === data.negative.items.length,
+    &quot;负面事件卡数 == 数据条数（&quot; + negCards.length + &quot; == &quot; + (data ? data.negat
+  ive.items.length : &quot;?&quot;) + &quot;）&quot;);
+ 
+  const cmsBlocks = d.querySelectorAll(&quot;#neg-list .cms .cm&quot;);
+  const expCms = (data ? data.negative.items : []).reduce((n, e) =&gt; n + (e.comme
+  nts || []).length, 0);
+  A(cmsBlocks.length === expCms, &quot;评论摘录条数 == 数据评论数（&quot; + cmsBlocks.leng
+  th + &quot; == &quot; + expCms + &quot;）&quot;);
+ 
+  // 词云（2026-10-28）：螺线布局放不下的词会丢弃，断言「有词 + 数量不超过数据上
+  限」；
+  // 词目按帖数降序，第一个（最大）词必须渲染出来。tab 切到负面要能重画。
+  const wcWrap = d.getElementById(&quot;wc-wrap&quot;);
+  const wcData = (data || {}).wordcloud;
+  if (!wcData || !(wcData.words || {}).all || !wcData.words.all.length) {
+    A(wcWrap &amp;&amp; wcWrap.hidden, &quot;无词云数据时词云卡隐藏&quot;);
+  } else {
+    A(wcWrap &amp;&amp; !wcWrap.hidden, &quot;词云卡可见&quot;);
+    const wcSpans = d.querySelectorAll(&quot;#wc-cloud .wc-w&quot;);
+    const wcCap = Math.min(wcData.topn || 40, wcData.words.all.length);
+    A(wcSpans.length &gt;= 1 &amp;&amp; wcSpans.length &lt;= wcCap,
+      &quot;词云词目数 ∈ [1, &quot; + wcCap + &quot;]（实际 &quot; + wcSpans.length + &quot;）&quot;);
+    const topWord = wcData.words.all[0].w;
+    A(d.querySelector(&quot;#wc-cloud&quot;).textContent.indexOf(topWord) &gt;= 0,
+      &quot;最大词「&quot; + topWord + &quot;」已渲染&quot;);
+    const negTab = d.querySelector(&#x27;.wc-tab[data-k=&quot;neg&quot;]&#x27;);
+    negTab.click();
+    const negN = d.querySelectorAll(&quot;#wc-cloud .wc-w&quot;).length;
+    A(negN &gt;= 1, &quot;负面 tab 可切换重画（&quot; + negN + &quot; 词）&quot;);
+    d.querySelector(&#x27;.wc-tab[data-k=&quot;all&quot;]&#x27;).click();
+  }
+  if (expCms &gt; 0) {
+    const anyCm = d.querySelector(&quot;#neg-list .cm .cm-t&quot;);
+    A(anyCm &amp;&amp; anyCm.textContent.indexOf(&quot;「&quot;) === 0, &quot;评论行含「原文」引号格式&quot;
+  );
+    const cmMeta = d.querySelector(&quot;#neg-list .cm .cm-m&quot;);
+    A(cmMeta &amp;&amp; /· 赞 \d+/.test(cmMeta.textContent), &quot;评论行含「平台 · 赞 N」元
+  信息&quot;);
+  } else {
+    SKIP(&quot;当期无评论样例（未完成报告/无负面），跳过评论渲染断言&quot;);
+  }</div><div class='ft'>第 49 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'> 
+  // 评论抽样卡（P2-2）：有样本才渲染；两档差 ≥15pp 必须拆开并带告警。
+  const cmCard = d.getElementById(&quot;cm-card&quot;);
+  const cs = ((data || {}).overview || {}).comment_sample;
+  if (cs &amp;&amp; cs.judged) {
+    A(cmCard &amp;&amp; cmCard.hidden === false, &quot;评论抽样卡已显示&quot;);
+    A(cmCard.querySelectorAll(&quot;.cmbar&quot;).length &gt;= 1, &quot;评论抽样卡含情绪条&quot;);
+    A(cs.gap_pp != null &amp;&amp; Math.abs(cs.gap_pp) &gt;= 15
+      ? cmCard.querySelectorAll(&quot;.cmbar&quot;).length === 2
+      : cmCard.querySelectorAll(&quot;.cmbar&quot;).length === 1,
+      &quot;两档差≥15pp 时拆两条，否则合并一条（gap=&quot; + cs.gap_pp + &quot;）&quot;);
+    A(!(cs.gap_pp != null &amp;&amp; Math.abs(cs.gap_pp) &gt;= 15) || !!cmCard.querySelecto
+  r(&quot;.note.warn&quot;),
+      &quot;两档不一致时有醒目告警&quot;);
+    const askLen = (cs.asks || []).length;
+    A(cmCard.querySelectorAll(&quot;.ask&quot;).length === Math.min(askLen, 5),
+      &quot;集中诉求标签数 == min(数据条数,5)（&quot; + cmCard.querySelectorAll(&quot;.ask&quot;).le
+  ngth + &quot;）&quot;);
+  } else {
+    A(cmCard &amp;&amp; cmCard.hidden === true, &quot;无评论样本时抽样卡隐藏（不渲染成 0）&quot;);
+  }
+ 
+  // 用合成数据验两个渲染分支（真实数据当天常常还没有评论样本，见 __cmRender 注
+  释）
+  console.log(&quot;== 评论抽样卡（合成数据） ==&quot;);
+  const cm = {
+    judged: 120, total: 900, cover: 0.13,
+    by_kind: {
+      hot:  { pos: 40, neu: 30, neg: 10 },
+      rand: { pos: 10, neu: 15, neg: 15 },
+      ride: { pos: 5,  neu: 5,  neg: 0 },
+    },
+    hot_neg: 12, rand_neg: 38, gap_pp: 26,
+    asks: [{ text: &quot;要求退费&quot;, n: 9 }, { text: &quot;指责物业不作为&quot;, n: 5 }],
+  };
+  w.__cmRender({ comment_sample: cm });
+  A(cmCard.hidden === false, &quot;合成数据：卡片显示&quot;);
+  A(cmCard.querySelectorAll(&quot;.cmbar&quot;).length === 2, &quot;合成数据 gap=26pp：拆成高赞
+  /随机两条&quot;);
+  A(!!cmCard.querySelector(&quot;.note.warn&quot;), &quot;合成数据 gap=26pp：出现醒目告警&quot;);
+  A(cmCard.querySelectorAll(&quot;.ask&quot;).length === 2, &quot;合成数据：诉求标签 2 个&quot;);
+  A(/判读以随机档为准/.test(cmCard.textContent), &quot;合成数据：明确写「以随机档为准
+  」&quot;);
+ 
+  // 同一份数据但两档一致 → 合并成一条、不出告警
+  w.__cmRender({ comment_sample: Object.assign({}, cm, { gap_pp: 2, rand_neg: 14
+   }) });
+  A(cmCard.querySelectorAll(&quot;.cmbar&quot;).length === 1, &quot;合成数据 gap=2pp：合并成一
+  条&quot;);
+  A(!cmCard.querySelector(&quot;.note.warn&quot;), &quot;合成数据 gap=2pp：不出告警&quot;);</div><div class='ft'>第 50 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>  A(/合并呈现/.test(cmCard.textContent), &quot;合成数据 gap=2pp：注明合并呈现&quot;);
+ 
+  // 空样本 → 隐藏（绝不渲染成 0%）
+  w.__cmRender({ comment_sample: { total: 50, judged: 0, by_kind: {}, asks: [] }
+   });
+  A(cmCard.hidden === true &amp;&amp; cmCard.innerHTML === &quot;&quot;, &quot;空样本：卡片隐藏且清空&quot;)
+  ;
+ 
+  // 复原真实数据，避免污染后续断言
+  w.__cmRender({ comment_sample: cs });
+ 
+  console.log(&quot;== 交互 ==&quot;);
+  const firstHead = d.querySelector(&quot;#neg-list .ev-h&quot;);
+  if (!firstHead) {
+    // 当期无负面事件 → 没有可展开的卡片，整段交互跳过（切到 briefs 的那段仍要跑
+  ，
+    // 它验的是容器不被清空，与负面卡是否存在无关）
+    SKIP(&quot;当期无负面事件卡，跳过卡片展开断言&quot;);
+  } else {
+    firstHead.dispatchEvent(new w.Event(&quot;click&quot;, { bubbles: true }));
+    const firstEv = d.querySelector(&quot;#neg-list .ev&quot;);
+    A(firstEv.classList.contains(&quot;open&quot;), &quot;点击事件头 → 卡片展开&quot;);
+    // 展开态下 body 内应同时有 建议/评论/源帖 三类区块（有则证明没有渲染错位）
+    const bodyHtml = firstEv.querySelector(&quot;.ev-body&quot;).innerHTML;
+    A(bodyHtml.indexOf(&quot;源帖&quot;) &gt;= 0, &quot;展开后含源帖表&quot;);
+    A(bodyHtml.indexOf(&quot;热门评论&quot;) &gt;= 0 || (data.negative.items[0].comments||[])
+  .length === 0,
+      &quot;展开后含热门评论块（无评论事件除外）&quot;);
+  }
+ 
+  // 切换到批次简报视图再切回，验证视图容器未被破坏
+  const briefTab = d.querySelector(&#x27;.tabs button[data-view=&quot;briefs&quot;]&#x27;);
+  briefTab.dispatchEvent(new w.Event(&quot;click&quot;, { bubbles: true }));
+  A(d.getElementById(&quot;view-briefs&quot;).hidden === false, &quot;切到批次简报视图&quot;);
+  const repTab = d.querySelector(&#x27;.tabs button[data-view=&quot;report&quot;]&#x27;);
+  repTab.dispatchEvent(new w.Event(&quot;click&quot;, { bubbles: true }));
+  A(d.getElementById(&quot;view-report&quot;).hidden === false, &quot;切回日报视图&quot;);
+  A(d.querySelectorAll(&quot;#neg-list .ev&quot;).length === negCards.length, &quot;切回后负面
+  卡数量不变（容器未被清空）&quot;);
+ 
+  console.log(&quot;== 趋势图 ==&quot;);
+  const repDaysAsc = Object.keys(w.__REPORTS__.days)
+    .filter(k =&gt; w.__REPORTS__.days[k] &amp;&amp; w.__REPORTS__.days[k].negative).sort()
+  ;
+  const svg = d.querySelector(&quot;#trend-chart svg&quot;);
+  A(!!svg, &quot;趋势 SVG 已渲染&quot;);
+  const bars7 = d.querySelectorAll(&quot;#trend-chart .tcol&quot;);
+  const expect7 = Math.min(7, repDaysAsc.length);
+  A(bars7.length === expect7, &quot;近 7 期柱数 == min(7, 期数)（&quot; + bars7.length + &quot;
+   == &quot; + expect7 + &quot;）&quot;);</div><div class='ft'>第 51 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>  // 趋势线只落在「分析可信」的期上（gate 未过期断线，P0 设计）。默认期常是当天
+  // 未完成报告（增量帖未分析完 → gate=false），断点数随数据漂移，不能写死 == 柱
+  数。
+  const win7 = repDaysAsc.slice(-expect7);
+  const okN = win7.filter(k =&gt; ((w.__REPORTS__.days[k] || {}).analysis_gate || {
+  }).ok !== false).length;
+  const line = d.querySelector(&quot;#trend-chart .tline&quot;);
+  A(line &amp;&amp; Array.from(d.querySelectorAll(&quot;#trend-chart .tline&quot;)).reduce(
+      (n, p) =&gt; n + p.getAttribute(&quot;points&quot;).trim().split(/\s+/).length, 0) === 
+  okN,
+    &quot;折线总点数 == 可信期数（&quot; + okN + &quot;）&quot;);
+  const dots = d.querySelectorAll(&quot;#trend-chart .tdot&quot;);
+  A(dots.length === okN, &quot;折线节点数 == 可信期数（&quot; + dots.length + &quot;）&quot;);
+ 
+  // 柱子高度应与数据同源：取最后一根（= 最新一期）核对
+  const lastRow = repDaysAsc[repDaysAsc.length - 1];
+  const lastData = w.__REPORTS__.days[lastRow].overview.local_posts || 0;
+  const rects = Array.from(d.querySelectorAll(&quot;#trend-chart .tbar&quot;));
+  const allPositive = rects.every(r =&gt; Number(r.getAttribute(&quot;height&quot;)) &gt; 0);
+  A(allPositive, &quot;所有柱高 &gt; 0（无数据日不插入空柱）&quot;);
+  A(lastData &gt;= 0 &amp;&amp; rects.length &gt; 0, &quot;最新一期属地帖 &quot; + lastData + &quot; 有对应柱
+  &quot;);
+ 
+  const cap = d.getElementById(&quot;trend-cap&quot;).textContent;
+  A(cap.indexOf(lastRow) &gt;= 0, &quot;默认明细展示最新一期：&quot; + cap.slice(0, 40));
+  const lastGateOk = ((w.__REPORTS__.days[lastRow] || {}).analysis_gate || {}).o
+  k !== false;
+  A(lastGateOk ? /属地帖 \d+ · 评论 \d+ · 负面事件 \d+ 个 · 负面占比 \d+%/.test(
+  cap)
+               : cap.indexOf(&quot;未判&quot;) &gt;= 0 &amp;&amp; !/负面事件 \d+ 个/.test(cap),
+    &quot;明细格式完整（最新期 gate &quot; + (lastGateOk ? &quot;ok → 数字格式&quot; : &quot;未过 → 未判
+  格式&quot;) + &quot;）&quot;);
+ 
+  // 点第一根柱 → 明细切到那一天
+  bars7[0].dispatchEvent(new w.Event(&quot;click&quot;, { bubbles: true }));
+  const cap2 = d.getElementById(&quot;trend-cap&quot;).textContent;
+  A(cap2.indexOf(repDaysAsc[Math.max(0, repDaysAsc.length - expect7)]) &gt;= 0, &quot;点
+  柱后明细切到对应日期&quot;);
+  A(bars7[0].classList.contains(&quot;on&quot;), &quot;选中柱有高亮态&quot;);
+ 
+  // 切 14 期
+  const p14 = d.querySelector(&#x27;#trend-range button[data-n=&quot;14&quot;]&#x27;);
+  p14.dispatchEvent(new w.Event(&quot;click&quot;, { bubbles: true }));
+  const bars14 = d.querySelectorAll(&quot;#trend-chart .tcol&quot;).length;
+  A(bars14 === Math.min(14, repDaysAsc.length), &quot;近 14 期柱数正确（&quot; + bars14 + 
+  &quot;）&quot;);
+  A(bars14 &gt;= bars7.length, &quot;14 期不少于 7 期&quot;);
+  const p7 = d.querySelector(&#x27;#trend-range button[data-n=&quot;7&quot;]&#x27;);
+  p7.dispatchEvent(new w.Event(&quot;click&quot;, { bubbles: true }));
+  A(d.querySelectorAll(&quot;#trend-chart .tcol&quot;).length === bars7.length, &quot;切回 7 期</div><div class='ft'>第 52 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>  柱数复原&quot;);
+ 
+  console.log(&quot;== 同城热搜 ==&quot;);
+  // 采集状态列（2026-10-27 P2-1）：把「属地命中 0」拆成「未转采集」和「采了没命
+  中」。
+  // 这列是本次改造在页面上的唯一可见增量，漏渲染就等于改造白做，故单列断言。
+  const bRows = d.querySelectorAll(&quot;#board-body tbody tr&quot;);
+  const bItems = ((data.hotboard || {}).items) || [];
+  A(bRows.length === bItems.length,
+    &quot;热搜表行数 == 榜单条数（&quot; + bRows.length + &quot; == &quot; + bItems.length + &quot;）&quot;);
+  const cwCells = d.querySelectorAll(&quot;#board-body tbody .cw&quot;);
+  A(cwCells.length === bRows.length, &quot;每行都有采集状态标记（&quot; + cwCells.length +
+   &quot;）&quot;);
+  const cwMismatch = bItems.filter(function(s, i){
+    var c = cwCells[i];
+    if (!c) return true;
+    return (c.textContent.trim() === &quot;已采&quot;) !== !!s.crawled;
+  });
+  A(cwMismatch.length === 0, &quot;采集状态与数据一致（不一致 &quot; + cwMismatch.length +
+   &quot; 条）&quot;);
+  const neverN = bItems.filter(function(s){ return !s.crawled; }).length;
+  A(neverN === 0 || (d.getElementById(&quot;board-body&quot;).textContent || &quot;&quot;).indexOf(&quot;
+  未采&quot;) &gt;= 0,
+    &quot;有未转采话题时页面标出「未采」（&quot; + neverN + &quot; 条）&quot;);
+ 
+  console.log(&quot;== 热点事件卡 ==&quot;);
+  const hotCards = d.querySelectorAll(&quot;#hot-body .ev&quot;);
+  const hotData = (data.hot || {}).items || [];
+  A(hotCards.length === hotData.length,
+    &quot;热点事件卡数 == 数据条数（&quot; + hotCards.length + &quot; == &quot; + hotData.length + &quot;
+  ）&quot;);
+  // 责任主体（P2-3）：有 owner 的事件卡头必须带 🏢 标注；没有的不渲染（不能出现
+  「主体：」空壳）
+  const ownerEvents = (data.negative.items || []).filter(e =&gt; e.owner);
+  const noOwnerCards = Array.prototype.filter.call(negCards, card =&gt; !card.query
+  Selector(&quot;.ev-m span[title*=&#x27;责任主体&#x27;]&quot;));
+  const withOwnerCards = Array.prototype.filter.call(negCards, card =&gt; !!card.qu
+  erySelector(&quot;.ev-m span[title*=&#x27;责任主体&#x27;]&quot;));
+  A(ownerEvents.length === withOwnerCards.length,
+    &quot;事件卡责任主体标注数 == 数据含 owner 条数（&quot; + withOwnerCards.length + &quot; ==
+   &quot; + ownerEvents.length + &quot;）&quot;);
+  A(ownerEvents.length === 0 || withOwnerCards.length &gt; 0, &quot;含 owner 的事件卡至
+  少渲染出一处 🏢 标注&quot;);
+  if (hotCards.length) {
+    hotCards[0].querySelector(&quot;.ev-h&quot;).dispatchEvent(new w.Event(&quot;click&quot;, { bubb
+  les: true }));
+    const hb = hotCards[0].querySelector(&quot;.ev-body&quot;).innerHTML;
+    A(hb.indexOf(&quot;源帖&quot;) &gt;= 0, &quot;热点卡展开后含源帖表（与负面事件同交互）&quot;);
+    const hotLink = hotCards[0].querySelector(&quot;.ev-body a[href^=&#x27;http&#x27;]&quot;);
+    A(!!hotLink || (hotData[0].posts || []).every(p =&gt; !p.url), &quot;热点卡源帖有可</div><div class='ft'>第 53 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>  点链接（或数据本身无 url）&quot;);
+  }
+ 
+  console.log(&quot;== 评论展开 ==&quot;);
+  const moreBtn = d.querySelector(&quot;#neg-list .cm-more&quot;);
+  if (moreBtn) {
+    const rest = moreBtn.nextElementSibling;
+    A(rest &amp;&amp; rest.hidden, &quot;超过 3 条时默认折叠&quot;);
+    moreBtn.dispatchEvent(new w.Event(&quot;click&quot;, { bubbles: true }));
+    A(!rest.hidden, &quot;点「展开更多评论」→ 放出折叠条目&quot;);
+    A(moreBtn.textContent.indexOf(&quot;收起&quot;) &gt;= 0, &quot;按钮文案切换为「收起评论」&quot;);
+    moreBtn.dispatchEvent(new w.Event(&quot;click&quot;, { bubbles: true }));
+    A(rest.hidden, &quot;再点 → 收起&quot;);
+  } else {
+    const maxCm = (data.negative.items || []).reduce((n, e) =&gt; Math.max(n, (e.co
+  mments || []).length), 0);
+    A(maxCm &lt;= 3, &quot;无展开按钮（所有事件评论 ≤3 条，最大 &quot; + maxCm + &quot;）&quot;);
+  }
+ 
+  console.log(&quot;== 大屏模式 ==&quot;);
+  const bigBtn = d.getElementById(&quot;bigmode&quot;);
+  A(!!bigBtn, &quot;大屏按钮存在&quot;);
+  bigBtn.dispatchEvent(new w.Event(&quot;click&quot;, { bubbles: true }));
+  A(d.documentElement.classList.contains(&quot;big&quot;), &quot;点击 → html.big 生效&quot;);
+  bigBtn.dispatchEvent(new w.Event(&quot;click&quot;, { bubbles: true }));
+  A(!d.documentElement.classList.contains(&quot;big&quot;), &quot;再点 → 还原&quot;);
+ 
+  console.log(&quot;== 值班态势大屏（wall 视图） ==&quot;);
+  bigBtn.dispatchEvent(new w.Event(&quot;click&quot;, { bubbles: true }));   // 进入 wall
+  A(d.getElementById(&quot;view-wall&quot;).hidden === false, &quot;进入大屏视图&quot;);
+  A(d.body.classList.contains(&quot;wall&quot;), &quot;body.wall 生效（顶栏隐藏、全屏布局）&quot;);
+  const wNeg = d.querySelectorAll(&quot;#w-neg-list .w-ev&quot;);
+  A(wNeg.length === (data.negative.items || []).length * 2,
+    &quot;负面大卡数 == 数据条数×2（无缝滚动复制）&quot;);
+  // 取数据里第一条事件名做校验（不写死某期的事件名）
+  const wNegTxt = d.getElementById(&quot;w-neg-list&quot;).textContent || &quot;&quot;;
+  const firstNegName = ((data.negative.items || [])[0] || {}).name || &quot;&quot;;
+  A(!firstNegName || wNegTxt.indexOf(firstNegName.slice(0, 8)) &gt;= 0,
+    &quot;负面大卡含事件名（&quot; + firstNegName.slice(0, 12) + &quot;）&quot;);
+  A(d.querySelectorAll(&quot;#w-hot-list .w-hot-it&quot;).length === Math.min(14, ((data.h
+  ot||{}).items||[]).length) * 2,
+    &quot;热点列表条数 == min(14, 数据)×2&quot;);
+  A(d.querySelectorAll(&quot;#w-board-list .w-bd-it&quot;).length === (((data.hotboard||{}
+  ).items||[]).length) * 2,
+    &quot;热搜列表条数 == 榜单条数×2&quot;);
+  A(!!d.querySelector(&quot;#w-trend svg&quot;), &quot;大屏底部走势 SVG 已渲染&quot;);
+  // 大屏词云：数据存在时必须有词渲染出来（螺线可能丢词，不断言精确数量）
+  if (((data.wordcloud || {}).words || {}).all) {
+    A(d.querySelectorAll(&quot;#w-wc-cloud .wc-w&quot;).length &gt;= 1, &quot;大屏今日热词已渲染&quot;)
+  ;</div><div class='ft'>第 54 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>  }
+  // 大屏区域热力：边界数据在就有 10 个 path
+  if (((data.geo || {}).districts) &amp;&amp; w.__GEO__) {
+    A(d.querySelectorAll(&quot;#w-geo-map .geo-path&quot;).length === 10, &quot;大屏区域热力 10
+   区县&quot;);
+  }
+  A(/星期[日一二三四五六]/.test(d.getElementById(&quot;w-clock&quot;).textContent || &quot;&quot;), 
+  &quot;实时时钟含星期&quot;);
+ 
+  console.log(&quot;== 大屏：分级预警带（合成数据，2026-10-28 P0） ==&quot;);
+  // 预警带三态 + 事件卡升级字段（owner/生命周期/处置建议）。真实默认期常是未完
+  成
+  // 报告（gate 可能 false），故用合成数据驱动三档，测完还原。
+  const origNegWall = JSON.parse(JSON.stringify(data.negative));
+  const origGateWall = JSON.parse(JSON.stringify(data.analysis_gate || {}));
+  const toggleWall = () =&gt; { bigBtn.dispatchEvent(new w.Event(&quot;click&quot;, { bubbles
+  : true })); };
+  data.analysis_gate = { ok: true, coverage: 1, analyzed: 100, local_posts: 100,
+   min_cover: 0.8 };
+  data.negative = { count: 2, multi: 2, topic: 0, single: 0, risk_high: 2, risk_
+  mid: 0,
+    items: [
+      { name: &quot;合成事件甲&quot;, sentiment: &quot;负面&quot;, risk: &quot;高&quot;, owner: &quot;市住建局&quot;,
+        suggestion: &quot;联系市住建局核实处置，两小时内反馈口径&quot;, source: &quot;多帖归组&quot;
+  ,
+        platforms: &quot;微博&quot;, score: 88, first_ts: &quot;2026-10-28T09:12:00&quot;,
+        life: &quot;新增&quot;, eid: &quot;e1&quot;, day_index: 1, cum_posts: 12, post_count: 5,
+        new_posts: 12, prev_posts: 4,
+        posts: [], comments: [] },
+      { name: &quot;合成事件乙&quot;, sentiment: &quot;负面&quot;, risk: &quot;高&quot;, owner: &quot;&quot;,
+        suggestion: &quot;&quot;, source: &quot;单帖&quot;, platforms: &quot;微博&quot;, score: 40,
+        first_ts: &quot;2026-10-28T10:00:00&quot;, life: &quot;-&quot;, eid: null, day_index: 1,
+        cum_posts: 1, post_count: 1, posts: [], comments: [] },
+    ] };
+  toggleWall(); toggleWall();   // 退出再进，renderWall 吃到合成数据
+  const wa = d.getElementById(&quot;w-alert&quot;);
+  A(!!wa &amp;&amp; !wa.hidden, &quot;预警带显示&quot;);
+  A(wa.classList.contains(&quot;lv-red&quot;), &quot;高风险 2 起 → 红色档&quot;);
+  A((wa.textContent || &quot;&quot;).indexOf(&quot;高风险事件 2 起&quot;) &gt;= 0, &quot;红色档给出风险计数&quot;
+  );
+  A(d.querySelectorAll(&quot;#w-alert .w-al-chip&quot;).length === 2, &quot;两条高风险都渲染成
+  可点击标签（不只 1 条）&quot;);
+  A((wa.textContent || &quot;&quot;).indexOf(&quot;涉市住建局&quot;) &gt;= 0, &quot;标签带责任主体&quot;);
+  A((wa.textContent || &quot;&quot;).indexOf(&quot;联系市住建局&quot;) &gt;= 0, &quot;红色档带处置建议&quot;);
+  A(d.querySelectorAll(&quot;#w-neg-list .badge.own&quot;).length === 2, &quot;事件卡责任主体徽
+  章 == 有 owner 条数×2&quot;);
+  A(d.querySelectorAll(&quot;#w-neg-list .w-ev-sug&quot;).length === 2, &quot;事件卡处置建议行
+  （无建议的事件不出）&quot;);
+  const wLife = d.querySelectorAll(&quot;#w-neg-list .badge.life&quot;);
+  A(wLife.length === 2 &amp;&amp; /新增/.test(wLife[0].textContent), &quot;生命周期徽章用 lif</div><div class='ft'>第 55 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>  e 口径（新增/第N天）&quot;);
+  A(d.querySelectorAll(&quot;#w-neg-list .w-ev&quot;).length === 4, &quot;合成数据下大卡仍 = 条
+  数×2&quot;);
+  // 下钻弹层：预警带标签、事件卡都能打开；Esc 先关弹层不退大屏
+  d.querySelector(&quot;#w-alert .w-al-chip&quot;).dispatchEvent(new w.Event(&quot;click&quot;, { bu
+  bbles: true }));
+  const wm1 = d.getElementById(&quot;w-modal&quot;);
+  A(wm1 &amp;&amp; !wm1.hidden, &quot;点预警带标签 → 下钻弹层打开&quot;);
+  A((wm1.textContent || &quot;&quot;).indexOf(&quot;合成事件甲&quot;) &gt;= 0, &quot;弹层含事件名&quot;);
+  d.dispatchEvent(new w.KeyboardEvent(&quot;keydown&quot;, { key: &quot;Escape&quot;, bubbles: true 
+  }));
+  A(wm1.hidden === true, &quot;Esc 关弹层&quot;);
+  A(d.getElementById(&quot;view-wall&quot;).hidden === false, &quot;关弹层后大屏不退出&quot;);
+  d.querySelector(&quot;#w-neg-list .w-ev&quot;).dispatchEvent(new w.Event(&quot;click&quot;, { bubb
+  les: true }));
+  A(wm1.hidden === false, &quot;点事件卡 → 下钻弹层打开&quot;);
+  A((wm1.textContent || &quot;&quot;).indexOf(&quot;源帖&quot;) &gt;= 0, &quot;弹层含源帖区块&quot;);
+  d.getElementById(&quot;w-md-x&quot;).dispatchEvent(new w.Event(&quot;click&quot;, { bubbles: true 
+  }));
+  A(wm1.hidden === true, &quot;点关闭按钮 → 弹层收起&quot;);
+  // 增速（P0）：台账 new_posts/prev_posts → 「今日 N 帖 ↑M」，升为红
+  const wMeta = d.querySelector(&quot;#w-neg-list .w-ev .w-ev-m&quot;);
+  A(!!wMeta &amp;&amp; /今日 12 帖/.test(wMeta.textContent), &quot;事件卡 meta 含「今日 12 帖
+  」&quot;);
+  A(!!d.querySelector(&quot;#w-neg-list .w-ev .w-ev-m .vel-up&quot;), &quot;帖量上升标红（.vel-
+  up）&quot;);
+  d.querySelector(&quot;#w-neg-list .w-ev&quot;).dispatchEvent(new w.Event(&quot;click&quot;, { bubb
+  les: true }));
+  A((d.getElementById(&quot;w-modal&quot;).textContent || &quot;&quot;).indexOf(&quot;帖量进度&quot;) &gt;= 0, &quot;
+  弹层含帖量进度（今日/昨日/累计）&quot;);
+  // P2 操作条：弹层内复制/下载按钮就位
+  A(!!d.getElementById(&quot;w-md-copy&quot;) &amp;&amp; !!d.getElementById(&quot;w-md-dl&quot;), &quot;弹层有「
+  复制摘要 / 下载 md」按钮&quot;);
+  d.getElementById(&quot;w-md-x&quot;).dispatchEvent(new w.Event(&quot;click&quot;, { bubbles: true 
+  }));
+  A(!!d.getElementById(&quot;w-exp&quot;), &quot;面板头有「导出简报」按钮&quot;);
+  // P1 区县筛选：点排行 → 只看该区县；点「仅看」chip 恢复
+  const geoRowS = d.querySelector(&quot;#w-geo-rank .geo-row&quot;);
+  if (geoRowS) {
+    const nmS = geoRowS.getAttribute(&quot;data-d&quot;);
+    geoRowS.dispatchEvent(new w.Event(&quot;click&quot;, { bubbles: true }));
+    const fcS = d.getElementById(&quot;w-flt-clear&quot;);
+    A(fcS &amp;&amp; !fcS.hidden &amp;&amp; (fcS.textContent || &quot;&quot;).indexOf(nmS) &gt;= 0, &quot;点区县 →
+   面板头「仅看：&quot; + nmS + &quot;」&quot;);
+    A((d.getElementById(&quot;w-neg-n&quot;).textContent || &quot;&quot;).indexOf(&quot;/&quot;) &gt;= 0, &quot;筛选后
+  计数写成 命中/总数&quot;);
+    fcS.dispatchEvent(new w.Event(&quot;click&quot;, { bubbles: true }));
+    A(d.getElementById(&quot;w-flt-clear&quot;).hidden === true, &quot;点「仅看」→ 筛选清除&quot;);
+    A(d.querySelectorAll(&quot;#w-neg-list .w-ev&quot;).length === 4, &quot;清除后列表恢复全量×
+  2&quot;);</div><div class='ft'>第 56 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>  } else {
+    SKIP(&quot;区域排行无行，跳过区县筛选断言&quot;);
+  }
+  data.negative = { count: 0, multi: 0, topic: 0, single: 0, risk_high: 0, risk_
+  mid: 0, items: [] };
+  toggleWall(); toggleWall();
+  const wa2 = d.getElementById(&quot;w-alert&quot;);
+  A(wa2.classList.contains(&quot;lv-green&quot;) &amp;&amp; (wa2.textContent || &quot;&quot;).indexOf(&quot;0 起&quot;
+  ) &gt;= 0, &quot;无负面 → 绿色平稳档&quot;);
+  data.analysis_gate = { ok: false, coverage: 0.4, analyzed: 40, local_posts: 10
+  0, min_cover: 0.8 };
+  toggleWall(); toggleWall();
+  A(d.getElementById(&quot;w-alert&quot;).hidden === true, &quot;gate 失效 → 预警带隐藏（不与 g
+  ate 红条双报）&quot;);
+  A(d.getElementById(&quot;w-gate&quot;).hidden === false, &quot;gate 红条仍在（唯一报警来源）&quot;
+  );
+  data.negative = origNegWall; data.analysis_gate = origGateWall;
+  toggleWall(); toggleWall();   // 还原数据并回到大屏，让下面的 Esc 退出测试继续
+ 
+  // Esc 退出
+  d.dispatchEvent(new w.KeyboardEvent(&quot;keydown&quot;, { key: &quot;Escape&quot;, bubbles: true 
+  }));
+  A(d.getElementById(&quot;view-wall&quot;).hidden === true &amp;&amp; !d.body.classList.contains(
+  &quot;wall&quot;), &quot;Esc 退出大屏 → 回到日报视图&quot;);
+  A(d.getElementById(&quot;view-report&quot;).hidden === false, &quot;退出后日报视图恢复&quot;);
+ 
+ 
+  console.log(&quot;&quot;);
+  console.log(fail === 0 ? &quot;ALL PASS (&quot; + pass + &quot;)&quot; : &quot;FAILED &quot; + fail + &quot; / pa
+  ssed &quot; + pass);
+  process.exit(fail === 0 ? 0 : 1);
+}, 800);
+/* 烟测：分析闸（2026-10-27）
+ *
+ * 目的：证明「分析链失效」时页面不会把「不知道」渲染成「没问题」。
+ * 真实库现在覆盖率都是 100%，没法自然触发，所以这里直接篡改
+ * window.__REPORTS__ 里的 analysis_gate 再触发重渲染。
+ *
+ * 断言三处：日报视图（红条 + KPI + 负面空态 + 趋势断线）、大屏（红条 + KPI + 负
+  面色）、
+ * 以及恢复后红条收起（避免误报常驻）。
+ */
+const { JSDOM, VirtualConsole } = require(&quot;jsdom&quot;);
+const fs = require(&quot;fs&quot;);
+const path = require(&quot;path&quot;);
+ 
+const ROOT = &quot;E:/workspace/ai-sentiment/web&quot;;
+const html = fs.readFileSync(path.join(ROOT, &quot;index.html&quot;), &quot;utf-8&quot;);
+ 
+let pass = 0, fail = 0;</div><div class='ft'>第 57 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>const A = (cond, msg) =&gt; {
+  if (cond) { pass++; console.log(&quot;  OK  &quot; + msg); }
+  else { fail++; console.log(&quot;  FAIL &quot; + msg); }
+};
+ 
+const errors = [];
+const vc = new VirtualConsole();
+vc.on(&quot;jsdomError&quot;, e =&gt; errors.push(String(e &amp;&amp; e.message || e)));
+vc.on(&quot;error&quot;, (...a) =&gt; errors.push(a.map(String).join(&quot; &quot;)));
+ 
+const dom = new JSDOM(html, {
+  runScripts: &quot;dangerously&quot;,
+  pretendToBeVisual: true,
+  url: &quot;file:///E:/workspace/ai-sentiment/web/index.html&quot;,
+  resources: &quot;usable&quot;,
+  virtualConsole: vc,
+  beforeParse(w) {
+    w.matchMedia = q =&gt; ({ matches: false, media: q, onchange: null,
+      addListener(){}, removeListener(){}, addEventListener(){}, removeEventList
+  ener(){}, dispatchEvent(){ return false; } });
+    w.IntersectionObserver = class {
+      constructor(cb){ this.cb = cb; }
+      observe(){} unobserve(){} disconnect(){} takeRecords(){ return []; }
+    };
+  },
+});
+ 
+const d = dom.window.document;
+const w = dom.window;
+const $ = s =&gt; d.querySelector(s);
+const sel = s =&gt; d.querySelectorAll(s);
+ 
+setTimeout(() =&gt; {
+  A(errors.length === 0, &quot;无 jsdomError / console.error&quot; + (errors.length ? &quot; → 
+  &quot; + errors.slice(0, 3).join(&quot; | &quot;) : &quot;&quot;));
+ 
+  const DAYS = (w.__REPORTS__ || {}).days || {};
+  const DAY = Object.keys(DAYS).sort().reverse()[0];
+  const dd = DAYS[DAY];
+  A(!!dd, &quot;取到默认期 &quot; + DAY);
+ 
+  // 备份原始 gate 与负面数据，测完恢复
+  const origGate = JSON.parse(JSON.stringify(dd.analysis_gate || {}));
+  const origNeg = JSON.parse(JSON.stringify(dd.negative || {}));
+ 
+  // —— 模拟最坏情况：覆盖率 42%，且没有任何负面事件（正是 10-24~10-26 的真实样
+  子）——
+  dd.analysis_gate = { ok: false, coverage: 0.42, analyzed: 120, local_posts: 28
+  5, min_cover: 0.8 };
+  dd.negative = Object.assign({}, dd.negative, { count: 0, items: [] });</div><div class='ft'>第 58 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'> 
+  const daySel = d.getElementById(&quot;day&quot;);
+  daySel.value = DAY;
+  daySel.dispatchEvent(new w.Event(&quot;change&quot;, { bubbles: true }));
+ 
+  console.log(&quot;== 日报视图：分析闸 ==&quot;);
+  const gate = $(&quot;#ana-gate&quot;);
+  A(gate &amp;&amp; !gate.hidden, &quot;红条可见（#ana-gate 未隐藏）&quot;);
+  const gTxt = gate ? gate.textContent : &quot;&quot;;
+  A(gTxt.indexOf(&quot;分析链异常&quot;) &gt;= 0, &quot;红条含「分析链异常」&quot;);
+  A(gTxt.indexOf(&quot;42%&quot;) &gt;= 0, &quot;红条给出实际覆盖率 42%&quot;);
+  A(gTxt.indexOf(&quot;未判&quot;) &gt;= 0, &quot;红条说明结论为「未判」&quot;);
+  A(gTxt.indexOf(&quot;285&quot;) &gt;= 0 &amp;&amp; gTxt.indexOf(&quot;120&quot;) &gt;= 0, &quot;红条给出属地帖 285 / 
+  已分析 120&quot;);
+ 
+  const kpis = sel(&quot;#kpis .kpi&quot;);
+  A(kpis.length === 6, &quot;KPI 卡仍 6 张（&quot; + kpis.length + &quot;）&quot;);
+  const negKpi = kpis[3], pctKpi = kpis[4];
+  A(negKpi.querySelector(&quot;.v&quot;).textContent.trim() === &quot;—&quot;, &quot;负面事件 KPI 显示「—
+  」而非 0&quot;);
+  A(negKpi.querySelector(&quot;.n&quot;).textContent.indexOf(&quot;未判&quot;) &gt;= 0, &quot;负面事件 KPI 
+  副注为「未判」&quot;);
+  A(negKpi.classList.contains(&quot;is-na&quot;), &quot;负面事件 KPI 打上 is-na 态&quot;);
+  A(pctKpi.querySelector(&quot;.v&quot;).textContent.trim() === &quot;—&quot;, &quot;负面占比 KPI 显示「—
+  」&quot;);
+  A(pctKpi.querySelector(&quot;.n&quot;).textContent.indexOf(&quot;不可外推&quot;) &gt;= 0, &quot;负面占比副
+  注注明不可外推&quot;);
+ 
+  console.log(&quot;== 日报视图：负面章节空态 ==&quot;);
+  A((d.getElementById(&quot;neg-cnt&quot;).textContent || &quot;&quot;).indexOf(&quot;未判&quot;) &gt;= 0, &quot;章节
+  计数为「未判 · 分析覆盖不足」&quot;);
+  const negList = d.getElementById(&quot;neg-list&quot;);
+  A(!(negList.textContent || &quot;&quot;).includes(&quot;✅&quot;), &quot;负面空态不再出现绿色 ✅&quot;);
+  A(!!negList.querySelector(&quot;.empty.gate&quot;), &quot;负面空态换成红色拦截条&quot;);
+  A((negList.textContent || &quot;&quot;).indexOf(&quot;这不是「无负面」&quot;) &gt;= 0, &quot;空态明确写出
+  「这不是无负面」&quot;);
+ 
+  console.log(&quot;== 趋势图：该日断线 ==&quot;);
+  A(sel(&quot;#trend-chart .tna-line&quot;).length &gt;= 1, &quot;分析异常日画出竖虚线占位&quot;);
+  const dots = sel(&quot;#trend-chart .tdot&quot;).length;
+  const cols = sel(&quot;#trend-chart .tcol&quot;).length;
+  A(dots === cols - 1, &quot;折线节点数 = 柱数-1（异常日不落点，&quot; + dots + &quot;/&quot; + cols
+   + &quot;）&quot;);
+  const pts = Array.from(sel(&quot;#trend-chart .tline&quot;)).reduce(
+    (n, p) =&gt; n + p.getAttribute(&quot;points&quot;).trim().split(/\s+/).length, 0);
+  A(pts === cols - 1, &quot;折线总点数 = 可信日数（&quot; + pts + &quot;）&quot;);
+  const cap = d.getElementById(&quot;trend-cap&quot;).textContent || &quot;&quot;;
+  A(cap.indexOf(DAY) &gt;= 0, &quot;明细默认停在本期：&quot; + cap.slice(0, 30));
+  A(cap.indexOf(&quot;未判&quot;) &gt;= 0, &quot;明细把负面事件写成「未判」&quot;);
+  A(!/负面事件 \d+ 个/.test(cap), &quot;明细没有把它写成「N 个」&quot;);</div><div class='ft'>第 59 页  共 60 页</div></div><div class='page'><div class='hd'><span class='l'>网络舆情属地化监测与事件分析系统 V1.0</span><span class='r'>源程序</span></div><div class='code'>  A(!!$(&quot;#trend .tlegend .lg-na&quot;), &quot;图例临时多出「分析异常（负面未判）」&quot;);
+ 
+  console.log(&quot;== 大屏：分析闸 ==&quot;);
+  d.getElementById(&quot;bigmode&quot;).dispatchEvent(new w.Event(&quot;click&quot;, { bubbles: true
+   }));
+  A(d.getElementById(&quot;view-wall&quot;).hidden === false, &quot;进入大屏视图&quot;);
+  const wg = $(&quot;#w-gate&quot;);
+  A(wg &amp;&amp; !wg.hidden, &quot;大屏红条可见&quot;);
+  const wgTxt = wg ? wg.textContent : &quot;&quot;;
+  A(wgTxt.indexOf(&quot;分析链异常&quot;) &gt;= 0 &amp;&amp; wgTxt.indexOf(&quot;未判&quot;) &gt;= 0, &quot;大屏红条含
+  「分析链异常 · 未判」&quot;);
+  const wk = sel(&quot;#w-kpis .w-kpi&quot;);
+  A(wk[1].classList.contains(&quot;na&quot;), &quot;大屏负面 KPI 为 na 态&quot;);
+  A(wk[1].querySelector(&quot;.n&quot;).textContent.trim() === &quot;未判&quot;, &quot;大屏负面 KPI 数字
+  位写「未判」&quot;);
+  A((d.getElementById(&quot;w-neg-list&quot;).textContent || &quot;&quot;).indexOf(&quot;✅&quot;) &lt; 0, &quot;大屏负
+  面列表不再打 ✅&quot;);
+  A((d.getElementById(&quot;w-neg-list&quot;).textContent || &quot;&quot;).indexOf(&quot;未判&quot;) &gt;= 0, &quot;大
+  屏负面列表写明未判&quot;);
+  A((d.getElementById(&quot;w-neg-n&quot;).textContent || &quot;&quot;).indexOf(&quot;未判&quot;) &gt;= 0, &quot;大屏
+  负面标题计数为「未判」&quot;);
+  A(!!d.querySelector(&quot;#w-trend .tna-line&quot;), &quot;大屏迷你走势同样断开&quot;);
+  d.dispatchEvent(new w.KeyboardEvent(&quot;keydown&quot;, { key: &quot;Escape&quot;, bubbles: true 
+  }));
+ 
+  console.log(&quot;== 恢复：红条收起 ==&quot;);
+  // 注意：默认期（当天未完成报告）现在可能本身 gate.ok=false（14:30 增量帖还没
+  被分析）。
+  // 恢复阶段要验证的是「ok=true 时红条收起」，所以显式给一个可信 gate，再用完恢
+  复原值。
+  dd.analysis_gate = { ok: true, coverage: 1, analyzed: origGate.analyzed || 100
+  ,
+                       local_posts: origGate.local_posts || 100, min_cover: orig
+  Gate.min_cover || 0.8 };
+  dd.negative = origNeg;
+  daySel.dispatchEvent(new w.Event(&quot;change&quot;, { bubbles: true }));
+  A($(&quot;#ana-gate&quot;).hidden === true, &quot;gate.ok=true → 红条隐藏&quot;);
+  A(($(&quot;#ana-gate&quot;).textContent || &quot;&quot;) === &quot;&quot;, &quot;红条内容被清空（无残留）&quot;);
+  const kpis2 = sel(&quot;#kpis .kpi&quot;);
+  A(kpis2[3].querySelector(&quot;.v&quot;).textContent.trim() !== &quot;—&quot;, &quot;负面事件 KPI 恢复
+  为数字&quot;);
+  A(!$(&quot;#trend .tlegend .lg-na&quot;), &quot;图例中的分析异常项被移除&quot;);
+  A(sel(&quot;#trend-chart .tna-line&quot;).length === 0, &quot;趋势图恢复连续&quot;);
+  dd.analysis_gate = origGate;   // 还原（jsdom 实例随即销毁，仅为完整性）
+ 
+  console.log(&quot;&quot;);
+  console.log(fail === 0 ? &quot;ALL PASS (&quot; + pass + &quot;)&quot; : &quot;FAILED &quot; + fail + &quot; / pa
+  ssed &quot; + pass);
+  process.exit(fail === 0 ? 0 : 1);
+}, 800);</div><div class='ft'>第 60 页  共 60 页</div></div></body></html>

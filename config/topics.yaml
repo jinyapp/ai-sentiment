@@ -1,37 +1,152 @@
 # 监测主题配置 —— 太原舆情
 # 规则：命中 = (必含词任一) 且 (匹配词任一)；match_any 留空则表示只要必含词
+#
+# 【生成物】由 scripts/sync_word_sources.py 从 config/word_sources.yaml 派生。
+#           match_any 来自真源 topic_vocab（与 TrendRadar 热榜过滤词同源，
+#           原先两处各写一遍、70 词重复且已漂移）。请勿手改本文件——改词请改真源：
+#             python scripts/sync_word_sources.py apply
+#
+# settings 字段含义:
+#   city_focus             监测城市
+#   platforms              社媒采集平台（MediaCrawler --platform 短名；
+#                          tt=今日头条走自带无登录搜索 pipeline/toutiao.py）
+#   morning_top_n          晨报全网热点：另附全网 TOP N（不受关键词限制）
+#   max_posts_per_topic    晚报每个主题最多分析帖子数
+#   max_comments_per_post  每帖最多评论数（评论端点最易触发 461，2026-08-29 30→10）
+#   negative_threshold     负面预警概率阈值（负面概率 ≥ 该值 且 热度 ≥ heat_min 才告警）
+#   heat_min               负面预警热度下限
 topics:
-  - name: 太原·民生
-    required_any: [太原]
-    match_any: [民生, 就业, 教育, 学校, 医疗, 医院, 住房, 房价, 物业, 供暖, 社保, 医保, 养老金, 低保, 物价, 菜价, 交通, 地铁, 公交, 停车, 环保, 空气质量, 停水, 停电, 食品安全, 建设, 施工]
-    priority: high
-
-  - name: 太原·经济高质量发展
-    required_any: [太原]
-    match_any: [经济, GDP, 高质量发展, 招商引资, 项目, 开工, 签约, 产业链, 制造业, 能源转型, 新能源, 数字经济, 开发区, 营商环境, 民营经济, 消费, 文旅, 景区, 夜经济, 企业, 用工, 裁员, 产业园]
-    priority: high
-
-  - name: 太原·政务与突发
-    required_any: [太原]
-    match_any: [市政府, 市委, 通报, 政策, 规划, 投诉, 维权, 曝光, 事故, 火灾, 坍塌, 群体, 聚集, 罢工, 烂尾, 欠薪, 征地, 拆迁]
-    priority: high
-
-  - name: 太原·城市形象
-    required_any: [太原]
-    match_any: [旅游, 美食, 打卡, 古城, 汾河, 晋祠, 双塔, 演唱会, 赛事, 马拉松, 网红]
-    priority: normal
-
-# 全局设置
+- name: 太原·民生
+  required_any:
+  - 太原
+  match_any:
+  - 民生
+  - 就业
+  - 招聘
+  - 教育
+  - 学校
+  - 高考
+  - 中考
+  - 医疗
+  - 医院
+  - 住房
+  - 房价
+  - 物业
+  - 供暖
+  - 社保
+  - 医保
+  - 养老
+  - 低保
+  - 物价
+  - 菜价
+  - 交通
+  - 地铁
+  - 公交
+  - 停车
+  - 环保
+  - 空气质量
+  - 停水
+  - 停电
+  - 食品安全
+  - 老旧小区
+  - 拆迁
+  - 安置
+  - 建设
+  - 施工
+  - 工地
+  - 养老金
+  priority: high
+- name: 太原·经济高质量发展
+  required_any:
+  - 太原
+  match_any:
+  - 经济
+  - GDP
+  - 高质量发展
+  - 招商引资
+  - 签约
+  - 开工
+  - 投产
+  - 项目
+  - 产业链
+  - 制造业
+  - 能源
+  - 转型
+  - 新能源
+  - 数字经济
+  - 开发区
+  - 营商环境
+  - 民营经济
+  - 消费
+  - 文旅
+  - 景区
+  - 演唱会
+  - 赛事
+  - 马拉松
+  - 企业
+  - 用工
+  - 裁员
+  - 倒闭
+  - 破产
+  - 产业园
+  - 能源转型
+  - 夜经济
+  priority: high
+- name: 太原·政务与突发
+  required_any:
+  - 太原
+  match_any:
+  - 通报
+  - 政策
+  - 规划
+  - 市政府
+  - 投诉
+  - 维权
+  - 曝光
+  - 事故
+  - 火灾
+  - 坍塌
+  - 中毒
+  - 群体
+  - 聚集
+  - 烂尾
+  - 欠薪
+  - 征地
+  - 强拆
+  - 调查
+  - 处罚
+  - 约谈
+  - 市委
+  - 罢工
+  - 拆迁
+  priority: high
+- name: 太原·城市形象
+  required_any:
+  - 太原
+  match_any:
+  - 旅游
+  - 美食
+  - 打卡
+  - 古城
+  - 汾河
+  - 晋祠
+  - 双塔
+  - 网红
+  - 出圈
+  - 演唱会
+  - 赛事
+  - 马拉松
+  priority: normal
 settings:
   city_focus: 太原
-  # 社媒采集平台（MediaCrawler --platform 短名；tt=今日头条走自带无登录搜索 pipeline/toutiao.py）
-  platforms: [wb, xhs, dy, tt]
-  # 晨报全网热点过滤：命中 topics 任一组即入晨报；另附全网 TOP10 不受关键词限制
+  platforms:
+  - wb
+  - xhs
+  - dy
+  - tt
   morning_top_n: 10
-  # 晚报社媒分析：每个主题最多分析帖子数 / 每帖最多评论数
-  # 评论端点最易触发风控（461 主要打评论端点），30→10（2026-08-29 风控降频第三轮）
   max_posts_per_topic: 50
   max_comments_per_post: 10
-  # 负面预警阈值：负面概率 >= 该值 且 热度分 >= heat_min 才告警
   negative_threshold: 0.6
   heat_min: 1000
+

@@ -1,0 +1,188 @@
+# ═══════════════════════════════════════════════════════════════
+#  官媒直采源注册表（2026-11-06）
+# ═══════════════════════════════════════════════════════════════
+#  定位：与微博/抖音/头条这类「自媒体渠道」并列的「官媒渠道」。
+#  入库后写 posts.platform='site' + source_id + source_class，报告照旧综合，
+#  需要单口径时按 source_class / tier 过滤（如「央媒看太原」= 官媒 ∧ 央媒）。
+#
+#  新增一个站点 = ① 本文件加一行 ② pipeline/site_collect.py 的 PARSERS 加一个解析函数
+#  （type 字段选）。改完先 --dry-run 看条目对不对，再正式入库。
+#
+#  字段说明：
+#    source_id       主键，入库时写进 posts.source_id，改了就成新信源（历史帖不跟随）
+#    source_class    官媒 | 自媒体 —— 渠道大类，报告分栏与后续模块的切分依据
+#    tier            央媒 | 省媒 | 市媒 —— 官媒内部层级（「央媒看太原」用）
+#    tier_by_media    true=按稿件「来源」媒体再分档（一站聚合多家报纸时用，如山西新闻网）
+#    type            采集器类型（对应 site_collect.PARSERS 的 key）
+#    local_policy      属地口径：text=按词库判定（推荐，整站会转载全国稿）；always=整站视为属地
+#    window_hours    回看窗口：每次抓取只收这段时间内的稿件（幂等，重复跑无副作用）
+# ═══════════════════════════════════════════════════════════════
+version: 2
+updated: '2026-11-06'
+
+sources:
+  - source_id: tynews
+    name: 太原新闻网
+    org: 太原日报社
+    source_class: 官媒
+    tier: 市媒
+    type: tynews_list
+    url: http://www.tynews.com.cn/list/index.shtml
+    # 滚动列表只有「热点关注/新闻纵横」约 3~7 条/天，单靠它会漏掉大量本地稿；
+    # 用首页版块链接补全（首页无时间，抓详情页取「来源+时间+正文」，只对新 URL 抓）。
+    home_url: http://www.tynews.com.cn/
+    home_detail_budget: 40      # 单轮首页新链接最多抓几个详情（首跑可调大）
+    encoding: utf-8
+    local_policy: text        # text=按属地词库判定（整站会转载全国稿）; always=全部属地
+    window_hours: 48
+    # 详情正文：列表页只有标题，官媒稿件正文对研判有用；只对新入库的帖抓，
+    # 单轮上限见 max_detail_per_run（默认 40），失败降级为「标题+栏目」。
+    fetch_detail: true
+    enabled: true
+
+  - source_id: sxtygdy
+    name: 太原广电网
+    org: 太原广播电视台
+    source_class: 官媒
+    tier: 市媒
+    type: sxtygdy_api
+    url: https://api.wx.sztv.com.cn/cmsback/api/article/findPage
+    # 该站是「芒果/华云」系 CMS，列表由 JSON 接口驱动；catalogId 1230 = 新闻。
+    # 其他栏目（民生/法治）将来加行即可，无需改代码。
+    headers:
+      tenantId: c0bbe24389e47fcce3ba13529de768ce
+    # 同一信源下多个栏目（catalogId）：1230=新闻，1231=民生。
+    # 1234 是「置顶资讯」（央媒时政稿转载），不属于太原舆情，暂不采。
+    catalogs:
+      - {id: '1230', name: 新闻}
+      - {id: '1231', name: 民生}
+    params:
+      pageSize: '50'
+    local_policy: text
+    window_hours: 48
+    fetch_detail: false      # 电视稿件正文多为视频播放器，无文字稿，标题即事件
+    enabled: true
+
+  # ── 央媒（tier=央媒）────────────────────────────────────────────
+  # 省级页面整页混着全省稿（运城苹果、临汾小区…），所以 local_policy 必须走 text，
+  # 靠 is_shudi_text 筛出「提到太原」的稿件 —— 这正是「央媒看太原」的口径。
+  - source_id: cnrsx
+    name: 央广网·山西
+    org: 中央广播电视总台
+    source_class: 官媒
+    tier: 央媒
+    type: cnr_channels
+    base_url: https://www.cnr.cn/sx
+    url: https://www.cnr.cn/sx/yw/index.html
+    encoding: gb18030        # 央广网地方频道仍是 GB18030
+    # 首页只有头条+焦点图（8~10 条且无统一时间），频道页才是完整列表：
+    # yw=要闻、dslb=三晋速览、ztgz=总台关注（央视/央广自家报道山西）。
+    channels:
+      - {path: yw, name: 要闻}
+      - {path: dslb, name: 三晋速览}
+      - {path: ztgz, name: 总台关注}
+    local_policy: text
+    strip_dateline: true     # 电头「新华网太原X月X日电」只是发稿地，不证明报道对象是太原
+    window_hours: 48
+    fetch_detail: true       # 正文结构干净，且「来源」字段能看出是央媒原创还是转载市媒
+    max_detail_per_run: 20
+    enabled: true
+
+  - source_id: xhsx
+    name: 新华网·山西
+    org: 新华社
+    source_class: 官媒
+    tier: 央媒
+    type: xhsx_list
+    base_url: http://sx.news.cn
+    url: http://sx.news.cn/gdlb/index.htm
+    home_url: http://sx.news.cn/index.htm
+    home_detail_budget: 25   # 首页 h3 无时间，抓详情取精确时间+正文，只对新 URL 抓
+    encoding: utf-8
+    # 该站更新稀疏（地方联播 2~5 条/周），频道页少而精；首页 h3 覆盖要闻/文旅。
+    channels:
+      - {path: gdlb, name: 地方联播}
+      - {path: xhwx, name: 新华网讯}
+    local_policy: text
+    strip_dateline: true
+    window_hours: 72          # 更新慢，窗口放宽到 3 天，避免隔天就漏
+    fetch_detail: true
+    max_detail_per_run: 15
+    enabled: true
+
+  # 央媒补源（2026-11-06 第二轮）：人民网山西、中新网山西。
+  # 两家都是省级频道，整页混全省稿，口径同 cnrsx/xhsx：local_policy=text + 剥电头。
+  - source_id: rmx
+    name: 人民网·山西
+    org: 人民日报社
+    source_class: 官媒
+    tier: 央媒
+    type: people_channels
+    base_url: http://sx.people.com.cn
+    encoding: utf-8
+    # 频道页列表形态：<li><a href='/n2/2026/1105/c189130-xxx.html'>标题</a><em>2026-11-05</em></li>
+    # 只有日期没有时刻，靠详情页 <b id="newstime"> 补到分钟（只对新 URL 抓）。
+    # 189134「看山西」是人民日报记者报道山西的专栏，正是「央媒看太原」最该收的一路。
+    channels:
+      - {path: GB/189130, name: 山西要闻}
+      - {path: GB/189132, name: 原创}
+      - {path: GB/189133, name: 地市}
+      - {path: GB/189134, name: 看山西}
+    local_policy: text
+    strip_dateline: true
+    window_hours: 48
+    fetch_detail: true
+    max_detail_per_run: 25
+    enabled: true
+
+  - source_id: zwsx
+    name: 中新网·山西
+    org: 中国新闻社
+    source_class: 官媒
+    tier: 央媒
+    type: chinanews_list
+    base_url: http://www.sx.chinanews.com.cn
+    # 「即时新闻」列表页一次性铺开全部历史（实测 600+ 条），自带 来源/日期：
+    #   <li><a href="/news/2026/1106/252376.html">标题</a>
+    #       <div class="source">来源：中国新闻网</div><div class="date">2026年11月6日</div></li>
+    # 日期粒度到天，详情页 article_time 有分钟，按需补。
+    url: http://www.sx.chinanews.com.cn/list/jishi.html
+    encoding: gb18030        # 站点头仍声明 gb2312
+    local_policy: text
+    strip_dateline: true
+    window_hours: 48
+    fetch_detail: true
+    max_detail_per_run: 25
+    enabled: true
+
+  # ── 省媒（tier=省媒）────────────────────────────────────────────
+  # 山西新闻网（www.sxrb.com）是山西日报社官网，一站的稿件来自《山西日报》
+  # 《山西晚报》《山西经济日报》与各市党报，正好覆盖用户要的「山西日报/山西晚报」。
+  # 但整站标省媒会把「长治日报」的稿算成省媒 → 按详情页「来源」再分档：
+  #   tier_by_media: true 时先按 media 判省报系/市报系/央媒，判不出才回落本行 tier。
+  - source_id: sxrb
+    name: 山西新闻网
+    org: 山西日报社
+    source_class: 官媒
+    tier: 省媒
+    type: sxrb_list
+    base_url: https://www.sxrb.com
+    # 列表形态：
+    #   <dl class="noImg"><dd><div class="n-title"><a href="…c277117.html">标题</a></div>
+    #     <div class="n-info">摘要</div>
+    #     <div class="n-time"><span></span><span>长治日报 &nbsp; 2026-11-06</span></div></dd></dl>
+    # 频道页每页只有 9~10 条（不是 40），分页是 col45_2.html / col45_3.html…，
+    # 越往后越快，所以 max_pages 给到 3（每频道约 30 条，5 频道 ≈ 150 条/轮）。
+    channels:
+      - {path: col45, name: 山西·要闻}
+      - {path: col46, name: 经济·文旅}
+      - {path: col47, name: 社会·民生}
+      - {path: col48, name: 市县·聚焦}
+      - {path: col537, name: 文体·科教}
+    max_pages: 3              # 每频道翻 3 页 ≈ 30 条，够盖住 48h
+    local_policy: text        # 市县频道大量外地稿，必须按属地词筛
+    tier_by_media: true
+    window_hours: 48
+    fetch_detail: true        # 列表只有日期，正文页给到秒 + 来源，是 tier 判定的依据
+    max_detail_per_run: 60    # 48h 内约 60~70 条，宁可首跑抓全（之后每天只补几条）
+    enabled: true

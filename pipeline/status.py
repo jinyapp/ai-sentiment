@@ -14,12 +14,14 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gbk_guard  # noqa: F401  (GBK 控制台守卫)
 from db import get_conn  # noqa: E402
+import platform_switch  # noqa: E402  (config/platforms.yaml 平台停采开关，2026-10-22)
 
 ROOT = Path(__file__).resolve().parent.parent
 MC_DIR = ROOT / "vendor" / "MediaCrawler"
@@ -31,11 +33,32 @@ LOCK_CRAWL = LOGS / ".crawl.lock"
 LOCK_ANALYZE = LOGS / ".analyze.lock"
 COOLDOWN = LOGS / "risk_cooldown.json"
 
-PF_DIR = {"wb": "weibo", "xhs": "xhs", "dy": "douyin"}
-PF_NAME = {"wb": "微博", "xhs": "小红书", "dy": "抖音"}
+PF_DIR = {"wb": "weibo", "xhs": "xhs", "dy": "douyin"}  # tt 走 CDP Chrome，无自有 user_data_dir，不入停滞检查
+PF_NAME = {"wb": "微博", "xhs": "小红书", "dy": "抖音", "tt": "今日头条",
+           "site": "官媒网站"}
 JSONL_STALE_H = 36.0    # jsonl 距现在超过 36h = 该平台停滞
 PROFILE_MAX_H = 24.0    # 登录态超过 24h = 会话到期（xhs 实测 ~24-25h）
 LOCK_STALE_H = 8.0      # 与 crawl_common 一致
+
+
+def _cdp_on() -> bool:
+    """CDP 模式且真实 Chrome 在线（运维笔记 #48）。
+
+    与 health_check 同一口径：CDP 下登录态存在真实 Chrome 的 profile 里，
+    MediaCrawler 自有 `*_user_data_dir` 不再更新 → 按 mtime 判「会话到期」必然误报。
+    （本项目此检查有 4 处独立小实现，改端口/判活时一并记得。）
+    """
+    try:
+        import socket
+        import yaml
+        cfg = yaml.safe_load((ROOT / "config" / "cdp.yaml").read_text(encoding="utf-8")) or {}
+        if not cfg.get("enabled"):
+            return False
+        port = int(cfg.get("debug_port") or 9222)
+        with socket.create_connection(("127.0.0.1", port), timeout=0.6):
+            return True
+    except Exception:  # noqa: BLE001 - 判不了就当不在 CDP，退回 mtime 口径
+        return False
 
 
 def _age_h(ts: datetime) -> float:
@@ -51,7 +74,15 @@ def _lock_info(path: Path) -> dict | None:
         txt = path.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         pass
-    return {"age_h": round(age, 1), "content": txt, "running": age < LOCK_STALE_H}
+    # 运维笔记 #52：锁存在但主人进程已死 → 不算在跑（crawl 入口取锁时会自动覆盖）
+    try:
+        from crawl_common import lock_owner_alive
+        owner_alive = lock_owner_alive(txt)
+    except Exception:
+        owner_alive = None
+    return {"age_h": round(age, 1), "content": txt,
+            "running": age < LOCK_STALE_H and owner_alive is not False,
+            "owner_alive": owner_alive}
 
 
 def _vllm_status() -> str:
@@ -91,6 +122,7 @@ def main() -> None:
             "latest_jsonl": latest.name if latest else None,
             "stalled": jsonl_age is not None and jsonl_age > JSONL_STALE_H,
             "session_ok": prof_age is not None and prof_age < PROFILE_MAX_H,
+            "disabled": not platform_switch.is_enabled(pf),
         }
 
     # 3) 风控冷却
@@ -112,7 +144,7 @@ def main() -> None:
     try:
         out["backlog"] = conn.execute(
             "SELECT COUNT(*) c FROM posts p LEFT JOIN analyses a ON a.post_id=p.id "
-            "WHERE a.post_id IS NULL").fetchone()["c"]
+            "WHERE a.post_id IS NULL AND COALESCE(p.is_local, 1) = 1").fetchone()["c"]
     except Exception:
         out["backlog"] = None
 
@@ -151,12 +183,21 @@ def main() -> None:
           f"爬取运行中: {'是' if out['running'] else '否'}")
     for k, l in locks.items():
         if l:
-            print(f"  {k}锁: {'⏳ 在跑' if l['running'] else '⚠️ 残留'}（{l['age_h']}h）{l['content']}")
+            # 符号一律 ASCII/GBK 可编码：计划任务与控制台在 GBK 码页下，
+            # gbk_guard 的 errors="replace" 会把 emoji 变成 "?"（运维笔记 #23 同源教训）
+            print(f"  {k}锁: {'[在跑]' if l['running'] else '[残留!]'}（{l['age_h']}h）{l['content']}")
     print()
     print("## 各平台采集新鲜度（profile=登录态 / jsonl=最近落盘）")
+    cdp_on = _cdp_on()
     for pf, s in out["platforms"].items():
-        st = "✅ 正常" if not s["stalled"] else "❌ 停滞"
-        sess = "会话OK" if s["session_ok"] else "⚠️ 会话到期/过期"
+        if s.get("disabled"):
+            print(f"- {s['name']} [已停采]（config/platforms.yaml，不再采集，历史数据保留）")
+            continue
+        st = "[正常]" if not s["stalled"] else "[停滞!]"
+        if cdp_on:
+            sess = "登录态在 CDP Chrome（profile mtime 判据不适用）"
+        else:
+            sess = "会话OK" if s["session_ok"] else "[会话到期/过期]"
         print(f"- {s['name']} [{st}] profile {s['profile_age_h']}h（{sess}）| "
               f"jsonl {s['jsonl_age_h']}h（{s['latest_jsonl']}）")
     print()
@@ -167,7 +208,39 @@ def main() -> None:
         print(f"- {s['name']}: {seg}")
     print()
     print("## 风控冷却")
-    print(json.dumps(cooldown, ensure_ascii=False) if cooldown else "- 无（未命中或已过期）")
+    if cooldown:
+        for pf, v in cooldown.items():
+            if not isinstance(v, dict):
+                print(f"- {pf}: {v}")
+                continue
+            try:
+                left_h = (float(v.get("until", 0)) - time.time()) / 3600
+            except (TypeError, ValueError):
+                left_h = float("nan")
+            state = (f"剩余 {left_h:.1f}h（至 {datetime.fromtimestamp(float(v['until'])):%m-%d %H:%M}）"
+                     if left_h > 0 else "已到期（下次运行自动放行）")
+            print(f"- {pf}: 标记 `{v.get('marker', '?')}` 置于 {v.get('set_at', '?')}，{state}")
+    else:
+        print("- 无（未命中或已过期）")
+    print()
+    print("## 风控熔断（B.1，近 24h）")
+    try:
+        import risk_control as rc
+        trips = rc.breaker().recent_trips(hours=24)
+        if trips:
+            for t in trips:
+                print(f"- {t.get('platform')}/{t.get('phase')} @ {t.get('at')}："
+                      f"标记 `{t.get('marker')}`（{t.get('severity')}）"
+                      f"→ 放弃 {t.get('skipped_chunks', 0)} 片（该片之后剩余词/评论未采）")
+        else:
+            print("- 近 24h 无熔断事件")
+        live = [f"{v.get('platform')}/{v.get('phase')}={v['consec']}连击"
+                for v in rc.breaker().all_status().values() if v.get("consec")]
+        if live:
+            print("- 当前连击计数：" + "、".join(live)
+                  + "（达 risk.yaml breaker.trip_after_chunks 即熔断）")
+    except Exception as exc:  # noqa: BLE001
+        print(f"- 状态不可读（logs/risk_breaker.json）: {exc}")
     print()
     print("## 最近简报")
     print("\n".join(f"- {b}" for b in out["latest_briefs"]) or "- 无")

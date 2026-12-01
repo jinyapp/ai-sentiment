@@ -21,7 +21,12 @@
 # Weibo platform configuration
 
 # Search type, the specific enumeration value is in media_platform/weibo/field.py
-WEIBO_SEARCH_TYPE = "default"
+# ai-sentiment patch（2026-09 A 改造，参照 base_config 的 MC_* 方案 B 先例）：
+# 支持环境变量 MC_WEIBO_SEARCH_TYPE 覆盖（collect_social.py 按调用注入，T3 同城
+# 热搜话题词走 popular 热门流采头部帖；属地词/其他调用不设变量，保持 default 综合流）。
+import os  # noqa: E402
+
+WEIBO_SEARCH_TYPE = os.getenv("MC_WEIBO_SEARCH_TYPE", "default")
 
 # Specify Weibo ID list
 WEIBO_SPECIFIED_ID_LIST = [

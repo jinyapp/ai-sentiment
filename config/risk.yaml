@@ -1,0 +1,91 @@
+# 风控统一配置（B.1：平台级请求节流 + 失败熔断 + 评论/搜索解耦）
+# 唯一真源：pipeline/risk_control.py 读取本文件；vendor/MediaCrawler 经环境变量
+# （MC_CRAWLER_MAX_SLEEP_SEC 等，见 patches/media_crawler_risk_control.md）被本文件驱动，
+# 厂商 config/base_config.py 里不再需要手改数值。缺省值写在 risk_control.DEFAULTS，
+# 本文件可整体删除（= 全部走缺省，行为与 2026-09-02 之前一致）。
+#
+# 动机（运维笔记 #56 事故）：微博零评论重试风暴 + xhs 搜索遇 461 直接 break 整轮关键词
+# → 属地词批拖成 6h 未完 → 旧硬顶击杀 → 当日全量简报整丢。
+# 三件事对症：① 词表分片跑（单片卡死不再吃掉整天）；② 连续风控即熔断该平台剩余词并进冷却；
+# ③ 搜索批不抓评论（快、稳），评论改由独立补齐批负责（评论失败绝不丢帖）。
+
+# ---------------- 请求节流（统一真源，覆盖三平台 + T3 + detail 补齐） ----------------
+throttle:
+  # MediaCrawler 内部请求间距（秒）→ 注入 MC_CRAWLER_MAX_SLEEP_SEC
+  crawl_max_sleep_sec: 5
+  # MediaCrawler 并发数 → 注入 MC_MAX_CONCURRENCY_NUM（>1 会放大瞬时请求，风控期保持 1）
+  max_concurrency: 1
+  # 两次 MediaCrawler 进程之间的最小间隔（秒）与随机抖动上限（秒）
+  # 2026-11-16 由 8/7 提到 60/30：微博 18:00~19:43 这 100 分钟里连打 20 个采集进程
+  # （搜索批 5 次 + 补采 3 次 + 二次检索 + detail 5 片），进程间隙只有 8~15s ——
+  # 单看每次请求都不高，但平台上呈现的是「一个半小时从未停手」，19:43 被判 blocked。
+  # 改后相邻进程至少歇 60s、平均 75s，5 片的代价 ≈ +6min，远小于 4h 冷却。
+  inter_run_sleep_sec: 60
+  inter_run_jitter_sec: 30
+  # 关键词之间的停顿（秒，2026-11-16 新增）→ 注入 MC_KEYWORD_GAP_SEC。
+  # 厂商搜索循环只在翻页后 sleep，词与词之间零间隔；小批量任务（事件二次检索、
+  # 热榜转采）连着打 6~8 个词是最像脚本的特征。0 = 旧行为（不停顿）。
+  # 小批量任务走 risk_control.PROFILES["slow"]（event_search 默认）：12s 请求间距
+  # + 20~32s 词间停顿 + 20~35s 片间停顿，压成人工逐条搜索的节奏。
+  keyword_gap_sec: 0
+
+# ---------------- 词表分片 + 熔断 ----------------
+breaker:
+  # 每个关键词分片一次 MediaCrawler 进程（属地词 53 词 → 5 片）。
+  # 小片 = 单片卡住/风控只损失这一片，且软停能在这片之间生效（旧版整平台不可中断）。
+  chunk_size: 12
+  # 单片墙钟超时（分钟）。旧值等效 6h/整平台 —— 那是 09-02 事故的核心放大器。
+  chunk_timeout_min: 45
+  # 单平台本批总预算（分钟）：到点放弃剩余片（已采数据照常入库）。
+  platform_budget_min: 180
+  # 连续多少片检出风控/登录标记即熔断（跳过该平台剩余片 + 写冷却）。
+  trip_after_chunks: 2
+  # 硬标记（登录已过期 / 216 账号级重风控）一片即熔断——重试只会加速封号
+  hard_trip_on_first: true
+  # detail 补齐批（评论）每片的 ID 数；与厂商 --specified_id 批量保持一致。
+  # 2026-11-09 由 50 降到 20：实测抖音连续 3 天在全量批尾部被 blocked
+  # （11-07 ids104 / 11-08 ids55 / 11-09 ids56，都是第一片 50 个 detail 请求一口气打出去）。
+  # 2026-11-16 再降到 12：微博登录后首轮 detail 40 帖（2 片×20）即 blocked，
+  # 实测评论端点容忍阈值就在 40 帖以内。评论补齐批实际走 PROFILES["detail"]，
+  # 这里是未指定档案时的兜底值。
+  detail_chunk_size: 12
+  # 片间**额外**停顿（秒）：detail 片之间主动冷却，避免连续几片贴合平台风控窗口（错峰）。
+  # 注意这是在 throttle.inter_run_sleep_sec(60)+jitter(30) 之上再叠加的，实际间隔 ≈ 240~270s。
+  # 0 = 不停顿（旧行为）。2026-11-16 由 90 提到 180（上轮 19:43 冷却的直接对策）。
+  detail_gap_sec: 180
+  # 厂商侧细粒度熔断：同一平台搜索循环里**连续多少个关键词**失败就放弃剩余关键词
+  # （经 MC_RISK_BREAK_LIMIT 注入 vendor/MediaCrawler/tools/risk_guard.py）。
+  # 这是「片内」保护——一片 12 个词，第 3 个词起就连环失败时不必再打剩下 9 个。
+  mc_keyword_break_limit: 3
+
+# ---------------- 评论抓取与搜索解耦 ----------------
+comments:
+  # false = 回滚到旧行为（搜索批内逐帖抓评论）。改造期出问题时一行回退，无需改代码。
+  decoupled: true
+  # 搜索批是否显式关评论（MC_ENABLE_GET_COMMENTS=0）。false 则依赖 max_comments=0 语义
+  disable_in_search: true
+  # 评论补齐批：每平台最多补多少帖（按热度降序取本批新增、且搜索快照显示有评论的帖）
+  backfill_top_per_platform: 200
+  # 只给「搜索快照评论数 ≥ 1」的帖抓评论（0 评论长尾 = 旧重试风暴的来源，纯浪费配额）
+  backfill_min_comment_count: 1
+  # 普通帖单帖评论上限（2026-11-09 起为**唯一真源**：原 themes.yaml=5 / topics.yaml=10
+  # 两处各写一份，改一处另一处不生效，已废除）。
+  backfill_max_comments_per_post: 10
+  # 重点帖单帖评论上限：风险帖/热帖的评论区才是次生舆情主战场，普通帖仍是 10。
+  # 实际不足上限时自然抓全（翻页以 has_more/max_id 判尾，这只是天花板）。
+  # 首轮 50 探底抖音 461 熔断率，稳定后可提到 100。
+  premium_max_comments_per_post: 50
+  # 重点帖判定：analyses.risk ≥ premium_risk_min 或 互动（赞+评+转）≥ premium_heat_min
+  premium_risk_min: 0.6
+  premium_heat_min: 1000
+  # 重点帖每平台最多几帖（防某天爆量把预算吃光）；premium 阶段先跑，熔断即停
+  premium_top_per_platform: 40
+  # 评论补齐批总预算（分钟）：到点放弃剩余，简报/分析照常走
+  backfill_budget_min: 90
+
+# ---------------- 可观测 ----------------
+observe:
+  # 熔断状态落盘（health_check 据此在 N 小时内告警一次）
+  state_file: "logs/risk_breaker.json"
+  # health_check：熔断事件告警窗口（小时）
+  breaker_alert_hours: 12

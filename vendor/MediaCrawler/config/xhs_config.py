@@ -20,8 +20,14 @@
 
 # Xiaohongshu platform configuration
 
+import os
+
 # Sorting method, the specific enumeration value is in media_platform/xhs/field.py
-SORT_TYPE = "popularity_descending"
+# ai-sentiment 补丁（2026-10-21）：原值 popularity_descending（最热）→ 搜「太原」只能召回历史爆款
+# （响应 note_card.corner_tag_info 全是 10-13/3天前），窗口内新帖进不来，[ingest] xhs 长期 0。
+# 改为 time_descending（最新），并支持环境变量 MC_XHS_SORT_TYPE 覆盖
+# （同 dy 的 MC_PUBLISH_TIME_TYPE 模式，见运维笔记 #51）。
+SORT_TYPE = os.getenv("MC_XHS_SORT_TYPE", "time_descending")
 
 # Specify the note URL list, which must carry the xsec_token parameter
 XHS_SPECIFIED_NOTE_URL_LIST = [

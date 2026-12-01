@@ -1,13 +1,17 @@
 # coding=utf-8
 """系统健康检查：分析积压 + 锁残留 + vLLM 探活 + 采集日志新鲜度 + xhs 会话
-+ 批次失败/邮件失败/推送停摆（run_log 尾部，2026-08-28 待做事项 #4）。
++ 批次失败/邮件失败/推送停摆（run_log 尾部，2026-08-28 待做事项 #4）
++ TrendRadar 停摆（output/news/*.db 新鲜度，2026-09-15）
++ 采集零产出（库内最新 published_at 长期不前移，2026-09-15 巡检收口）
++ 词库真源漂移（消费文件 vs config/word_sources.yaml，2026-09-15 #4）。
 
 替代「每天人工读 RESUME 巡检」的关键项自动核验；发现异常时（--send）走 notify.py
 发告警邮件，正常静默/极简输出（计划任务友好）。
 
-告警去重（2026-08-28 用户确认）：同一异常指纹（告警文本）ALERT_DEDUP_HOURS=3h（稳定指纹 _fingerprint，xhs 会话/登录 12h，见 #45）
-内不重复发信（状态存 DB state 表 health_last_alerts）；恢复正常时发一次
-「已恢复」，恢复后 3h 内异常复发也重新发信（窗口以恢复时刻起算）。
+告警去重（2026-08-28 用户确认）：同一异常指纹（告警文本）按类别选窗口（_dedup_window_for：
+常规 3h / xhs 会话登录 12h / 采集零产出 12h / 风控熔断对齐 trip 展示窗口 12h，
+见 #45 与 2026-10-22 告警降噪）内不重复发信（状态存 DB state 表 health_last_alerts）；
+恢复正常时发一次「已恢复」（仅当恢复前真正发出过告警邮件，2026-10-22 加门槛）。
 
 用法:
   python pipeline/health_check.py            # 打印健康摘要
@@ -20,7 +24,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
+import sqlite3
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -31,9 +37,16 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "pipeline"))
 
 from db import get_conn  # noqa: E402
+import platform_switch  # noqa: E402  (config/platforms.yaml 平台停采开关，2026-10-22)
+import tab_sweeper  # noqa: E402  (CDP 残留标签清扫，2026-10-22 流量复盘)
 
 # 告警阈值
 BACKLOG_ALERT = 1000        # 未分析积压超过该值告警（正常每日新增 < 500）
+# 定向命中率告警（2026-10-27）：本地定向词采集内正文命中属地词的比例，近 24h 实测
+# 78~96%。跌破 60% 说明不是「当天跑了通用词」，而是词表/平台搜索相关性出了问题
+# （例：微博按「太原 X」返回全国内容），此时属地帖会整体变少、报告看起来像舆情变冷。
+CHANNEL_HIT_MIN = 0.60
+CHANNEL_HIT_MIN_SAMPLE = 30   # 本地定向词帖数不足此值时不告警（样本噪音）
 CRAWL_STALE_HOURS = 24.0    # 三平台采集日志均超该小时未更新 → 疑似采集断供
 LOCK_STALE_HOURS = 8.0      # 与 crawl_common 一致：锁 mtime 超 8h 视为崩溃残留
 RUNLOG_STALE_HOURS = 12.0   # run_log 末条超该小时未更新 → 疑似流水线停摆
@@ -42,18 +55,57 @@ XHS_EXPIRE_MARGIN_H = 2.0   # 到期前该小时数内触发"即将到期"提醒
 ALERT_DEDUP_HOURS = 3.0     # 同一异常指纹 3h 内不重复发信（2026-08-28 用户确认）
 XHS_ALERT_DEDUP_HOURS = 12.0  # xhs 会话类告警专用长窗口（2026-08-31）：会话需人工扫码，
                                # 短窗口下指纹每 3h 变一次导致垃圾邮件；12h 内同指纹只发一次
-RUNLOG_TAIL_ROWS = 30       # 批次失败/推送停摆检测扫 run_log 尾部行数
-PUSH_STALE_HOURS = 14.0     # run_log 近 14h 内应有一次 push/brief 邮件推送（覆盖 15:00 批次 + 20:30 晚报两个推送窗口）
+RUNLOG_TAIL_ROWS = 30       # 批次失败检测扫 run_log 尾部行数
+# 推送停摆阈值（2026-09-02 修订 14→26h）：正常节奏 20:30 晚报 → 次日 18:00 批次简报，
+# 批次实测可跑到 ~19:09（09-01），自然推送间隔最大 ≈22.6h；14h 阈值每天上午必误报。
+PUSH_STALE_HOURS = 26.0
+# TrendRadar 热榜停摆阈值（2026-09-15 新增）：cron 每 2h 一轮（奇数点），
+# 最近 output/news/*.db 的 mtime 超该小时未更新即视为容器停摆。4h 容忍短时关机/休眠。
+TR_STALE_HOURS = 4.0
+# 采集零产出阈值（2026-09-15 巡检收口新增）：库内最新帖子发布时间超该小时仍不前移# → 「批次在跑、日志在刷、却采不到新内容」。此前 health_check 只看批次是否运行/
+# 日志是否新鲜，三平台被出口 IP 级风控（461）后每天照常跑、日志照常新鲜，却连续
+# 15 天 0 新增，所有旧检项全程沉默（09-01 起 wb/xhs/dy 属地采集实质停摆）。
+FRESH_POST_STALE_HOURS = 48.0
+# 零产出告警的去重窗口（2026-09-16）：这类异常是「长期状态」而非瞬时事件，
+# 3h 窗口一天最多 8 封太吵；12h = 最多早晚各一封，恢复时仍有即时恢复通知。
+FRESH_POST_ALERT_DEDUP_HOURS = 12.0
+# 分析断供阈值（2026-10-27 新增）：近 N 小时新增 analyses 为 0 且队列里有货 → 告警。
+# 动机：10-24~10-26 分析链 100% 404（llm.py 写死模型名 + _record_failure 崩溃），
+# analyses 三天为 0、analyze_failures 也是 0，而旧检项全部沉默——
+# ① vLLM 检查只看端口（服务活着，模型名失配它看不出来）；
+# ② 积压检查用绝对值 1000（三天只涨 ~450，永远够不着阈值）。
+# 结果是晚报连发三天「无负面 ✅」。改按「产出连续性」判定，不再依赖积压绝对值。
+ANALYSIS_STALL_HOURS = 6.0
+ANALYSIS_STALL_MIN_QUEUE = 30   # 队列小于该值时不告警（避免零星待分析帖误报）
+
+# 评论抽样（P2-2）：批次每小时跑一次，24h 内一条没判就是停摆。覆盖率不设阈值告警——
+# 新帖评论持续增长会让覆盖率自然回落，绝对值报警只会天天响；看「有没有在动」。
+COMMENT_STALL_HOURS = 24.0
 
 
 def _dedup_window_for(alert: str) -> float:
-    """按告警类别选去重窗口（小时）。xhs 会话/登录类 → 12h，其他 → 3h。
+    """按告警类别选去重窗口（小时）。xhs 会话/登录类 → 12h，风控熔断 → 与
+    recent_trips 展示窗口对齐（risk.yaml observe.breaker_alert_hours，默认 12h），
+    其他 → 3h。
+
+    熔断窗口对齐的原因（2026-10-22 告警降噪）：trip 事件在近 12h 内每轮体检都会
+    重新上报，而去重窗口只有 3h → 指纹 3h 过期后被剪掉 → 同一 trip 每 3h 重发一封，
+    一晚 4~5 封垃圾邮件（用户实测）。窗口对齐到 12h 后，同一 trip 只发一封；
+    trip 身份（_fingerprint 保留 TRIP-时刻）保证新熔断不受长窗口吞掉。
 
     传参是稳定指纹（_fingerprint 产物）或原始文案均可：两者都以
-    "xhs 会话"/"xhs 登录" 开头。
+    "xhs 会话"/"xhs 登录"/"风控熔断" 开头。
     """
     if alert.startswith("xhs 会话") or alert.startswith("xhs 登录"):
         return XHS_ALERT_DEDUP_HOURS
+    if alert.startswith("采集零产出") or alert.startswith("平台零产出"):
+        return FRESH_POST_ALERT_DEDUP_HOURS
+    if alert.startswith("风控熔断"):
+        try:
+            import risk_control as rc
+            return float(rc.section("observe").get("breaker_alert_hours", 12))
+        except Exception:  # noqa: BLE001 - 配置不可读时退回默认展示窗口
+            return 12.0
     return ALERT_DEDUP_HOURS
 
 
@@ -70,6 +122,17 @@ def _fingerprint(alert: str) -> str:
     - ISO 时间戳 / "08-31 15:00" → {TS}
     - "run_log 末条 15h 未更新" → {AGE}h
     """
+    # 2026-10-22 告警降噪：风控熔断告警保留「trip 身份」（紧凑时刻 TRIP-yyyymmddThhmm，
+    # 精确到分钟：同一次熔断片间重试会让 last_trip_at 秒级漂移，保留秒会导致指纹不稳；
+    # 批次间隔为小时级，分钟粒度足以区分不同批次的新熔断）。
+    # 若按通用规则抹成 {TS}，同平台同阶段不同批次的两次熔断指纹完全相同 → 互相吞告警；
+    # 紧凑格式不含 "-"/":"/"空格"，不会被后面的通用 {TS} 规则二次匹配。
+    if alert.startswith("风控熔断"):
+        alert = re.sub(
+            r"于 (\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):\d{2}",
+            lambda m: (f"于 TRIP-{m.group(1)}{m.group(2)}{m.group(3)}"
+                       f"T{m.group(4)}{m.group(5)}"),
+            alert)
     t = re.sub(r"最近扫码 \d+(?:\.\d+)?h 前", "最近扫码 {AGE}h 前", alert)
     t = re.sub(r"约 \d+(?:\.\d+)?h 后失效", "约 {LEFT}h 后失效", t)
     t = re.sub(r"分析积压 \d+ 帖", "分析积压 {N} 帖", t)
@@ -77,7 +140,38 @@ def _fingerprint(alert: str) -> str:
     t = re.sub(r"run_log 末条 \d+h 未更新", "run_log 末条 {AGE}h 未更新", t)
     t = re.sub(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", "{TS}", t)
     t = re.sub(r"最后推送 \d{2}-\d{2} \d{2}:\d{2}", "最后推送 {TS}", t)
+    t = re.sub(r"放弃 \d+ 片", "放弃 {N} 片", t)   # B.1 熔断告警的动态片数
+    # 2026-09-16 修复：零产出告警的帖龄（"117.5h 前"）与近 24h 新增数此前无规则覆盖，
+    # 指纹每 30 分钟变一次 → 去重失效 → 每半小时一封重复告警邮件（用户实测）。
+    t = re.sub(r"\d+(?:\.\d+)?h 前", "{AGE}h 前", t)          # 兜底：任意 "Nh 前" 帖龄
+    t = re.sub(r"近 \d+h 新增 \d+ 帖", "近 {W}h 新增 {N} 帖", t)
     return t
+
+
+def _breaker_msgs() -> list[str]:
+    """风控熔断事件（B.1，2026-09-02）：logs/risk_breaker.json 里近 N 小时的 trip。
+
+    熔断 = 该平台本批剩余词/剩余评论片被主动放弃（冷却期内也不再硬打），
+    属于「采集面有缺口」的人工可知事件——批次简报里有，但夜里批次自己发完邮件就走了，
+    30 分钟一轮的健康检查把它兜出来，避免第二天才发现「昨晚只采了 1/3 的词」。
+    """
+    try:
+        import risk_control as rc
+        trips = rc.breaker().recent_trips()
+    except Exception as exc:  # noqa: BLE001 - 告警自身绝不打断健康检查
+        print(f"[health] 熔断状态读取失败（忽略）: {exc}")
+        return []
+    out = []
+    for t in trips:
+        pf = (t.get("platform") or "").split(":")[0]
+        if not platform_switch.is_enabled(pf):
+            continue  # 停采平台的熔断属历史事件/预期，不再提示人工补齐
+        out.append(
+            f"风控熔断：{t.get('platform')}/{t.get('phase')} 于 {t.get('at')} 因标记 "
+            f"`{t.get('marker')}`（{t.get('severity')}）放弃 {t.get('skipped_chunks', 0)} 片"
+            f"——该平台本批剩余词/评论未采（冷却后自动恢复），"
+            f"如需补齐待冷却结束手动跑 crawl_full --platforms {t.get('platform')}")
+    return out
 
 
 def _db_stats() -> dict:
@@ -87,7 +181,8 @@ def _db_stats() -> dict:
         out[name] = conn.execute(f"SELECT COUNT(*) c FROM {name}").fetchone()["c"]
     out["backlog"] = conn.execute(
         "SELECT COUNT(*) c FROM posts p LEFT JOIN analyses a ON a.post_id=p.id "
-        "WHERE a.post_id IS NULL AND length(coalesce(p.content,''))>0").fetchone()["c"]
+        "WHERE a.post_id IS NULL AND length(coalesce(p.content,''))>0 "
+        "  AND COALESCE(p.is_local, 1) = 1").fetchone()["c"]
     row = conn.execute("SELECT detail, ts FROM run_log ORDER BY id DESC LIMIT 1").fetchone()
     out["last_run"] = (row["detail"], row["ts"]) if row else ("", "")
     out["recent"] = [
@@ -105,8 +200,16 @@ def _lock_state() -> dict:
         return {"exists": False}
     age_h = (datetime.now() - datetime.fromtimestamp(lock.stat().st_mtime)).total_seconds() / 3600
     content = lock.read_text(encoding="utf-8", errors="replace").strip()
-    return {"exists": True, "age_h": round(age_h, 1), "content": content,
-            "stale": age_h > LOCK_STALE_HOURS}
+    st = {"exists": True, "age_h": round(age_h, 1), "content": content,
+          "stale": age_h > LOCK_STALE_HOURS}
+    # 运维笔记 #52：探测锁主人 pid 存活（False=已死=死锁，批次不会被其阻塞——
+    # crawl_common 取锁时会自动覆盖；True/None=按旧口径）
+    try:
+        import crawl_common
+        st["owner_alive"] = crawl_common.lock_owner_alive(content)
+    except Exception:
+        st["owner_alive"] = None
+    return st
 
 
 def _vllm_ok() -> bool:
@@ -158,6 +261,8 @@ def _cdp_state() -> dict:
 def _crawl_log_freshness() -> dict:
     out = {}
     for pf in ("wb", "xhs", "dy"):
+        if not platform_switch.is_enabled(pf):
+            continue  # 停采平台（config/platforms.yaml）：日志不再更新属预期，不参与断供判定
         p = ROOT / "logs" / f"{pf}_crawl.log"
         if not p.exists():
             out[pf] = None
@@ -167,7 +272,223 @@ def _crawl_log_freshness() -> dict:
     return out
 
 
+def _trendradar_state() -> dict:
+    """TrendRadar（Docker 容器）新鲜度：output/news/*.db 最新 mtime 距今小时数。
+
+    背景（2026-09-15 P0）：TrendRadar 跑在 Docker 里，而 Docker Desktop 未设自启
+    （settings-store.json 的 AutoStart=false），机器重启后容器不再拉起 → 09-03 起
+    静默停摆 12 天，07:00 晨报 + 21:00 热榜晚报全程未推；因本项目自身邮件仍在正常
+    发送，长期无人发现。此前 health_check 无任何 TrendRadar 检项，正是这个盲区。
+
+    判定口径：取 output/news 下最新 DB 的 mtime（容器每轮结束都会写库，
+    见 entrypoint 的 supercronic 调度）。返回 age_h=None 表示目录为空/不存在。
+    """
+    d = ROOT / "vendor" / "TrendRadar" / "output" / "news"
+    dbs = sorted(d.glob("*.db"), key=lambda p: p.stat().st_mtime) if d.exists() else []
+    if not dbs:
+        return {"latest": None, "age_h": None, "count": 0}
+    latest = dbs[-1]
+    age = (datetime.now() - datetime.fromtimestamp(latest.stat().st_mtime)).total_seconds() / 3600
+    return {"latest": latest.name, "age_h": round(age, 1), "count": len(dbs)}
+
+
+def _fresh_posts_state() -> dict:
+    """库内新帖新鲜度：最新 published_at 距今小时数 + 近 24h 新增帖数。
+
+    识别「采集在跑但零产出」（2026-09-15 巡检收口）：三平台被出口 IP 级风控（461）
+    后，批次、日志、邮件全部正常，只有 published_at 长期不前移——旧检项全部沉默。
+    """
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT MAX(published_at) m FROM posts").fetchone()
+        newest = row["m"] if row else None
+        since = (datetime.now() - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+        recent = conn.execute(
+            "SELECT COUNT(*) c FROM posts WHERE published_at >= ?", (since,)).fetchone()["c"]
+    finally:
+        conn.close()
+    age_h = None
+    if newest:
+        try:
+            age_h = round((datetime.now() - datetime.fromisoformat(newest))
+                          .total_seconds() / 3600, 1)
+        except ValueError:
+            age_h = None
+    return {"newest": newest, "age_h": age_h, "recent_24h": recent}
+
+
+def _analysis_stall_state() -> dict:
+    """分析产出连续性：近 N 小时新增 analyses 条数 / 队列积压 / 最近一次分析时间。
+
+    动机（2026-10-27）：10-24~10-26 分析链 100% 404（llm.py 写死模型名 + analyze 的
+    _record_failure 崩在 SQL 上），analyses 三天为 0、analyze_failures 也是 0，
+    而旧检项全部沉默：vLLM 只看端口（服务活着，模型名失配看不出来）、积压只看绝对值
+    1000（三天只涨 ~450 够不着）→ 晚报连发三天「无负面 ✅」。
+
+    关键坑：analyzed_at 存的是 ISO 带 T（2026-10-27T09:52:30），直接跟
+    'YYYY-MM-DD HH:MM:SS' 做字符串比较时 'T'(0x54) > ' '(0x20)，同一天的记录会被
+    全部判成「晚于窗口」（周报预警质量长期为 0 就是栽在同一个坑），必须先 replace。
+    """
+    conn = get_conn()
+    try:
+        since = (datetime.now() - timedelta(hours=ANALYSIS_STALL_HOURS)).strftime("%Y-%m-%d %H:%M:%S")
+        recent = conn.execute(
+            "SELECT COUNT(*) c FROM analyses WHERE replace(analyzed_at,'T',' ') >= ?",
+            (since,)).fetchone()["c"]
+        last = conn.execute("SELECT MAX(analyzed_at) m FROM analyses").fetchone()["m"]
+        queue = conn.execute(
+            "SELECT COUNT(*) c FROM posts p LEFT JOIN analyses a ON a.post_id = p.id"
+            " WHERE a.post_id IS NULL AND COALESCE(p.is_local, 1) = 1").fetchone()["c"]
+        try:
+            fails = conn.execute(
+                "SELECT COUNT(*) c FROM analyze_failures"
+                " WHERE replace(last_attempt_at,'T',' ') >= ?", (since,)).fetchone()["c"]
+        except Exception:  # noqa: BLE001 —— 台账表缺失不阻断体检
+            fails = 0
+    finally:
+        conn.close()
+    age_h = None
+    if last:
+        try:
+            age_h = round((datetime.now() - datetime.fromisoformat(last))
+                          .total_seconds() / 3600, 1)
+        except ValueError:
+            age_h = None
+    return {"recent": recent, "last": last, "age_h": age_h, "queue": queue, "fails": fails}
+
+
+def _comment_sample_state() -> dict:
+    """评论抽样覆盖度与停滞（P2-2，2026-10-27）。
+
+    动机：评论情绪一直是「已判 X/全量」地挂着一句免责，覆盖长期 3%，报告里的
+    评论区情绪等于没有。抽成独立批次后要能看出两件事：
+      ① 覆盖率是否在涨（回填在跑）；
+      ② 是否停摆（批次挂了但没人知道——与分析断供同类的静默故障）。
+    判据用「最近一次评论判定时间」的年龄，不看覆盖率绝对值（覆盖率随新帖评论
+    增长会自然回落，短时间看不出来）。
+    """
+    st = {"judged": 0, "total": 0, "cover": 0.0, "last": None, "age_h": None,
+          "recent_24h": 0}
+    conn = get_conn()
+    try:
+        try:
+            st["total"] = conn.execute(
+                """SELECT COUNT(*) c FROM comments c JOIN posts p ON p.id = c.post_id
+                    WHERE COALESCE(p.is_local,1) = 1
+                      AND length(coalesce(c.content,'')) >= 4""").fetchone()["c"]
+            st["judged"] = conn.execute(
+                """SELECT COUNT(*) c FROM comments c JOIN posts p ON p.id = c.post_id
+                     JOIN comment_sentiments cs ON cs.comment_id = c.id
+                    WHERE COALESCE(p.is_local,1) = 1""").fetchone()["c"]
+            row = conn.execute(
+                "SELECT MAX(analyzed_at) m FROM comment_sentiments").fetchone()
+            st["last"] = row["m"] if row else None
+            st["recent_24h"] = conn.execute(
+                "SELECT COUNT(*) c FROM comment_sentiments"
+                " WHERE replace(analyzed_at,'T',' ') >= ?",
+                ((datetime.now() - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S"),)
+            ).fetchone()["c"]
+        except sqlite3.OperationalError:   # 旧库无 comment_sentiments 表
+            return st
+    except Exception:  # noqa: BLE001 —— 体检不能因单检项崩掉
+        return st
+    finally:
+        conn.close()
+    st["cover"] = (st["judged"] / st["total"]) if st["total"] else 0.0
+    if st["last"]:
+        try:
+            # 2026-11-17：comment_sentiments.analyzed_at 出现带时区的值（...T12:00:00+08:00），
+            # 与 naive datetime.now() 相减会抛 TypeError 把整份体检崩掉（RC=1，所有检项全哑）。
+            dt = datetime.fromisoformat(str(st["last"]).replace("Z", "+00:00"))
+            now = datetime.now(dt.tzinfo) if dt.tzinfo else datetime.now()
+            st["age_h"] = round((now - dt).total_seconds() / 3600, 1)
+        except ValueError:
+            pass
+    return st
+
+
+def _events_state() -> dict:
+    """事件归组产物状态：data/events.json 的分片成败与新鲜度。
+
+    动机（2026-10-27）：10-26 晚 events.py 4/4 分片失败后，产物是
+    「文件很新但 events=[]」——health_check 完全没看这个文件，报告退化成
+    单帖排行榜也无人知。归组失败通常是 LLM 断供的连带症状，与分析断供
+    同源，但断供告警恢复后不会自动补跑归组，所以要单独盯。
+    """
+    p = Path(__file__).resolve().parent.parent / "data" / "events.json"
+    st = {"exists": False, "age_h": None, "chunks": 0, "failed": 0, "events": 0}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 —— 缺失/损坏都算不可用，age 保持 None
+        return st
+    st["exists"] = True
+    st["chunks"] = int(data.get("chunks") or 0)
+    st["failed"] = int(data.get("failed_chunks") or 0)
+    st["events"] = len(data.get("events") or [])
+    try:
+        gen = datetime.fromisoformat(data["generated_at"])
+        st["age_h"] = round((datetime.now() - gen).total_seconds() / 3600, 1)
+    except (KeyError, ValueError):
+        pass
+    return st
+
+
+def _channel_hit_state() -> dict:
+    """采集质量：近 24h「定向命中率」= 本地定向词采集内、正文命中属地词的比例。
+
+    动机（2026-10-27）：属地率曾被当成采集质量指标，但它把四类性质不同的输入
+    混在一个分母里（本地定向词 78~96% / 媒体账号词 24~69% / 需伴随地标词 0~7% /
+    通用主题词 1~64%），于是同一个系统在 10-20~26 之间报出 5.7%~75.7%（13 倍）。
+    拆桶后只用本地定向词桶算比率，才看得出「是词表/平台出了问题」还是
+    「只是当天跑了通用词」。样本太小（<CHANNEL_HIT_MIN_SAMPLE）不告警。
+    """
+    from crawl_common import channel_stats, CHANNEL_LOCAL, CHANNEL_GENERIC
+    st = {"local_hit_rate": None, "local_posts": 0, "generic_posts": 0,
+          "local": {"local": 0}, "window_h": 24}
+    conn = get_conn()
+    try:
+        since = (datetime.now() - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+        rows = conn.execute(
+            "SELECT keyword, COALESCE(is_local,0) AS is_local FROM posts"
+            " WHERE published_at >= ? AND is_local IS NOT NULL", (since,)).fetchall()
+    finally:
+        conn.close()
+    st.update(channel_stats(rows))
+    st["window_h"] = 24
+    st["generic_posts"] = st[CHANNEL_GENERIC]["posts"]
+    st["local_posts"] = st[CHANNEL_LOCAL]["posts"]
+    return st
+
+
+def _word_sources_drift() -> list[str]:
+    """词库真源漂移（#4 收敛，2026-09-15）：消费文件与 config/word_sources.yaml 不一致。
+
+    收敛后词库只有一处真源（5 个 txt 词库 + themes/topics + TrendRadar 过滤词全部派生）。
+    消费文件被手改、或改了真源忘记 apply，都会让两侧静默分裂——正是 #4 要根治的问题，
+    故纳入健康检查。脚本不可用时静默跳过（不因工具缺失刷告警）。
+    """
+    script = ROOT / "scripts" / "sync_word_sources.py"
+    if not script.exists():
+        return []
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_sync_word_sources", script)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        generated = mod.render_all(mod.load_sources())
+        drift = [rel for rel, text in generated.items()
+                 if not (ROOT / rel).exists()
+                 or (ROOT / rel).read_text(encoding="utf-8") != text]
+    except Exception as exc:  # noqa: BLE001
+        return [f"词库真源检查失败（{exc}）：确认 scripts/sync_word_sources.py 与真源 yaml 可用"]
+    return [f"词库真源漂移：{rel} 与 config/word_sources.yaml 派生结果不一致"
+            f"（改词请改真源后跑 python scripts\\sync_word_sources.py apply）"
+            for rel in drift]
+
+
 def _xhs_login_expired() -> bool:
+    if not platform_switch.is_enabled("xhs"):
+        return False  # 已停采（config/platforms.yaml）：不再要求登录态
     p = ROOT / "logs" / "xhs_crawl.log"
     if not p.exists():
         return False
@@ -196,6 +517,8 @@ def _xhs_session_expiring() -> str | None:
     - 23h - 2h < age <= 23h → 2h 内到期（需人工扫码缓冲）
     """
     age = _xhs_profile_age_h()
+    if not platform_switch.is_enabled("xhs"):
+        return None  # 已停采（config/platforms.yaml）：过期属预期，不再催人工扫码
     if age is None:
         return None
     if age > XHS_SESSION_LIFE_H:
@@ -207,47 +530,115 @@ def _xhs_session_expiring() -> str | None:
     return None
 
 
+# ---------------- 平台零产出（2026-11-09）：逐平台「批次在跑、0 帖入库」 ----------------
+# 动机：xhs 自 10-23 起 17 天 0 帖入库，健康检查全程沉默。四个既有检项各有盲区：
+#   ① _xhs_login_expired 只认日志里的「登录已过期」字样，实际报错是 "xhs search page error"；
+#   ② _xhs_session_expiring 在 CDP 存活时被主动抑制（profile 目录 mtime 不再更新）；
+#   ③ 采集日志新鲜度只看文件 mtime —— 跑失败照样算「新鲜」；
+#   ④ 采集零产出（_fresh_posts_state）是全局判据，任一平台有帖就不报，单平台死掉被别的平台盖住。
+# 判据：近 48h 该平台日志有更新（= 批次确实跑过）∧ 该平台 0 帖入库 → 告警。
+PLATFORM_ZERO_YIELD_HOURS = 48.0
+ZERO_YIELD_RAN_MAX_H = 26.0     # 日志更新在此范围内才算「批次跑过」（日更批次留 2h 余量）
+
+
+def _breaker_marker(pf: str) -> str | None:
+    """该平台最近一次熔断标记（blocked / 461 / datafetcherror…）；未熔断返回 None。"""
+    try:
+        d = json.loads((ROOT / "logs" / "risk_breaker.json").read_text(encoding="utf-8"))
+        for key, v in d.items():
+            if str(key).startswith(f"{pf}:") and v.get("tripped"):
+                return str(v.get("last_marker") or "熔断")
+    except Exception:  # noqa: BLE001 —— 告警自身绝不打断健康检查
+        pass
+    return None
+
+
+def _platform_zero_yield(fresh: dict) -> dict:
+    """{platform: {"posts": 0, "marker": str|None}}：批次跑过但窗口内零入库的平台。
+
+    已停采平台（config/platforms.yaml disabled）跳过——停采就该是 0，不是异常。
+    日志未更新（age=None 或 > ZERO_YIELD_RAN_MAX_H）也跳过：那是「批次没跑」，
+    属另一类问题，不在这里误报成「跑了没产出」。
+    """
+    out: dict = {}
+    cutoff = (datetime.now() - timedelta(hours=PLATFORM_ZERO_YIELD_HOURS)).strftime(
+        "%Y-%m-%d %H:%M:%S")
+    try:
+        conn = get_conn()
+        try:
+            for pf, age in (fresh or {}).items():
+                if not platform_switch.is_enabled(pf):
+                    continue
+                if age is None or age > ZERO_YIELD_RAN_MAX_H:
+                    continue
+                row = conn.execute(
+                    """SELECT COUNT(*) c FROM posts
+                        WHERE platform=? AND replace(substr(collected_at,1,19),'T',' ') >= ?""",
+                    (pf, cutoff)).fetchone()
+                if int(row["c"] or 0) == 0:
+                    out[pf] = {"posts": 0, "marker": _breaker_marker(pf)}
+        finally:
+            conn.close()
+    except sqlite3.OperationalError:
+        return {}
+    return out
+
+
 def _runlog_recent_issues(recent: list[tuple[str, str, str]]) -> list[str]:
-    """扫 run_log 尾部近 RUNLOG_TAIL_ROWS 条 (ts, kind, detail)：批次失败 / 推送停摆。
+    """扫 run_log 尾部近 RUNLOG_TAIL_ROWS 条 (ts, kind, detail)：批次失败。
 
     批次失败：detail 含 "failures=wb|xhs|dy"（非 "-"）→ 指明平台，建议查对应
     logs/{pf}_crawl.log 尾部；461 等风控由 xhs 专项检查覆盖。
-    推送停摆：近 PUSH_STALE_HOURS 内 run_log 无任何 kind=push/brief 记录
-    （15:00 批次简报 + 20:30 晚报每天至少各推一次）→ 邮件链路疑似故障。
+    推送停摆不在此检测（旧实现扫尾部行，被 analyze 心跳稀释致误报，见 _push_stall_msgs）。
     """
     msgs: list[str] = []
-    now = datetime.now()
     for ts, kind, detail in recent:
         m = re.search(r"failures=([a-z,]+)", detail)
         if m and m.group(1) != "-":
             pfs = m.group(1).replace(",", "/")
             msgs.append(f"采集批次失败（{ts}，平台 {pfs}）：查对应 logs/<平台>_crawl.log 尾部；"
                         f"461/captcha 类风控见 xhs 专项检查")
-    if recent:
-        push_kinds = {"push", "brief"}
-        last_push_ts = None
-        for ts, kind, _detail in recent:
-            if kind in push_kinds:
-                try:
-                    t = datetime.fromisoformat(ts)
-                    if last_push_ts is None or t > last_push_ts:
-                        last_push_ts = t
-                except ValueError:
-                    pass
-        if last_push_ts is None or (now - last_push_ts).total_seconds() / 3600 > PUSH_STALE_HOURS:
-            last_str = last_push_ts.strftime("%m-%d %H:%M") if last_push_ts else "无记录"
-            msgs.append(f"近 {PUSH_STALE_HOURS:g}h 无邮件推送记录（15:00 批次/20:30 晚报应各推一次，"
-                        f"最后推送 {last_str}）：邮件链路疑似故障，查 SMTP/网络")
     return msgs
 
 
+def _push_stall_msgs(now: datetime) -> list[str]:
+    """推送停摆（2026-09-02 修订）：直接 SQL 查 run_log 最后一次 push/brief 记录。
+
+    修复旧实现两层误报：① 尾部 30 行被 30min analyze 心跳（48 行/天）稀释，
+    push 行滚出窗口 → 谎报"无记录"；② 14h 阈值小于 晚报→次日批次 的自然间隔
+    （最大 ≈22.6h），每天上午必报警。现按 PUSH_STALE_HOURS=26h + 全历史 MAX(ts) 判定。
+    """
+    try:
+        conn = get_conn()
+        try:
+            row = conn.execute(
+                "SELECT MAX(ts) AS t FROM run_log WHERE kind IN ('push','brief')").fetchone()
+        finally:
+            conn.close()
+    except sqlite3.OperationalError:
+        return []
+    last = None
+    if row and row["t"]:
+        try:
+            last = datetime.fromisoformat(row["t"])
+        except ValueError:
+            pass
+    if last is not None and (now - last).total_seconds() / 3600 <= PUSH_STALE_HOURS:
+        return []
+    last_str = last.strftime("%m-%d %H:%M") if last else "无记录"
+    return [f"近 {PUSH_STALE_HOURS:g}h 无 push/brief 记录（18:00 批次/20:30 晚报，"
+            f"最后推送 {last_str}）：邮件链路疑似故障，查 SMTP/网络与批次调度"]
+
+
 def _load_alert_state(conn) -> dict:
-    """去重状态（DB state 表）：{'alerts': {指纹: 首次发现ts}, 'last_recovery': ts|None}"""
+    """去重状态（DB state 表）：{'alerts': {指纹: 首次发现ts}, 'last_recovery': ts|None,
+    'last_sent': ts|None（最近一次真正发出告警邮件的时刻，2026-10-22 降噪新增）}"""
     import json
     rows = conn.execute(
-        "SELECT key, value FROM state WHERE key IN ('health_last_alerts','health_last_recovery')").fetchall()
+        "SELECT key, value FROM state WHERE key IN "
+        "('health_last_alerts','health_last_recovery','health_last_sent')").fetchall()
     data = {r["key"]: r["value"] for r in rows}
-    out = {"alerts": {}, "last_recovery": None}
+    out = {"alerts": {}, "last_recovery": None, "last_sent": None}
     try:
         v = json.loads(data.get("health_last_alerts") or "{}")
         if isinstance(v, dict):
@@ -255,20 +646,27 @@ def _load_alert_state(conn) -> dict:
     except (ValueError, TypeError):
         out["alerts"] = {}
     out["last_recovery"] = data.get("health_last_recovery")
+    out["last_sent"] = data.get("health_last_sent")
     return out
 
 
-def _save_alert_state(conn, alerts: dict, last_recovery) -> None:
+def _save_alert_state(conn, alerts: dict | None, last_recovery,
+                      last_sent: str | None = None) -> None:
     """写去重状态。alerts 传 None 表示清除告警指纹（恢复后不留指纹，
-    便于下次异常复发时立即重新发信，不被 3h 窗口吞掉）。"""
+    便于下次异常复发时立即重新发信，不被 3h 窗口吞掉）。
+    last_sent 传 None 表示不动/清除该键（恢复时清除，告警首轮写入新值）。"""
     import json
-    conn.execute("DELETE FROM state WHERE key IN ('health_last_alerts','health_last_recovery')")
+    conn.execute("DELETE FROM state WHERE key IN "
+                 "('health_last_alerts','health_last_recovery','health_last_sent')")
     if alerts is not None:
         conn.execute("INSERT INTO state(key,value) VALUES(?,?)",
                      ("health_last_alerts", json.dumps(alerts, ensure_ascii=False)))
     if last_recovery:
         conn.execute("INSERT INTO state(key,value) VALUES(?,?)",
                      ("health_last_recovery", last_recovery))
+    if last_sent:
+        conn.execute("INSERT INTO state(key,value) VALUES(?,?)",
+                     ("health_last_sent", last_sent))
     conn.commit()
 
 
@@ -302,11 +700,14 @@ def _dedup(send: bool, st: dict, alerts: list, now: datetime,
     was_alerting = bool(st["alerts"])
 
     if not alerts and was_alerting:
-        # 恢复通知：上轮有指纹、本轮零告警，且距上次恢复 >=3h 或从未发过恢复。
+        # 恢复通知（2026-10-22 降噪加门槛）：仅当「上次恢复之后真正发出过告警邮件」
+        # 才发恢复——此前指纹随窗口自然过期也会触发恢复，造成每天一封无意义恢复邮件。
         # 指纹清空（传 None）：下次异常复发立即重新入窗、可再发信。
         lr = _parse_ts(st.get("last_recovery"))
-        if lr is None or (now - lr).total_seconds() / 3600 >= ALERT_DEDUP_HOURS:
-            _save_alert_state(conn, None, now_ts)
+        ls = _parse_ts(st.get("last_sent"))
+        if (ls is not None
+                and (lr is None or (now - lr).total_seconds() / 3600 >= ALERT_DEDUP_HOURS)):
+            _save_alert_state(conn, None, now_ts)  # last_sent 不回写 → 一并清除
             return ["__RECOVERY__"]
         _save_alert_state(conn, None, st.get("last_recovery"))
         return []
@@ -316,7 +717,10 @@ def _dedup(send: bool, st: dict, alerts: list, now: datetime,
         fresh_alerts = [a for a in alerts if a not in st["alerts"]]
         for a in fresh_alerts:
             st["alerts"][a] = now_ts
-        _save_alert_state(conn, st["alerts"], st.get("last_recovery"))
+        if fresh_alerts:
+            st["last_sent"] = now_ts  # 本轮确有邮件要发，恢复通知门槛解锁
+        _save_alert_state(conn, st["alerts"], st.get("last_recovery"),
+                          last_sent=st.get("last_sent"))
         return fresh_alerts
 
     # 本轮无异常且此前也无指纹：清状态
@@ -338,27 +742,111 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
     lock["stale"] = lock.get("stale", False)
     vllm = _vllm_ok()
     fresh = _crawl_log_freshness()
+    zy = _platform_zero_yield(fresh)   # 平台零产出（2026-11-09）：单平台死透的盲区
     cdp = _cdp_state()  # 方案 B：CDP 连真实 Chrome（运维笔记 #48）
+    tr = _trendradar_state()  # TrendRadar 停摆（2026-09-15，Docker 自启缺失的盲区）
+    fp = _fresh_posts_state()  # 采集零产出（2026-09-15 巡检收口）
+    asg = _analysis_stall_state()  # 分析断供（2026-10-27：404 三天无人知）
+    evs = _events_state()          # 事件归组产物（2026-10-27：分片全失败无人知）
+    chh = _channel_hit_state()     # 采集质量：定向命中率（2026-10-27 口径拆分）
+    cms = _comment_sample_state()  # 评论抽样（2026-10-27 P2-2：覆盖长期 3% 且停摆无人知）
 
     if s["backlog"] > BACKLOG_ALERT:
         alerts.append(f"分析积压 {s['backlog']} 帖（阈值 {BACKLOG_ALERT}），覆盖不足，报告情感口径失真")
     if not vllm:
         alerts.append("本地 vLLM 未就绪（localhost:8000 不可达），分析/聚类/研判将全部降级")
+    # 分析断供（2026-10-27）：端口通、队列有货、近 N 小时却一条没产出——这是模型 id
+    # 失配 / analyze 报错这类「服务活着但不出活」的静默故障，旧检项全抓不到。
+    if vllm and asg["recent"] == 0 and asg["queue"] >= ANALYSIS_STALL_MIN_QUEUE:
+        alerts.append(
+            f"分析断供：近 {ANALYSIS_STALL_HOURS:g}h 新增分析 0 条，待分析属地帖 {asg['queue']} 条"
+            f"（最近一次分析 {asg['last'] or '无'}，失败台账 {asg['fails']} 条——台账也是 0 说明"
+            f"失败连记录都没写进库）；查 logs/analyze*.log 的「LLM 调用失败」与 "
+            f"curl 127.0.0.1:8000/v1/models 的实际 id")
+    # 采集质量（2026-10-27）：定向命中率跌破阈值 = 属地帖整体变少，报告会像「舆情变冷」。
+    # 只在本地定向词样本够大时判，避免夜间 3 帖里 1 帖掉下来就报警。
+    _hr = chh.get("local_hit_rate")
+    if (_hr is not None and chh["local_posts"] >= CHANNEL_HIT_MIN_SAMPLE
+            and _hr < CHANNEL_HIT_MIN):
+        alerts.append(
+            f"定向命中率 {_hr:.0%}（阈值 {CHANNEL_HIT_MIN:.0%}）：近 {chh['window_h']}h "
+            f"本地定向词采集 {chh['local_posts']} 帖，仅 {chh['local']['local']} 帖正文命中属地词"
+            f"——搜索相关性下降或词表被改坏，属地帖会整体变少（并非舆情变冷）；"
+            f"查 config/word_libs/属地兜底词库.txt 与各平台搜索返回")
     if cdp["enabled"] and not cdp["alive"]:
         alerts.append(f"CDP 真实 Chrome 未运行（端口 {cdp['port']} 未监听）：采集将回落标准 Playwright "
                       f"（cookie/qrcode）模式，xhs 会话寿命可能缩短；请执行 "
                       f"scripts\\ensure_chrome_cdp.ps1 或查计划任务 ai-sentiment-chrome-cdp")
-    if lock.get("stale"):
-        alerts.append(f"爬取锁残留（{lock['age_h']}h 前写入，>{LOCK_STALE_HOURS}h 且无心跳）："
-                      f"将阻塞下一批次，确认无进程后删除 logs/.crawl.lock")
+    if lock.get("exists"):
+        if lock.get("owner_alive") is False:
+            alerts.append(f"爬取锁死锁（{lock['age_h']}h 前写入，主人进程已退出）："
+                          f"不阻塞下一批次（取锁 pid 探测将自动覆盖，#52），"
+                          f"但上一批次中途异常终止，查 logs/ 对应批次日志尾部确认死因")
+        elif lock.get("stale"):
+            alerts.append(f"爬取锁残留（{lock['age_h']}h 前写入，>{LOCK_STALE_HOURS}h 且无心跳，"
+                          f"主人存活探测不确定）：将阻塞下一批次，确认无进程后删除 logs/.crawl.lock")
     # 2026-08-28 P0-3：锁带心跳续期（正常在跑）→ 属预期，仅摘要展示、不落告警、不去重
     if all(v is None or v > CRAWL_STALE_HOURS for v in fresh.values()):
         alerts.append(f"三平台采集日志均超 {CRAWL_STALE_HOURS:g}h 未更新，疑似采集断供")
-    # run_log 尾部（近 30 条）：批次失败 / 邮件发送失败 / 推送停摆（2026-08-28 待做事项 #4）
+    # run_log 尾部（近 30 条）：批次失败/邮件发送失败（2026-08-28 待做事项 #4）
     for msg in _runlog_recent_issues(s["recent"]):
         alerts.append(msg)
+    # 推送停摆（2026-09-02 修订）：SQL 直查全历史最后 push/brief，不受尾部心跳稀释
+    for msg in _push_stall_msgs(datetime.now()):
+        alerts.append(msg)
+    # TrendRadar 停摆（2026-09-15）：此前完全无监控，停摆 12 天未被发现。Docker Desktop
+    # 未设自启时机器重启即静默丢失 07:00/21:00 两次热榜推送，故列为告警级。
+    if tr["age_h"] is None:
+        alerts.append("TrendRadar 无任何 output/news/*.db 产物：容器从未成功跑过一轮，"
+                      "07:00 晨报 + 21:00 热榜晚报均不会推送；查 Docker Desktop 是否安装/运行")
+    elif tr["age_h"] > TR_STALE_HOURS:
+        alerts.append(f"TrendRadar 疑似停摆（最近热榜 DB {tr['latest']} 已 {tr['age_h']}h 未更新，"
+                      f"阈值 {TR_STALE_HOURS:g}h）：07:00 晨报 + 21:00 热榜晚报将静默丢失；"
+                      f"先确认 Docker Desktop 在运行，再 cd vendor/TrendRadar/docker && "
+                      f"docker compose up -d trendradar（或跑 scripts\\ensure_docker_trendradar.ps1）")
+    # 风控熔断（B.1，2026-09-02）：近 observe.breaker_alert_hours 小时内的 trip 事件
+    for msg in _breaker_msgs():
+        alerts.append(msg)
+    # 采集零产出（2026-09-15 巡检收口）：批次在跑、日志新鲜，但 published_at 长期不前移。
+    # 与上面的「风控熔断」互补：熔断告警只在 trip 后 12h 内出现且被 3h 去重压制，
+    # 长期零产出不会触发；本条按「最新帖龄」判定，持续暴露。
+    if fp["age_h"] is not None and fp["age_h"] > FRESH_POST_STALE_HOURS:
+        alerts.append(f"采集零产出：库内最新帖子发布于 {fp['newest']}（{fp['age_h']}h 前，"
+                      f"阈值 {FRESH_POST_STALE_HOURS:g}h），近 24h 新增 {fp['recent_24h']} 帖 —— "
+                      f"批次在跑但采不到新内容，通常是出口 IP 被平台风控（461/216）；"
+                      f"查 logs/*_crawl.log 与 logs/risk_cooldown.json")
+    # 平台零产出（2026-11-09）：上面的「采集零产出」是全局判据，wb 有帖就整条沉默，
+    # 单平台死透（xhs 10-23 起 17 天 0 帖）被完全盖住。这里按平台逐个判。
+    for _pf, _z in zy.items():
+        _mk = f"，风控标记 {_z['marker']} 熔断中" if _z.get("marker") else ""
+        alerts.append(
+            f"平台零产出：{_pf} 近 {PLATFORM_ZERO_YIELD_HOURS:g}h 批次有运行、0 帖入库{_mk}——"
+            f"该平台在 config/platforms.yaml 未停采，但报告里它永远显示「0 新增」；"
+            f"查 logs/{_pf}_crawl.log 尾部的报错与登录态；长期无产出请从 platforms.yaml 停采，"
+            f"别让它占着「0 新增」的位置")
+    # 词库真源漂移（#4，2026-09-15）
+    for msg in _word_sources_drift():
+        alerts.append(msg)
+    # 事件归组产物（2026-10-27）：分片全失败 = 多帖事件静默丢失，报告退化成单帖排行榜。
+    # 与分析断供同源（归组也要 LLM），但断供恢复后不会自动补跑归组，需单独盯。
+    if evs["exists"] and evs["chunks"] and evs["failed"] >= evs["chunks"]:
+        alerts.append(f"事件归组分片全失败（{evs['failed']}/{evs['chunks']}，产物 10-26 曾发生）："
+                      f"多帖事件无法归并，报告/页面退化为单帖排行榜；"
+                      f"模型恢复后手工补跑 pipeline/events.py --limit 300 --window-start 当日00:00")
+    elif evs["exists"] and evs["chunks"] and evs["failed"] and not evs["events"]:
+        alerts.append(f"事件归组部分失败且无产出（{evs['failed']}/{evs['chunks']} 分片失败、"
+                      f"events=0）：同上，建议补跑 events.py")
+    # 评论抽样停摆（2026-10-27 P2-2）：批次挂了 → 报告「评论区情绪」静默退回旧样本，
+    # 看起来一切正常（有数但不更新），是典型的静默故障。
+    if cms["judged"] and cms["recent_24h"] == 0:
+        alerts.append(
+            f"评论抽样停摆：近 24h 未判任何评论（累计已判 {cms['judged']}/{cms['total']} 条，"
+            f"最近一次 {str(cms['last'])[:16].replace('T', ' ') if cms['last'] else '无'}）；"
+            f"报告的「评论区情绪」会一直显示旧样本；查计划任务 ai-sentiment-comment "
+            f"与 logs/comment_analyze.log")
     if _xhs_login_expired():
-        alerts.append("xhs 登录已过期（需人工扫码重登，会话寿命 ~24-25h）")
+        alerts.append("xhs 登录已过期（会话寿命 ~24-25h）：**双击桌面「小红书扫码登录」**"
+                      "（或 小红书扫码登录.cmd）会弹出扫码页，扫完自动写回 cookie + 清冷却 + 校验")
     # 2026-08-31 方案 B：CDP 模式下登录态在真实 Chrome 里，旧 profile 目录（xhs_user_data_dir）
     # 不再更新 → 按 mtime 判会话过期的告警会误报，故 CDP 存活时抑制该检项
     # （真实会话是否失效由 CDP 存活 + 爬取日志的 登录已过期 兜底）。
@@ -383,13 +871,46 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
         lock = {"exists": False, "stale": False}
         vllm = True
         fresh = {"wb": 0, "xhs": 0, "dy": 0}
+        zy = {}
         cdp = {"enabled": False, "alive": False, "port": 9222}
+        tr = {"latest": None, "age_h": None, "count": 0}
+        fp = {"newest": None, "age_h": None, "recent_24h": 0}
+        asg = {"recent": 0, "last": None, "age_h": None, "queue": 0, "fails": 0}
+        evs = {"exists": False, "age_h": None, "chunks": 0, "failed": 0, "events": 0}
+        chh = {"local_hit_rate": None, "local_posts": 0, "generic_posts": 0,
+               "local": {"local": 0}, "window_h": 24}
+        cms = {"judged": 0, "total": 0, "cover": 0.0, "last": None,
+               "age_h": None, "recent_24h": 0}
 
+    # CDP 残留标签兜底清扫（2026-10-22）：抖音首页标签后台自动播视频，实测 4MB/s；
+    # 批次分片已各自清扫，这里兜住手动跑/异常中断留下的残页。
+    tabs = {"pages": 0, "closed": 0}
+    try:
+        # 只跳过「确实有活进程在跑」的批次。2026-10-22 实测坑：批次崩溃后锁文件会留到下一批
+        # 才被覆盖，这段时间 owner_alive=False，旧逻辑仍按「正在跑」跳过清扫 → 残留标签一挂
+        # 就是几小时（用户看到的小红书窗口一直弹着）。死锁/残留锁一律照常清扫。
+        lock_live = (lock.get("exists") and lock.get("owner_alive") is not False
+                     and not lock.get("stale"))
+        if lock_live:
+            tabs["pages"] = len(tab_sweeper.list_pages())
+            tabs["skipped"] = True
+        else:
+            tabs["pages"] = len(tab_sweeper.list_pages())
+            tabs["closed"] = tab_sweeper.close_stray()
+        # 停采平台的残页无条件关（2026-10-22）：这批平台不会再被采集用到，
+        # 留着只会随 Chrome 重启反复还原，表现成「已停采却还弹窗」。
+        _off = platform_switch.disabled()
+        if _off:
+            tabs["closed_disabled"] = tab_sweeper.close_for_platforms(_off)
+    except Exception:
+        pass
     # 告警去重（2026-08-28 用户确认）：--send 时同指纹窗口内不重发；恢复时发一次。
     # 2026-08-31 优化：去重改走稳定指纹（_fingerprint 抹平动态数值），
     # 且 xhs 会话/登录类告警用 12h 长窗口，避免"每 3h 一封"垃圾邮件。
     # --send=False 返回 send_alerts=None（调试/打印按原始告警处理）。
-    info = {"db": s, "lock": lock, "vllm": vllm, "crawl_logs": fresh, "cdp": cdp}
+    info = {"db": s, "lock": lock, "vllm": vllm, "crawl_logs": fresh, "cdp": cdp,
+            "trendradar": tr, "fresh_posts": fp, "analysis": asg, "events": evs,
+            "channels": chh, "comment_sample": cms, "tabs": tabs, "zero_yield": zy}
     if not send:
         return info, alerts, None
 
@@ -411,22 +932,94 @@ def _render(info: dict, alerts: list[str]) -> str:
     s = info["db"]
     lock = info["lock"]
     cdp = info.get("cdp", {})
-    cdp_txt = ("CDP 真实 Chrome ✅ 在线" if cdp.get("enabled") and cdp.get("alive")
-               else ("CDP Chrome ❌ 未运行（端口 " + str(cdp.get("port")) + "）" if cdp.get("enabled")
+    tr = info.get("trendradar", {})
+    fp = info.get("fresh_posts", {})
+    asg = info.get("analysis", {})
+    evs = info.get("events", {})
+    chh = info.get("channels", {})
+    cms = info.get("comment_sample", {})
+    # 符号一律 ASCII/GBK 可编码：health_check 由计划任务在 GBK 控制台跑，
+    # gbk_guard 的 errors="replace" 会把 ✅/❌/⚠ 变成 "?"（日志与告警邮件里全是乱码）。
+    cdp_txt = ("CDP 真实 Chrome [在线]" if cdp.get("enabled") and cdp.get("alive")
+               else ("CDP Chrome [离线] 未运行（端口 " + str(cdp.get("port")) + "）" if cdp.get("enabled")
                      else "CDP 关闭（标准 Playwright）"))
+    lock_txt = ('无' if not lock['exists'] else
+                f"存在 {lock['age_h']}h（{lock['content']}）"
+                + (' [主人进程已退出→死锁，下批次自动覆盖]' if lock.get('owner_alive') is False else ''))
+    if tr.get("age_h") is None:
+        tr_txt = "[无产物]"
+    else:
+        tr_txt = (f"{tr['latest']}（{tr['age_h']}h 前"
+                  + ("，[停摆]" if tr["age_h"] > TR_STALE_HOURS else "，[在线]") + "）")
+    # 风控熔断近况（B.1）：有 trip 就展示，即便已在去重窗口内不再重复发信
+    try:
+        import risk_control as _rc
+        _trips = _rc.breaker().recent_trips()
+        _win_h = int(_rc.section("observe").get("breaker_alert_hours", 12))
+        trip_txt = ("、".join(f"{t['platform']}/{t['phase']} {t['at'][11:16]} "
+                              f"`{t['marker']}` 弃{t['skipped_chunks']}片" for t in _trips)
+                    if _trips else "无")
+    except Exception:  # noqa: BLE001
+        _win_h, trip_txt = 12, "不可读"
     L = ["# ai-sentiment 健康检查", "",
          f"生成 {datetime.now():%Y-%m-%d %H:%M:%S}",
          f"- DB: posts {s['posts']} / comments {s['comments']} / analyses {s['analyses']} "
          f"/ warnings {s['warnings']} / **积压 {s['backlog']}**",
-         f"- vLLM: {'✅ 就绪' if info['vllm'] else '❌ 不可达'}",
-         f"- 锁: {('存在 ' + str(lock['age_h']) + 'h（' + lock['content'] + '）') if lock['exists'] else '无'}",
+         f"- vLLM: {'[就绪]' if info['vllm'] else '[不可达]'}",
+         f"- 锁: {lock_txt}",
          f"- CDP: {cdp_txt}",
-         f"- 采集日志新鲜度(h): " + " | ".join(f"{k}={v or '-'}h" for k, v in info["crawl_logs"].items()),
+         f"- TrendRadar: {tr_txt}",
+         f"- 新帖新鲜度: " + ("[无数据]" if fp.get("age_h") is None else
+                              f"最新 {str(fp.get('newest'))[:16]}（{fp['age_h']}h 前"
+                              + ("，[零产出]" if fp["age_h"] > FRESH_POST_STALE_HOURS
+                                 else "，[在线]") + f"），近 24h 新增 {fp.get('recent_24h', 0)} 帖"),
+         f"- 分析产出: 近 {ANALYSIS_STALL_HOURS:g}h 新增 {asg.get('recent', 0)} 条"
+         f"（最近 {(str(asg.get('last'))[:16].replace('T', ' ') if asg.get('last') else '无')}"
+         f"，待分析属地帖 {asg.get('queue', 0)} 条"
+         + ("，[断供]" if (info["vllm"] and asg.get("recent") == 0
+                           and asg.get("queue", 0) >= ANALYSIS_STALL_MIN_QUEUE) else "")
+         + f"，失败台账 {asg.get('fails', 0)} 条）",
+         f"- 事件归组: " + ("[无产物]" if not evs.get("exists") else
+              (f"分片 {evs['chunks'] - evs['failed']}/{evs['chunks']} 成功"
+               + ("，[全失败]" if evs["failed"] >= evs["chunks"] else "")
+               + f"，事件 {evs['events']} 个"
+               + (f"，产物 {evs['age_h']}h 前" if evs.get("age_h") is not None else ""))),
+         (f"- 采集质量: 近 {chh.get('window_h', 24)}h 定向命中率 "
+          + (f"{chh['local_hit_rate']:.0%}" if chh.get("local_hit_rate") is not None else "[无样本]")
+          + (f"（本地定向词 {chh.get('local_posts', 0)} 帖"
+             f"→属地 {chh.get('local', {}).get('local', 0)}）" if chh.get("local_posts") else "")
+          + (f"，[低于阈值 {CHANNEL_HIT_MIN:.0%}]"
+             if (chh.get("local_hit_rate") is not None
+                 and chh.get("local_posts", 0) >= CHANNEL_HIT_MIN_SAMPLE
+                 and chh["local_hit_rate"] < CHANNEL_HIT_MIN) else "")
+          + f"；通用词 {chh.get('generic_posts', 0)} 帖（不计入比率）"),
+         (f"- 评论抽样: 已判 {cms.get('judged', 0)}/{cms.get('total', 0)} 条"
+          f"（覆盖 {cms.get('cover', 0):.1%}）"
+          + f"，近 24h {cms.get('recent_24h', 0)} 条"
+          + (f"，最近 {str(cms['last'])[:16].replace('T', ' ') if cms.get('last') else '无'}"
+             if cms.get("judged") else "，[未开始]")
+          + ("，[停摆]" if (cms.get("judged") and cms.get("recent_24h") == 0) else "")),
+         f"- 采集日志新鲜度(h): " + " | ".join(
+             f"{k}={'-' if v is None else v}h"
+             + ("(0帖/48h)" if k in (info.get("zero_yield") or {}) else "")
+             for k, v in info["crawl_logs"].items())
+         + (f"\n- 平台零产出: " + "、".join(
+             f"{k}（{('标记 ' + v['marker']) if v.get('marker') else '无熔断标记'}）"
+             for k, v in (info.get("zero_yield") or {}).items())
+            + " —— 批次在跑但 0 帖入库，报告里恒为「0 新增」"
+            if info.get("zero_yield") else "")
+         + (f"\n- 平台开关: 停采 {'、'.join(sorted(platform_switch.disabled()))}"
+            f"（config/platforms.yaml，删掉该行即恢复）" if platform_switch.disabled() else ""),
+         f"- CDP 标签: 清理 {info.get('tabs', {}).get('closed', 0)} 个残留平台标签"
+         f"（原 {info.get('tabs', {}).get('pages', 0)} 个页面；残留标签会在后台自动播视频烧流量）"
+         + (f"，其中停采平台 {info.get('tabs', {}).get('closed_disabled', 0)} 个"
+            if info.get("tabs", {}).get("closed_disabled") else ""),
+         f"- 风控熔断(近 {_win_h}h): {trip_txt}",
          f"- run_log 末条: {s['last_run'][1]} {s['last_run'][0]}", ""]
     if alerts:
-        L += ["## ⚠️ 告警", ""] + [f"- {a}" for a in alerts]
+        L += ["## [告警]", ""] + [f"- {a}" for a in alerts]
     else:
-        L += ["## ✅ 全部正常"]
+        L += ["## [正常] 全部检查通过"]
     return "\n".join(L)
 
 
@@ -440,7 +1033,8 @@ def main() -> int:
 
     if args.reset_dedup:
         conn = get_conn()
-        conn.execute("DELETE FROM state WHERE key IN ('health_last_alerts','health_last_recovery')")
+        conn.execute("DELETE FROM state WHERE key IN "
+                     "('health_last_alerts','health_last_recovery','health_last_sent')")
         conn.commit()
         conn.close()
         print("[health] 去重状态已清空")
@@ -464,11 +1058,12 @@ def main() -> int:
                 import notify
                 notify.send_report(f"[告警] ai-sentiment 健康检查 {len(send_alerts)} 项新异常", md)
                 print(f"[health] 告警邮件已发送（{len(send_alerts)} 项新异常，"
-                      f"去重窗口：常规 {ALERT_DEDUP_HOURS:g}h / xhs 会话 {XHS_ALERT_DEDUP_HOURS:g}h）")
+                      f"去重窗口：常规 {ALERT_DEDUP_HOURS:g}h / xhs 会话 "
+                      f"{XHS_ALERT_DEDUP_HOURS:g}h / 熔断对齐 trip 展示窗口）")
             else:
                 print(f"[health] 异常均在去重窗口内（常规 {ALERT_DEDUP_HOURS:g}h / "
                       f"xhs 会话 {XHS_ALERT_DEDUP_HOURS:g}h），本轮不发信")
-        return 1
+    return 1
     if not args.quiet:
         print(md)
     return 0

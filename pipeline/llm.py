@@ -1,17 +1,37 @@
-"""本地 vLLM 客户端封装：自动唤醒 WSL 并等待服务就绪。
+"""本地 LLM 客户端封装：自动唤醒 WSL 并等待服务就绪。
 
-服务: http://localhost:8000/v1 (Qwen3.8-27B-NVFP4, OpenAI 兼容)
+服务: http://localhost:8000/v1（OpenAI 兼容）。模型名不再硬编码：
+本机在 vLLM(NVFP4) 与 llama.cpp(GGUF) 两套推理间切换，模型 id 不同，
+写死会在切换后全部 404。改为「环境变量 LLM_MODEL > /v1/models 自动探测」。
 冷启动约 2–5 分钟（模型在 D 盘）。
 """
 from __future__ import annotations
 
+import os
 import subprocess
 import time
 
 import requests
 
-VLLM_URL = "http://localhost:8000/v1"
-MODEL = "Qwen3.8-27B-NVFP4"
+VLLM_URL = os.environ.get("LLM_BASE_URL", "http://localhost:8000/v1").rstrip("/")
+# 环境变量优先；留空则由 model_name() 在首次调用时向 /v1/models 探测
+MODEL = os.environ.get("LLM_MODEL", "").strip()
+
+
+def model_name(refresh: bool = False) -> str:
+    """返回服务端真实可用的模型 id（探测失败时退回环境变量/空串）。"""
+    global MODEL
+    if MODEL and not refresh:
+        return MODEL
+    try:
+        r = requests.get(f"{VLLM_URL}/models", timeout=5)
+        if r.status_code == 200:
+            data = r.json().get("data") or []
+            if data:
+                MODEL = data[0].get("id") or ""
+    except Exception:
+        pass
+    return MODEL
 
 
 def _probe() -> bool:
@@ -23,9 +43,17 @@ def _probe() -> bool:
 
 
 def ensure_vllm(timeout: int = 420) -> bool:
-    """确保 vLLM 就绪：唤醒 WSL → 若服务被停则拉起 → 轮询端口等待。"""
+    """确保 vLLM 就绪：唤醒 WSL → 若服务被停则拉起 → 轮询端口等待。
+
+    LLM_NO_WAKE=1：只探针、不唤醒，未就绪立刻抛错。用于「wsl.exe 被安全策略
+    拦截」或「不想为一个可选步骤占 7 分钟」的场景（2026-11-16 事件聚合踩过：
+    12 个事件每个卡 420s 等待，整批被拖死）。调用方本来就把 LLM 失败当成
+    「本轮不落聚合结论」的可恢复错误，快速失败更划算。
+    """
     if _probe():
         return True
+    if os.environ.get("LLM_NO_WAKE", "").strip() in ("1", "true", "yes"):
+        raise RuntimeError("LLM_NO_WAKE=1：vLLM 未就绪且禁止唤醒")
     print("[llm] vLLM 未就绪，尝试唤醒 WSL ...")
     try:
         subprocess.run(["wsl.exe", "-d", "Ubuntu-22.04", "--", "true"],
@@ -79,7 +107,7 @@ def chat(messages: list[dict], temperature: float = 0.3, max_tokens: int = 2000)
     ensure_vllm()
     msgs = messages
     for attempt in (0, 1, 2):
-        payload = {"model": MODEL, "messages": msgs,
+        payload = {"model": model_name(), "messages": msgs,
                    "temperature": temperature, "max_tokens": max_tokens,
                    # Qwen3.8: 关闭思考模式，直接输出结果（否则会先输出大段推理文本）
                    "chat_template_kwargs": {"enable_thinking": False}}
@@ -96,6 +124,10 @@ def chat(messages: list[dict], temperature: float = 0.3, max_tokens: int = 2000)
             data = r.json()
             return data["choices"][0]["message"]["content"] or ""
         err = r.text[:400]
+        # 404 模型不存在：多半是 vLLM / llama.cpp 切换导致 id 变了 → 重探一次再试
+        if r.status_code == 404 and attempt == 0 and model_name(refresh=True):
+            print(f"[llm] 模型 id 失配，已重新探测为 {model_name()}，重试")
+            continue
         if r.status_code == 400 and ("context" in err.lower() or "max" in err.lower()
                                      or "token" in err.lower()):
             # 上下文超限：截断单条正文后重试一次（不无限重试，避免死循环）

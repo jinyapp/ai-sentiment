@@ -5,32 +5,51 @@
   python pipeline/report.py --no-send  # 只生成不推送
   python pipeline/report.py --date 2026-08-24
 
-统计口径: 只统计发布时间落在 [前一日 00:00, 本次执行时刻] 窗口内的帖子
-（即"当天 + 前一天"，窗口相对执行时刻滚动，早/晚任何时刻执行都成立）。
-每行帖子均带"发布时间"列（如 08-25 14:23），一眼可辨帖子真实发布时间。
+统计口径（2026-10-27 改）: 只统计发布时间落在 [当日 00:00, 当日 24:00) 内的帖子。
+按自然日切分，与前后各期互不重叠（旧口径是 [前一日 00:00, 执行时刻]，晚报 20:30 生成时
+每期覆盖约 44 小时，与前一期重叠 20 小时 → 同一事件连续两期上榜、数字不可比、趋势图做不出来）。
+当天生成时窗口截止到执行时刻（如 20:33），报告头明确标注「采集截至」；20:33 之后发布的
+内容由次日 00:00 全量批入库，自然落入次日口径。
 
-报告结构: 概览 / 情感分布 / 负面预警（事件维度：聚类负面事件 + 未归组残留逐帖）/
+分析闸（2026-10-27 新增）: 窗口内属地帖的分析覆盖率低于 ANALYSIS_MIN_COVER 时，
+报告进入「分析链异常」模式——第二节不再输出「无负面 ✅」，风险列显示「未判」，
+概览与研判段给出红色提示。动机：10-24~10-26 分析链 404 断供三天，晚报仍输出
+「窗口内无太原属地负面事件 ✅」，把「不知道」显示成「没问题」。
+
+报告结构: 概览 / 情感分布 / 负面预警（只收 负面∧属地事件；负面但事件主体非太原本地
+          → 降级为「关注事件」子节，2026-08-31 文燕帖事故修复）/
           热点事件 TOP5（事件与独立帖按总热度混排）/ 网友观点与风险研判（LLM）
+          2026-09 B 改造：概览含「同城热搜对照」表；帖/事件命中同城热搜话题
+          （hot_topics 表，weibo_city_hot 落库）→ 综合热度 +热榜加权（Top10 +100/其余 +50）
 事件维度数据源: data/events.json（events.py 同窗口产物）；文件缺失/过旧/为空时
           负面预警与热点事件自动降级为逐帖展示（旧口径），晚报绝不阻断。
+属地判定: is_shudi_text（正文证据，媒体署名/话题标签已降档）+
+          analyses.is_local_issue（LLM 判定事件主体发生地；NULL=未判定按属地保留，
+          回填: analyze.py --backfill-local）。
 """
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import re
+import sqlite3
 import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gbk_guard  # noqa: F401  (计划任务 GBK 控制台守卫)
-from db import get_conn, log_run  # noqa: E402
-from crawl_common import is_shudi_text  # noqa: E402  (属地判定与批次简报共用一套口径)
+from db import get_conn, log_run, hot_crawl_seen  # noqa: E402
+from crawl_common import (is_shudi_text, classify_hot_topic,  # noqa: E402  (属地判定与批次简报共用一套口径)
+                          channel_stats, CHANNEL_LOCAL, CHANNEL_MEDIA,
+                          CHANNEL_PAIRED, CHANNEL_GENERIC)
+import platform_switch  # noqa: E402  (config/platforms.yaml 平台停采开关，2026-10-22)
 
 ROOT = Path(__file__).resolve().parent.parent
 REPORT_DIR = ROOT / "reports"
-PLATFORM_NAME = {"wb": "微博", "xhs": "小红书", "dy": "抖音"}
+PLATFORM_NAME = {"wb": "微博", "xhs": "小红书", "dy": "抖音", "tt": "今日头条",
+                 "site": "官媒网站"}
 EMOJI = {"pos": "🟢", "neg": "🔴", "neu": "⚪"}
 EVENTS_FILE = ROOT / "data" / "events.json"
 EVENTS_FRESH_HOURS = 8.0  # events.json 生成时间距今超过该小时数视为不可用
@@ -40,19 +59,200 @@ EVENTS_FRESH_HOURS = 8.0  # events.json 生成时间距今超过该小时数视�
 WARN_MIN_HEAT = 2
 WARN_MAX_UNGROUPED = 10  # 未归组负面帖最多展示条数（按热度取 Top）
 
+# 分析闸（2026-10-27）：窗口内属地帖的分析覆盖率下限。低于此值说明分析链没跑通
+# （vLLM 未就绪 / 模型 id 失配 / analyze 失败），此时「负面事件 0 条」是缺数据而不是
+# 没有风险，报告必须显式降级，不得输出「无负面 ✅」。
+ANALYSIS_MIN_COVER = 0.80
+
 # 报道加权：事件每多一篇帖子/报道，综合热度 +REPORT_WEIGHT。
 # 综合热度 = 互动（点赞+评论+转发）+ (事件帖数-1)×REPORT_WEIGHT；
 # 互动多与报道多都计入热度；单帖（帖数=1）不加权。可调，默认 50。
 REPORT_WEIGHT = 50
+
+# 事件详情块附高赞评论原文（2026-10-23）：评论此前只在幕后给 LLM 当分析输入，
+# 报告里只剩概览一行计数；现在每个事件详情块附 EVENT_CMS_LIMIT 条高赞评论原文，
+# 让评论区声音在报告里可见。EVENT_CM_MIN_LEN：过短评论（纯表情/附和类）不展示。
+EVENT_CMS_LIMIT = 3
+EVENT_CM_MIN_LEN = 4
+# 页面载荷（_ev_json）比 markdown 给更多评论：md 详情块只排 3 条保版面，
+# 页面事件卡可以折叠展开，给 10 条供「展开更多评论」。0 则退回与 md 同量。
+EVENT_CMS_WEB_LIMIT = 10
+# 纯表情评论过滤：剥掉 [xx] 表情标签后没有实质文字（<2 字符）的不展示，
+# 如「[赞][赞][赞]」「[捂脸]」这类。
+_EMOJI_TAG_RE = re.compile(r"\[[^\[\]]{1,8}\]")
+
+# 热榜加权（2026-09 B 改造）：帖/事件命中「太原同城热搜」（hot_topics 表，
+# weibo_city_hot 快照落库）时给综合热度加档。平台热度值（千级量纲）与互动数
+# （个位~百级）不混算，只按榜位加档：Top10 +HOT_BONUS_TOP10，其余 +HOT_BONUS_REST。
+HOT_BONUS_TOP10 = 100
+HOT_BONUS_REST = 50
+# 单帖事件下限（2026-11-06）：多帖归组要求 ≥2 帖，单条高热孤帖此前被整条丢弃
+# （2026-11-05「太原学校招聘薪酬为0」只有 1 帖，事件区看不到）。互动热度 ≥ 1 万
+# 的孤帖按「单帖」进事件/热点区，避免单源突发热点静默消失。
+SINGLE_HOT_MIN = 10000
+HOT_CITY = "太原"
+CONTENT_MATCH_MIN_LEN = 4  # 话题词≥4字才允许按正文 #话题# 命中（防短词误伤）
+
+
+def _norm_kw(s) -> str:
+    """话题词归一：剥 #/＃ 与空白（posts.keyword 与 hot_topics.keyword 同形态对齐）。"""
+    return str(s or "").strip().strip("#＃").strip()
+
+
+def load_hot_signals(conn, ws: str, we: str) -> dict[str, dict]:
+    """取统计窗口内的同城热搜榜信号：{话题词: {keyword,topic,rank,heat,snaps}}。
+
+    同一话题多次快照取「最优榜位 MIN(rank) + 最高热度 MAX(heat)」——
+    反映该话题在窗口内到过的最热程度。表缺失/无数据返回 {}（热榜维度优雅降级）。
+
+    2026-11-06：排除 source='抖音热榜'（douyin_city_hot 落库的全国榜过滤话题）。
+    抖音话题只参与热榜转采（hot_crawl），不参与晚报热榜加权/事件并入——
+    全国榜词量纲与微博同城榜不同，且微博/抖音双源同事件会重复加权。
+    """
+    try:
+        rows = conn.execute(
+            """SELECT keyword, MAX(topic) AS topic, MIN(rank_no) AS rank,
+                      MAX(heat) AS heat, COUNT(*) AS snaps
+                 FROM hot_topics
+                WHERE city = ? AND fetched_at >= ? AND fetched_at <= ?
+                  AND (source IS NULL OR source != '抖音热榜')
+                GROUP BY keyword""",
+            (HOT_CITY, ws, we)).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    out: dict[str, dict] = {}
+    for r in rows:
+        kw = _norm_kw(r["keyword"])
+        if kw:
+            out[kw] = {"keyword": kw, "topic": r["topic"] or f"#{kw}#",
+                       "rank": r["rank"] or 999, "heat": r["heat"] or 0,
+                       "snaps": r["snaps"]}
+    return out
+
+
+def load_hot_board_latest(conn, ws: str, we: str) -> tuple[str, list[dict]]:
+    """统计窗口内「最新一次」同城热搜榜单快照（微博·太原），按榜位升序。
+
+    对照表以最新快照为准 → 榜位天然唯一；跨快照聚合（MIN rank/MAX heat）仅用于
+    load_hot_signals 的热榜加权口径，两口径互补（2026-09-02 修订：修复多快照
+    合并展示时同一榜位出现多行的问题）。
+
+    2026-11-06：排除 source='抖音热榜'——本对照表口径是「微博·太原」，
+    抖音全国榜过滤话题不进此表（它们经 hot_crawl 转采，见 load_hot_signals 注释）。
+    """
+    try:
+        t = conn.execute(
+            "SELECT MAX(fetched_at) AS t FROM hot_topics"
+            " WHERE city = ? AND fetched_at >= ? AND fetched_at <= ?"
+            " AND (source IS NULL OR source != '抖音热榜')",
+            (HOT_CITY, ws, we)).fetchone()["t"]
+        if not t:
+            return "", []
+        rows = conn.execute(
+            """SELECT keyword, topic, rank_no, heat, source FROM hot_topics
+               WHERE city = ? AND fetched_at = ?
+                 AND (source IS NULL OR source != '抖音热榜')
+               ORDER BY rank_no""",
+            (HOT_CITY, t)).fetchall()
+    except sqlite3.OperationalError:
+        return "", []
+    return t, [dict(r) for r in rows]
+
+
+# ---- 数据源健康告警（2026-11-06）----
+# 微博同城热搜（wb-city）是热榜转采集的唯一话题源；它连续失败时热榜通道静默断供
+# （2026-11-05 事件复盘：断供 28h 无任何告警，晚间突发热点无人接住）。
+# 状态文件由 weibo_city_hot.refresh 在每次抓取成败时维护，晚报头部显式告知读者。
+WB_CITY_STATUS = Path(__file__).resolve().parent.parent / "data" / "hot" / "wb_city_status.json"
+WB_CITY_FAIL_ALERT = 3   # 连续失败 ≥3 次（2h 一班 ≈ 6h 断供）→ 晚报告警
+
+
+def _wb_city_alert() -> list[str]:
+    """读 wb_city_status.json，连续失败达阈值 → 返回告警文案行（否则空）。"""
+    try:
+        st = json.loads(WB_CITY_STATUS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    n = int(st.get("fail_streak") or 0)
+    if n < WB_CITY_FAIL_ALERT:
+        return []
+    return [f"🔴 **数据源告警**：微博同城热搜已连续 **{n}** 次抓取失败"
+            f"（上次成功 {st.get('last_ok') or '未知'}），热榜转采集通道断供，"
+            f"本期热搜榜单为旧榜兜底、可能遗漏近期热点；请检查专用 Chrome 的微博登录态"]
+
+
+def _post_hot(p, signals: dict) -> dict | None:
+    """单帖的热榜命中：采集搜索词就是话题词（T3 直采），或正文带 #话题# 原样标签。"""
+    best = None
+    kwn = _norm_kw(p["keyword"])
+    if kwn and kwn in signals:
+        best = signals[kwn]
+    content = p["content"] or ""
+    for kw, sig in signals.items():
+        if best is not None and sig["rank"] >= best["rank"]:
+            continue
+        if len(kw) >= CONTENT_MATCH_MIN_LEN and f"#{kw}#" in content:
+            best = sig
+    return best
+
+
+def _hot_bonus(sig: dict | None) -> int:
+    if not sig:
+        return 0
+    return HOT_BONUS_TOP10 if sig["rank"] <= 10 else HOT_BONUS_REST
+
+
+def apply_hot(events: list[dict], signals: dict) -> None:
+    """给事件挂热榜信号（成员帖取最优榜位），预算 hot_bonus；signals 为空时全置 None。
+
+    2026-10-22：level='out'（域外流量池话题）不参与加权——本地事件不该因
+    「河南交通广播」类榜单话题而虚增热度。分档由 classify_hot_topic 预先写入 signal。
+    """
+    for ev in events:
+        best = None
+        for p in ev.get("posts", []):
+            s = _post_hot(p, signals)
+            if not s or s.get("level") == "out":
+                continue
+            if best is None or s["rank"] < best["rank"]:
+                best = s
+        ev["hot"] = best
+        ev["hot_bonus"] = _hot_bonus(best)
 
 
 def _heat(p) -> int:
     return (p["liked_count"] or 0) + (p["comment_count"] or 0) + (p["share_count"] or 0)
 
 
+def _cc(p) -> int:
+    """平台侧标称评论数（Row/dict 兼容；缺列按 0）。
+
+    不能用 p.get("comment_count")：报告里的帖子是 sqlite3.Row，没有 .get()。
+    """
+    try:
+        return int(p["comment_count"] or 0)
+    except (KeyError, IndexError, TypeError, ValueError):
+        return 0
+
+
 def _ev_heat(e) -> int:
-    """事件综合热度 = 互动热度（e['heat'] 已含）+ 报道加权（(帖数-1)×REPORT_WEIGHT）。"""
-    return e["heat"] + max(0, e["post_count"] - 1) * REPORT_WEIGHT
+    """事件综合热度 = 互动热度（e['heat'] 已含）+ 报道加权（(帖数-1)×REPORT_WEIGHT）
+    + 热榜加权（hot_bonus，apply_hot 预置；未挂信号按 0 计）。"""
+    return (e["heat"] + max(0, e["post_count"] - 1) * REPORT_WEIGHT
+            + e.get("hot_bonus", 0))
+
+
+def _cm_cell(e) -> str:
+    """概览表「评论·负面」列（2026-11-16）：事件累计评论数 + 已判负面占比。
+    取 _CM_ANALYSIS（event_comment_stats），无聚合数据显式 '-'。数据缺失时不
+    伪装成「无评论」——total 为 0 与未分析是两回事，但表列空间有限，统一 '-'，
+    细看走事件块内的「💬 评论区聚合」行。"""
+    _ca = _CM_ANALYSIS.get(str(e.get("eid") or ""))
+    if not _ca or not _ca.get("total"):
+        return "-"
+    _ns = _ca.get("neg_share")
+    _ns_txt = f"·{round(_ns * 100)}%" if _ns is not None else ""
+    return f"{_ca['total']}{_ns_txt}"
 
 
 def _ts_disp(ts) -> str:
@@ -72,30 +272,192 @@ def _esc(s) -> str:
     return (s or "").replace("\r", " ").replace("\n", " ").replace("|", "∣")
 
 
+def _same_outlet(media: str, source: str) -> bool:
+    """媒体名与信源名是否同一家（用于判断「转XX」）。
+
+    2026-11-06：央媒地方频道的稿件「来源」常写自己的别名——中新网山西写
+    「中国新闻网」、人民网山西写「人民网－山西频道」。按字面比较会把这些
+    自家稿标成「转载」，读起来像首发在别处。去掉间隔号/破折号/括号后再比。
+    """
+    _n = lambda x: re.sub(r"[·・\-\s（）()《》—－]", "", x or "")  # noqa: E731
+    a, b = _n(media), _n(source)
+    return bool(a and b and (a in b or b in a))
+
+
 def _link(p) -> str:
     return f"[打开]({p['url']})" if p["url"] else "-"
 
 
-def _load_events(now: datetime, posts_by_id: dict) -> tuple[bool, list[dict]]:
-    """读 data/events.json（events.py 同窗口产物）做新鲜度校验。
+def _event_comments(conn, ev: dict, limit: int = EVENT_CMS_LIMIT) -> list[dict]:
+    """事件成员帖的高赞评论原文（跨成员帖聚合，按点赞降序，内容去重）。
+
+    过滤：内容长度 < EVENT_CM_MIN_LEN 的短评（纯表情/"哈哈"类附和）不展示；
+    同文重复（多平台搬运同评论）只留第一条。表缺失/无评论返回 []——
+    评论维度优雅降级，绝不阻断报告。
+    """
+    ids = [p["id"] for p in ev.get("posts", [])]
+    if not ids:
+        return []
+    rows: list = []
+    for i in range(0, len(ids), 400):
+        chunk = ids[i:i + 400]
+        qm = ",".join("?" * len(chunk))
+        try:
+            rows += conn.execute(
+                f"""SELECT c.platform pf, c.content ct, c.liked_count lk, cs.sentiment st
+                      FROM comments c
+                 LEFT JOIN comment_sentiments cs ON cs.comment_id = c.id
+                     WHERE c.post_id IN ({qm})
+                       AND length(coalesce(c.content, '')) >= ?
+                     ORDER BY c.liked_count DESC LIMIT ?""",
+                chunk + [EVENT_CM_MIN_LEN, limit * 4]).fetchall()
+        except sqlite3.OperationalError:
+            return []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for r in rows:
+        txt = re.sub(r"\s+", " ", r["ct"] or "").strip()
+        if not txt or txt in seen:
+            continue
+        bare = _EMOJI_TAG_RE.sub("", txt).strip()
+        if len(bare) < 2:  # 剥掉表情标签后没有实质文字 → 纯表情评论，不展示
+            continue
+        seen.add(txt)
+        st = str(r["st"] or "").lower()
+        out.append({"platform": r["pf"], "content": txt,
+                    "liked_count": r["lk"] or 0,
+                    "sentiment": st if st in ("pos", "neg", "neu") else None})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _comment_sample(conn, ids: list[str]) -> dict:
+    """窗口内属地帖的评论抽样统计（P2-2）。
+
+    三种样本来源分开算，绝不合并：
+      ride = analyze.py 搭车判的 top8 高赞评论（2026-10-23 起，历史样本）
+      hot  = comment_analyze.py 抽的高赞档
+      rand = comment_analyze.py 抽的随机档（尾部情绪）
+    为什么必须分开：高赞位被「支持」「点赞」这类零成本附和占满（点赞机制的选择效应），
+    合并平均会把偏倚抹平，得到一个「看起来平稳」的假结论——而这个偏差方向正好是
+    往「没事」错，是最危险的一侧。分开报 + 差异超过阈值时显式提示，才是可用的口径。
+    """
+    out = {"total": 0, "judged": 0, "cover": 0.0,
+           "by_kind": {}, "asks": [], "hot_neg": None, "rand_neg": None, "gap_pp": None}
+    if not ids:
+        return out
+    dist: dict[str, dict[str, int]] = {}
+    ask: dict[str, int] = {}
+    for i in range(0, len(ids), 400):
+        chunk = ids[i:i + 400]
+        qm = ",".join("?" * len(chunk))
+        out["total"] += conn.execute(
+            f"SELECT COUNT(*) c FROM comments WHERE post_id IN ({qm})", chunk).fetchone()["c"]
+        for row in conn.execute(
+                f"""SELECT COALESCE(cs.sample_kind,'ride') k, cs.sentiment s, COUNT(*) c
+                      FROM comments c JOIN comment_sentiments cs ON cs.comment_id = c.id
+                     WHERE c.post_id IN ({qm}) GROUP BY k, s""", chunk):
+            dist.setdefault(row["k"], {})[row["s"]] = row["c"]
+        for row in conn.execute(
+                f"""SELECT cs.points p, COUNT(*) c
+                      FROM comments c JOIN comment_sentiments cs ON cs.comment_id = c.id
+                     WHERE c.post_id IN ({qm}) AND cs.sentiment = 'neg'
+                       AND length(coalesce(cs.points,'')) >= 3
+                     GROUP BY cs.points ORDER BY c DESC LIMIT 30""", chunk):
+            ask[row["p"]] = ask.get(row["p"], 0) + row["c"]
+    out["by_kind"] = dist
+    out["judged"] = sum(sum(v.values()) for v in dist.values())
+    out["cover"] = (out["judged"] / out["total"]) if out["total"] else 0.0
+    out["asks"] = sorted(ask.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+
+    def neg_rate(kind: str) -> float | None:
+        d = dist.get(kind) or {}
+        n = sum(d.values())
+        return (d.get("neg", 0) / n) if n >= 5 else None   # 样本 <5 不给率（噪声）
+
+    out["hot_neg"] = neg_rate("hot")
+    out["rand_neg"] = neg_rate("rand")
+    if out["hot_neg"] is not None and out["rand_neg"] is not None:
+        out["gap_pp"] = round((out["rand_neg"] - out["hot_neg"]) * 100)
+    return out
+
+
+def _owner_vote(conn, post_ids, llm_owner=None) -> str | None:
+    """责任主体（2026-10-27 P2-3）：成员帖 analyses.owner 多数票（实证），
+    LLM 归组给的事件级 owner 兜底。报告实时算而非读 events.owner 快照——
+    新帖入组后票数即时生效，不存在「产物过期主体过旧」的问题。"""
+    ids = [str(p) for p in (post_ids or [])][:300]
+    if not ids:
+        return str(llm_owner or "").strip()[:30] or None
+    qm = ",".join("?" * len(ids))
+    try:
+        rows = conn.execute(
+            f"""SELECT a.owner o, count(*) n FROM analyses a
+                 WHERE a.post_id IN ({qm})
+                   AND a.owner IS NOT NULL AND TRIM(a.owner) != ''
+                 GROUP BY a.owner ORDER BY n DESC, o LIMIT 1""", ids).fetchall()
+    except sqlite3.OperationalError:      # owner 列未迁移（老库）→ 静默降级
+        return str(llm_owner or "").strip()[:30] or None
+    if rows:
+        return str(rows[0]["o"]).strip()[:30]
+    return str(llm_owner or "").strip()[:30] or None
+
+
+def _load_events(conn, day: str, now: datetime, posts_by_id: dict,
+                 ws: str | None = None,
+                 ev_posts_by_id: dict | None = None) -> tuple[bool, list[dict]]:
+    """读 data/events.json（events.py 同窗口产物）做新鲜度与口径校验。
 
     返回 (ok, events)：
     - ok=False：文件缺失 / 解析失败 / 生成时间距今超过 EVENTS_FRESH_HOURS
-      → 调用方按逐帖降级展示（旧口径），晚报绝不阻断；
-    - events：成员帖限定本窗口内（posts_by_id）且 ≥2 帖才保留，
-      数值字段（热度/平台/时间）全部用 DB 实测重算，按总热度降序。
+      / 窗口起点与报告窗口不一致 → 调用方按逐帖降级展示，晚报绝不阻断；
+    - events：成员帖限定本窗口内且 ≥2 帖才保留，数值字段（热度/平台/时间）
+      全部用 DB 实测重算，按总热度降序。
+
+    事件级属地继承（2026-11-09）：events.py 的归组候选不筛属地（LLM 看内容归组），
+    产物成员可能含「正文无属地词」的帖（如转载/外地网友评本地事件）。旧实现用
+    posts_by_id（仅属地）过滤成员 → 这类帖被静默剔除、事件帖数虚低（11-06 实测
+    跟岗教师事件 47 帖只显示 41 帖口径）。现改为：**事件含 ≥1 属地成员 → 全成员
+    保留（继承事件属地）；全非属地成员的事件 → 整条丢弃**（2026-10-22 防「中国
+    闪身步」类全国热帖混入的口径不变）。posts_by_id 仍传属地集，用于验收与统计；
+    ev_posts_by_id 传全窗口帖集（含非属地），作成员来源。
     """
     try:
         data = json.loads(EVENTS_FILE.read_text(encoding="utf-8"))
         gen = datetime.fromisoformat(data["generated_at"])
         if (now - gen).total_seconds() > EVENTS_FRESH_HOURS * 3600:
             return False, []
+        # 窗口一致性（2026-10-27）：events.json 的 window_start 必须等于本报告窗口起点。
+        # 事故：手工按「10-26 00:00」重跑 events.py 覆盖产物后生成 10-27 晚报，
+        # 成员帖全在 10-26（报告窗口外）→ 全部被 posts_by_id 过滤掉 → 每个事件剩 0 帖
+        # → 被「≥2 帖」判掉 → 多帖归组静默归零，报告显示成「今天没有多帖事件」。
+        # 产物窗口与报告窗口不一致时一律不用，退回实时归组（现场重算，口径必然对齐）。
+        fws = str(data.get("window_start") or "")
+        if ws and fws and fws[:19] != ws[:19]:
+            print(f"[report] events.json 窗口 {fws[:16]} 与报告窗口 {ws[:16]} 不一致，"
+                  f"视为不可用（改用实时归组）")
+            return False, []
+        # 分片全失败 = 产物无效（2026-10-27）：10-26 事件归组 4/4 分片失败后产物
+        # 「文件很新但 events=[]」，旧校验只看过期时间，报告照常把它当
+        # 「今天没有多帖事件」展示。全失败时按不可用处理 → 走实时归组/逐帖降级，
+        # 并在 events_source 里显式标注，避免静默假 0。
+        chunks = int(data.get("chunks") or 0)
+        failed = int(data.get("failed_chunks") or 0)
+        if chunks and failed >= chunks:
+            print(f"[report] events.json 分片全失败（{failed}/{chunks}），视为不可用")
+            return False, []
     except Exception:
         return False, []
+    evp = ev_posts_by_id if ev_posts_by_id is not None else posts_by_id
     out = []
     for ev in data.get("events", []):
-        members = [posts_by_id[i] for i in ev.get("post_ids", []) if i in posts_by_id]
-        if len(members) < 2:
+        members_all = [evp[i] for i in ev.get("post_ids", []) if i in evp]
+        # 事件级属地验收：至少 1 条属地成员（事件发生地已确认）→ 非属地成员随事件保留；
+        # 全非属地 → 放弃该事件（外地事件不进太原晚报，2026-10-22 口径）
+        members_loc = [m for m in members_all if m["id"] in posts_by_id]
+        members = members_all if members_loc else members_loc
+        if not members:
             continue
         out.append({
             "name": str(ev.get("name") or "未命名事件")[:30],
@@ -103,36 +465,151 @@ def _load_events(now: datetime, posts_by_id: dict) -> tuple[bool, list[dict]]:
             "risk": str(ev.get("risk") or ""),
             "summary": str(ev.get("summary") or ""),
             "suggestion": str(ev.get("suggestion") or ""),
+            "owner": ev.get("owner"),
+            "owner": _owner_vote(conn, [m["id"] for m in members], ev.get("owner")),
             "heat": sum(_heat(m) for m in members),
             "post_count": len(members),
+            "inherited_n": len(members_all) - len(members_loc),
             "platforms": "·".join(sorted({PLATFORM_NAME.get(m["platform"], m["platform"])
                                           for m in members})),
             "first_ts": min(str(m["published_at"] or "") for m in members),
             "posts": members,
         })
+    # 单帖事件的去留（2026-10-27）：普通归组要求 ≥2 帖（单帖不成事件）；但已在事件台账
+    # 登记的持续事件，本期只来了 1 帖也照样是「这件事今天有动静」，不能因为帖少就整条
+    # 消失——那正是「热点莫名断档」的成因之一。故先标注台账再判：有 eid 的保留。
+    try:
+        from event_lifecycle import annotate as _lc_annotate
+        _lc_annotate(conn, day, out)
+        _apply_stable_name(out)
+    except Exception as exc:  # noqa: BLE001 —— 台账不可用则退回旧规则
+        print(f"[report] 事件台账标注不可用（按 ≥2 帖过滤）: {type(exc).__name__}: {exc}")
+    out = [e for e in out if e["post_count"] >= 2 or e.get("eid")
+           or e["heat"] >= SINGLE_HOT_MIN]
     out.sort(key=lambda x: x["heat"], reverse=True)
     return True, out
 
 
-def _event_block(i: int, ev: dict) -> list[str]:
-    """事件详情块：名称 + 情感/风险 + 摘要 + 源帖表 + 建议。"""
+def _life_cell(e: dict) -> str:
+    """「持续」列：新增 / 第N天 / -（无台账记录，如单帖、热搜话题）。"""
+    if not e.get("eid"):
+        return "-"
+    if e.get("is_new"):
+        return "新增"
+    d = int(e.get("day_index") or 1)
+    if d <= 1:
+        return "新增"
+    return f"第{d}天"
+
+
+def _apply_stable_name(evs: list[dict]) -> None:
+    """有台账的事件改用「首次定名」，本期模型的新表述存进 name_latest（就地修改）。
+
+    动机：同一事件每天由模型重新起名，报告里就变成「晋祠银杏秋景热」/「晋祠及太原秋季
+    旅游热度上升」两行观感 —— 读者以为是两件事。事件身份以台账为准，名字必须跟着身份走；
+    本期表述仍有价值（可能更准），放到详情块里作对照，不抢标题位。
+    """
+    for e in evs:
+        stable = str(e.get("stable_name") or "").strip()
+        cur = str(e.get("name") or "").strip()
+        if not stable or not cur or stable == cur:
+            continue
+        e["name_latest"] = cur
+        e["name"] = stable
+
+
+def _hot_label(ev: dict) -> str:
+    """热榜命中标注（无信号返回 ''）。"""
+    h = ev.get("hot")
+    if not h:
+        return ""
+    heat = f"·热度 {h['heat']}" if h.get("heat") else ""
+    return f"｜🔥同城热搜 #{h['rank']}{heat}"
+
+
+def _event_block(i: int, ev: dict, cms: list[dict] | None = None) -> list[str]:
+    """事件详情块：名称 + 情感/风险 + 摘要 + 源帖表 + 高赞评论 + 建议。"""
+    parts = []
     bonus = max(0, ev["post_count"] - 1) * REPORT_WEIGHT
+    hb = ev.get("hot_bonus", 0)
     if bonus:
+        parts.append(f"报道加权 {bonus}")
+    if hb:
+        parts.append(f"热榜加权 {hb}")
+    hot_lbl = _hot_label(ev)
+    # 生命周期标注（2026-10-27）：多帖事件跨天可辨认，读者能看出「这件事第几天了」，
+    # 而不是把第 3 天的发酵误读成今天新冒出来的事。
+    life_txt = ""
+    if ev.get("eid"):
+        life_txt = (f" · 首现 {ev['first_day']}（第{int(ev.get('day_index') or 1)}天，"
+                    f"累计 {int(ev.get('cum_posts') or ev['post_count'])} 帖）")
+    if parts:
         head = (f"#### 事件 {i} · {ev['name']}（{ev['post_count']} 帖 · "
-                f"互动热度 {ev['heat']} + 报道加权 {bonus} = 综合 {_ev_heat(ev)} · "
-                f"首发 {_ts_disp(ev['first_ts'])}）")
+                f"互动热度 {ev['heat']} + " + " + ".join(parts)
+                + f" = 综合 {_ev_heat(ev)}{(' ' + hot_lbl) if hot_lbl else ''} · "
+                f"首发 {_ts_disp(ev['first_ts'])}{life_txt}）")
     else:
         head = (f"#### 事件 {i} · {ev['name']}（{ev['post_count']} 帖 · "
-                f"综合热度 {_ev_heat(ev)} · 首发 {_ts_disp(ev['first_ts'])}）")
+                f"综合热度 {_ev_heat(ev)}{(' ' + hot_lbl) if hot_lbl else ''} · "
+                f"首发 {_ts_disp(ev['first_ts'])}{life_txt}）")
     L = [head, ""]
-    L.append(f"> 情感 {ev['sentiment'] or '-'} ｜ 风险 {ev['risk'] or '-'}")
+    L.append(f"> 情感 {ev['sentiment'] or '-'} ｜ 风险 {ev['risk'] or '-'}"
+             + (f" ｜ 责任主体：**{_esc(ev['owner'])}**" if ev.get("owner") else ""))
+    if ev.get("name_latest"):
+        L += ["", f"> 本期表述：{ev['name_latest']}（标题沿用首次定名，便于跨期对照）"]
     if ev.get("summary"):
         L += ["", f"> {ev['summary']}"]
+    # 事件级评论聚合分析（2026-11-16）：event_comments.py 产出（digest + 负面占比
+    # + 风险信号），放进事件块头部——这是「按事件看评论」的核心结论，排在源帖表前。
+    # 取数走 _CM_ANALYSIS 兜底：md 渲染用的是归组产物的原始事件对象，不经过
+    # _ev_json 包装（那条路只给页面 JSON 挂 cm_analysis），只读 ev["cm_analysis"]
+    # 会让 markdown 永远拿不到（2026-11-15 期实测踩过）。
+    _ca = ev.get("cm_analysis") or _CM_ANALYSIS.get(str(ev.get("eid") or "")) or None
+    if _ca and (_ca.get("digest") or (_ca.get("viewpoints") or [])):
+        _ns = _ca.get("neg_share")
+        _ns_txt = (f"负面约 {round(_ns * 100)}%" if _ns is not None else "负面样本不足")
+        _sig = f"，舆论风险信号 {_ca['risk_signal']}" if _ca.get("risk_signal") else ""
+        # 「事件累计」必须写清（2026-11-16）：total 是事件**全部成员帖**的评论，
+        # 跨期累计。柳巷那种「本期只有 2 帖、事件累计 304 帖」的延续型事件，
+        # 不加这个定语读者会以为是本期 2 帖有 2144 条评论。
+        L += ["", f"> 💬 **评论区聚合**（事件累计评论 {_ca.get('total', 0)} 条 · 已判样本 "
+                  f"{_ca.get('judged', 0)}，{_ns_txt}{_sig}）：{_ca['digest']}"]
+        for _vp in (_ca.get("viewpoints") or [])[:4]:
+            _share = f"（约 {_vp['share']}%）" if _vp.get("share") else ""
+            L.append(f">   - [{_vp.get('tone') or '-'}] {_vp['point']}{_share}")
+        for _dm in (_ca.get("demands") or [])[:3]:
+            # demands 已归一成 {text, target}（2026-11-17）；老数据由 _load_cm_analysis 兜底
+            _tgt = _dm.get("target") if isinstance(_dm, dict) else ""
+            _txt = _dm.get("text") if isinstance(_dm, dict) else str(_dm)
+            _tgt_part = f"（{_tgt}）" if _tgt else ""
+            L.append(f">   - 诉求{_tgt_part}：{_txt}")
+        for _ld in (_ca.get("leads") or [])[:3]:
+            # 线索铁律：评论区信息未经核实，只作「待核实线索」呈现，不进事件事实链
+            _kind = f"[{_ld['kind']}] " if _ld.get("kind") else ""
+            _quote = f"（原文：{_ld['quote']}）" if _ld.get("quote") else ""
+            L.append(f">   - ⚠ 待核实线索 {_kind}({_ld.get('cred') or '低'}可信){_ld['lead']}{_quote}")
     L += ["", "| 源帖 | 发布时间 | 🔥热度 | 链接 |",
           "|---|---|---|---|"]
     for p in sorted(ev["posts"], key=_heat, reverse=True):
         L.append(f"| {PLATFORM_NAME.get(p['platform'], p['platform'])} "
                  f"| {_ts_disp(p['published_at'])} | {_heat(p)} | {_link(p)} |")
+    if cms:
+        # 采样口径（2026-11-09 P2-4）：单帖评论上限普通帖 10 / 重点帖 50，报告只展示前 N 条，
+        # 所以必须写清「已采 M / 平台侧 N」——否则读者会把「采到的几条」当成「全部评论」。
+        ev_cc = sum(_cc(p) for p in ev["posts"])
+        L += ["", f"> **热门评论**"
+                  + (f"（已采 {len(cms)} 条，按赞降序；平台侧标称 {ev_cc} 条）"
+                     if ev_cc > len(cms) else "")]
+        for c in cms:
+            mark = EMOJI.get(c.get("sentiment"), "")  # 评论情感标注（未判不标）
+            L.append(f"> - {mark}「{_esc(c['content'])[:60]}」"
+                     f"（{PLATFORM_NAME.get(c['platform'], c['platform'])}，赞 {c['liked_count']}）")
+    else:
+        ev_cc = sum(_cc(p) for p in ev["posts"])
+        if ev_cc > 0:
+            # 有评论但一条都没采到：显式说明是「没补采」，不是「没人讨论」
+            L += ["", f"> 评论待补采：平台侧标称 **{ev_cc}** 条，本期未抓到样本"
+                      f"（评论补齐在采集批/晚报前补采各自的时间点进行）"]
     if ev.get("suggestion"):
         L += ["", f"> 建议: {ev['suggestion']}"]
     L.append("")
@@ -140,6 +617,280 @@ def _event_block(i: int, ev: dict) -> list[str]:
 
 
 _SENT_CN = {"pos": "正面", "neg": "负面", "neu": "中性"}
+
+
+# 事件评论聚合分析缓存（2026-11-16）：event_comments.py 在出报前跑批落
+# event_comment_stats 表，报告生成时按 eid 读取挂进事件 JSON。模块级缓存
+# 每次 build_report 时刷新（_ev_json 是纯函数拿不到 conn，走这里）。
+_CM_ANALYSIS: dict[str, dict] = {}
+
+
+def _load_cm_analysis(conn, day: str) -> None:
+    """读 event_comment_stats（事件级评论聚合分析）进 _CM_ANALYSIS。
+
+    表不存在/为空 → 空缓存，页面事件弹层不渲染评论区聚合块（优雅降级）。
+    取每事件最新一天的记录：评论会随时间变多，最新一次聚合最接近当前舆论场。
+    """
+    _CM_ANALYSIS.clear()
+    try:
+        rows = conn.execute(
+            """SELECT event_id, total_comments, judged, neg_share, digest,
+                      viewpoints, demands, risk_signal, leads, day, updated_at
+                 FROM event_comment_stats
+                WHERE day <= ?
+                ORDER BY day DESC, updated_at DESC""", (day,)).fetchall()
+    except sqlite3.OperationalError:
+        return
+    for r in rows:
+        eid = str(r["event_id"])
+        if eid in _CM_ANALYSIS:      # 已有更新的记录，跳过
+            continue
+        try:
+            vps = json.loads(r["viewpoints"] or "[]")
+            dms = json.loads(r["demands"] or "[]")
+        except json.JSONDecodeError:
+            vps, dms = [], []
+        # demands 归一成 {text, target}（2026-11-17 升级：诉求带主体指向）。
+        # 老记录是纯字符串列表 → target 置空，前端/markdown 双兼容。
+        dms = [{"text": (x.get("text") or "").strip() if isinstance(x, dict) else str(x).strip(),
+                "target": (x.get("target") or "").strip() if isinstance(x, dict) else ""}
+               for x in dms if (x.get("text") if isinstance(x, dict) else str(x or "").strip())]
+        # leads（评论区事实线索，2026-11-17）：一律「未经核实」口径展示，解析失败丢弃
+        try:
+            lds = json.loads(r["leads"] or "[]")
+        except json.JSONDecodeError:
+            lds = []
+        lds = [{"lead": str(x.get("lead") or "").strip()[:50],
+                "kind": str(x.get("kind") or "").strip()[:6],
+                "quote": str(x.get("quote") or "").strip()[:40],
+                "cred": str(x.get("cred") or "").strip()[:2]}
+               for x in lds if isinstance(x, dict) and str(x.get("lead") or "").strip()][:4]
+        _CM_ANALYSIS[eid] = {
+            "total": int(r["total_comments"] or 0),
+            "judged": int(r["judged"] or 0),
+            "neg_share": None if r["neg_share"] is None else round(float(r["neg_share"]), 3),
+            "digest": str(r["digest"] or ""),
+            "viewpoints": vps[:6],
+            "demands": dms[:5],
+            "leads": lds,
+            "risk_signal": str(r["risk_signal"] or ""),
+            "day": str(r["day"] or ""),
+        }
+
+
+def _ev_json(e: dict) -> dict:
+    """事件对象 → 页面用的精简 JSON（去重、截断，避免把整库正文塞进前端）。"""
+    h = e.get("hot")
+    return {
+        "name": e.get("name", ""),
+        "source": e.get("source", ""),
+        "sentiment": e.get("sentiment", ""),
+        "risk": e.get("risk", ""),
+        "post_count": int(e.get("post_count") or 1),
+        "platforms": e.get("platforms", ""),
+        "heat": int(e.get("heat") or 0),
+        "score": _ev_heat(e),
+        "hot": ({"rank": h.get("rank"), "heat": h.get("heat"),
+                 "topic": h.get("topic", "")} if h else None),
+        "summary": re.sub(r"\s+", " ", str(e.get("summary") or ""))[:300],
+        "suggestion": re.sub(r"\s+", " ", str(e.get("suggestion") or ""))[:300],
+        "owner": str(e.get("owner") or ""),
+        "first_ts": str(e.get("first_ts") or ""),
+        # 生命周期（2026-10-27）：页面据此显示「新增 / 第N天」，与 markdown 同口径
+        "life": _life_cell(e),
+        "eid": e.get("eid"),
+        # 事件级评论聚合分析（2026-11-16）：event_comments.py 产出，页面事件弹层渲染；
+        # 无记录（未跑批/单帖冷事件）为 None，前端不渲染该块
+        "cm_analysis": _CM_ANALYSIS.get(str(e.get("eid") or "")) or None,
+        "first_day": e.get("first_day") or "",
+        "day_index": int(e.get("day_index") or 1),
+        "cum_posts": int(e.get("cum_posts") or e.get("post_count") or 1),
+        # 增速（P0 2026-10-28）：今日新增帖（台账口径）+ 昨日新增帖（None = 台账无昨日记录，
+        # 页面不显示对比，绝不当成 0 帖硬算「+100%」）
+        "new_posts": int(e.get("new_posts") or 0) if e.get("eid") else None,
+        "prev_posts": (None if e.get("prev_posts") is None else int(e.get("prev_posts"))),
+        "comments": [{
+            "platform": PLATFORM_NAME.get(c["platform"], c["platform"]),
+            "content": c["content"][:80],
+            "liked_count": c["liked_count"],
+            "sentiment": c.get("sentiment"),
+        } for c in (e.get("_cms") or [])],
+        "posts": [{
+            "platform": PLATFORM_NAME.get(p["platform"], p["platform"]),
+            "published_at": str(p["published_at"] or ""),
+            "heat": _heat(p),
+            "url": p["url"] or "",
+            "content": re.sub(r"\s+", " ", (p["content"] or ""))[:180],
+        } for p in sorted(e.get("posts") or [], key=_heat, reverse=True)[:8]],
+    }
+
+
+def _ref(p: dict, heat: int, snippet: int = 150) -> dict:
+    """帖子 → 下钻弹层用的精简引用（字段压缩省体积：drill.js 近 20 期全量常驻）。
+
+    2026-11-13 二改：摘要 90 → 150 字。90 字常常断在定语中间，弹层里看不出
+    帖子说的是什么事，用户被迫跳外链才能判断相关性；150 字能覆盖微博正文主体，
+    单期体积增加约 20KB（20 期约 0.4MB，可接受）。截断补省略号，前端据此说明「未完」。
+    """
+    s = str(p["sentiment"] or "").lower()
+    body = re.sub(r"\s+", " ", str(p["content"] or "")).strip()
+    return {
+        "p": PLATFORM_NAME.get(p["platform"], p["platform"]),
+        "t": str(p["published_at"] or ""),
+        "u": p["url"] or "",
+        "s": s[:3] if s in ("neg", "negative", "pos", "positive", "neu", "neutral") else "",
+        "h": int(heat or 0),
+        "c": body[:snippet] + ("…" if len(body) > snippet else ""),
+    }
+
+
+def _build_drill(conn, day: str, wc: dict | None, geo: dict | None, in_scope: list,
+                 neg_extra: list[str] | None = None) -> dict:
+    """页面下钻数据（2026-11-13）：词→帖 / 区县→帖 / 热搜话题→帖 / 属地帖Top / 热评Top。
+
+    2026-11-13 二次重构——**去重字典 + 全量引用**：
+      posts  = {帖id: 精简帖对象}（去重，words/geo/topics/sent 只存 id 数组）
+      words  = {词: [id,…]}  全量（原每词只留 4 条，用户要求全部可看）
+      geo    = {区县: [id,…]} 7 天窗口全量（原每区 8 条）
+      sent   = {neg/neu/pos: [id,…]} 全量（原每桶 8 条）
+      top    = 当日属地帖 id 按热度（≤200）
+    全量化后单期可达 2MB+，故 export_web 改**按期分片**（web/data/drill/<day>.js，
+    页面点击时才注入），drill.js 只留最新期镜像供首屏即点。
+
+    超过保留期的日期前端加载分片失败 → 显式提示「明细未归档」，不装死。
+    """
+    ws = f"{day} 00:00:00"
+    try:
+        from word_cloud import tokenize
+    except Exception:
+        tokenize = None
+
+    # ---- 当日属地帖一次查询，词/话题/Top/情感共用 ----
+    local: list[dict] = []
+    for r in conn.execute(
+            """SELECT p.id, p.content, p.platform, p.url, p.published_at,
+                      p.liked_count, p.comment_count, p.share_count, a.sentiment
+                 FROM posts p LEFT JOIN analyses a ON a.post_id = p.id
+                WHERE p.published_at >= ? AND p.content IS NOT NULL AND p.content != ''""",
+            (ws,)):
+        if is_shudi_text(r["content"]):
+            local.append(dict(r))
+    for r in local:
+        r["_heat"] = (r["liked_count"] or 0) + (r["comment_count"] or 0) + (r["share_count"] or 0)
+
+    # ---- 帖字典（去重）：当日帖 + geo 7 天帖统一入典 ----
+    posts: dict[str, dict] = {}
+    heat_of: dict[str, int] = {}
+
+    def put(r: dict) -> str:
+        k = str(r["id"])
+        if k not in posts:
+            posts[k] = _ref(r, r.get("_heat", (r["liked_count"] or 0) + (r["comment_count"] or 0)
+                                      + (r["share_count"] or 0)))
+            heat_of[k] = int(posts[k].get("h") or 0)
+        return k
+
+    drill: dict = {"day": day, "posts": posts}
+
+    # ---- 词 → 命中帖（全量倒排，与词云同一次分词）----
+    words_set: set[str] = set()
+    if wc and wc.get("words"):
+        for bucket in wc["words"].values():
+            words_set.update(it["w"] for it in bucket)
+    if words_set and tokenize is not None:
+        inverted: dict[str, list[str]] = {}
+        for r in local:
+            toks = set(tokenize(r["content"]))
+            for w in toks & words_set:
+                inverted.setdefault(w, []).append(put(r))
+        drill["words"] = {w: sorted(v, key=lambda k: -heat_of[k])
+                          for w, v in inverted.items()}
+    else:
+        drill["words"] = {}
+
+    # ---- 区县 → 帖（geo.build(drill=True) 产出，7 天窗口全量，只搬 id）----
+    gdrill: dict = {}
+    if geo and geo.get("districts"):
+        for d, cell in geo["districts"].items():
+            refs = cell.pop("refs", None)
+            if refs:
+                ids = []
+                for x in refs:
+                    k = str(x.get("i") or "")
+                    if k and k not in posts:
+                        # geo refs 是精简引用，转成帖对象入典（补 id 键）
+                        posts[k] = {**x, "i": k, "p": PLATFORM_NAME.get(x.get("p"), x.get("p"))}
+                        heat_of[k] = int(x.get("h") or 0)
+                    if k:
+                        ids.append(k)
+                gdrill[d] = sorted(ids, key=lambda k: -heat_of.get(k, 0))
+    drill["geo"] = gdrill
+    if geo and geo.get("window"):
+        drill["gwin"] = f'{geo["window"]["start"]}~{geo["window"]["end"]}（近 {geo["window"]["days"]} 天）'
+
+    # ---- 热搜话题 → 命中帖（话题词正文子串匹配，全量，同日窗口）----
+    topics: dict = {}
+    for s, _lvl in (in_scope or []):
+        kw = str(s.get("keyword") or "").strip()
+        if len(kw) < 2:
+            continue
+        hits = [r for r in local if kw in str(r["content"] or "")]
+        if hits:
+            topics[kw] = [put(r) for r in sorted(hits, key=lambda x: -x["_heat"])]
+    drill["topics"] = topics
+
+    # ---- 属地帖 Top（KPI「属地帖」点击，全量按热度 ≤200）----
+    drill["top"] = [put(r) for r in sorted(local, key=lambda x: -x["_heat"])[:200]]
+
+    # ---- 热评 Top：comments 表没有 url，join posts 取「评论所属帖」链接 ----
+    drill["comments"] = [{
+        "p": PLATFORM_NAME.get(c["platform"], c["platform"]),
+        "t": str(c["published_at"] or ""),
+        "h": int(c["liked_count"] or 0),
+        "c": re.sub(r"\s+", " ", str(c["content"] or ""))[:150]
+             + ("…" if len(re.sub(r"\s+", " ", str(c["content"] or ""))) > 150 else ""),
+        "u": c["post_url"] or "",
+    } for c in conn.execute(
+        """SELECT c.platform, c.published_at, c.liked_count, c.content, p.url AS post_url
+             FROM comments c LEFT JOIN posts p ON p.id = c.post_id
+            WHERE c.published_at >= ? AND c.content IS NOT NULL AND c.content != ''
+            ORDER BY c.liked_count DESC LIMIT 20""", (ws,))]
+
+    # ---- 负面帖评论（KPI「负面帖评论」点击，2026-11-16）：负面帖的评论，
+    # 按点赞取 80 条。负面帖 = 负面情感属地帖 ∪ 负面事件成员帖（与 KPI 数量同口径；
+    # neg_extra 由调用方传入事件成员帖 id——大事件帖子常不含属地词）----
+    neg_pids = {str(p["id"]) for p in local
+                if str(p.get("sentiment") or "").lower().startswith(("neg", "negative"))}
+    neg_pids.update(str(x) for x in (neg_extra or []))
+    neg_pid_list = list(neg_pids)
+    neg_cms: list = []
+    for i in range(0, len(neg_pid_list), 400):
+        chunk = neg_pid_list[i:i + 400]
+        qm = ",".join("?" * len(chunk))
+        neg_cms += conn.execute(
+            f"""SELECT c.id, c.platform, c.published_at, c.liked_count, c.content, p.url AS post_url
+                  FROM comments c LEFT JOIN posts p ON p.id = c.post_id
+                 WHERE c.post_id IN ({qm}) AND c.content IS NOT NULL AND c.content != ''
+                 ORDER BY c.liked_count DESC LIMIT 200""", chunk).fetchall()
+    neg_cms.sort(key=lambda c: -(c["liked_count"] or 0))
+    drill["neg_comments"] = [{
+        "p": PLATFORM_NAME.get(c["platform"], c["platform"]),
+        "t": str(c["published_at"] or ""),
+        "h": int(c["liked_count"] or 0),
+        "c": re.sub(r"\s+", " ", str(c["content"] or ""))[:150]
+             + ("…" if len(re.sub(r"\s+", " ", str(c["content"] or ""))) > 150 else ""),
+        "u": c["post_url"] or "",
+    } for c in neg_cms[:80]]
+
+    # ---- 情感结构下钻（环形图/图例点击，全量）----
+    sent_bucket: dict = {"neg": [], "neu": [], "pos": []}
+    for r in sorted(local, key=lambda x: -x["_heat"]):
+        s = str(r["sentiment"] or "").lower()
+        s = s[:3] if s in ("neg", "negative", "pos", "positive", "neu", "neutral") else ""
+        if s:
+            sent_bucket[s].append(put(r))
+    drill["sent"] = sent_bucket
+    return drill
 
 
 def _risk_label(r) -> str:
@@ -155,11 +906,49 @@ def _risk_label(r) -> str:
     return "低"
 
 
+def _risk_of(a: dict | None) -> str:
+    """有分析 → 高/中/低；无分析 → 「未判」。
+
+    旧写法 `_risk_label(a.get('risk') or 0)` 把「没分析」渲染成「低」——分析链断供的
+    三天里，报告每个事件的风险列都是「低」，等于把「未知」显示成「安全」。
+    """
+    if not a or a.get("risk") is None:
+        return "未判"
+    return _risk_label(a.get("risk"))
+
+
+def _sum_cell(e: dict, n: int = 46) -> str:
+    """摘要列：单帖事件的摘要与名称同源，重复显示无信息量 → 折成 '-'。"""
+    s = _esc(e.get("summary") or "")[:n]
+    if not s or s == _esc(e.get("name") or "")[:n]:
+        return "-"
+    return s
+
+
+def _post_nonlocal(a: dict | None) -> bool:
+    """帖是否「明确判定非太原本地事件」。
+
+    is_local_issue: 1 属地 / 0 非属地 / NULL 未判定（旧数据或模型未给）。
+    仅显式 0 才降级；NULL 保守按属地保留在负面预警（不劣于修复前行为）。
+    """
+    return (a or {}).get("is_local_issue") == 0
+
+
+def _event_nonlocal(e: dict, analyzed: dict) -> bool:
+    """多帖聚类事件是否非本地：所有成员帖均有分析且全部判定非属地才降级；
+    存在未判定成员 → 保守留在负面预警。"""
+    flags = [analyzed.get(p["id"], {}).get("is_local_issue") for p in e["posts"]]
+    if any(f is None for f in flags):
+        return False
+    return all(f == 0 for f in flags)
+
+
 def _single_event(p, a: dict | None = None) -> dict:
     """把单个帖子渲染为「单帖事件」（与多帖事件同结构），供事件维度统一展示。
 
     名称/摘要取分析 summary（无则正文前缀），情感/风险映射自 analyses 表。
     """
+    a_raw = a
     a = a or {}
     sentiment = str(a.get("sentiment") or "")
     sent_cn = _SENT_CN.get(sentiment, sentiment or "-")
@@ -169,7 +958,7 @@ def _single_event(p, a: dict | None = None) -> dict:
     return {
         "name": name,
         "sentiment": sent_cn,
-        "risk": _risk_label(a.get("risk") or 0),
+        "risk": _risk_of(a_raw),
         "summary": summary,
         "suggestion": "",
         "heat": _heat(p),
@@ -180,13 +969,267 @@ def _single_event(p, a: dict | None = None) -> dict:
     }
 
 
-def build_report(conn, day: str, now: datetime | None = None) -> str:
-    """统计发布时间落在 [前一日 00:00, now] 的帖子生成报告。"""
+# 话题↔事件显著词归并（2026-11-10）：热搜话题是新闻标题句（#太原一建筑火灾已致14死#），
+# 与 LLM 起的事件名（太原迎泽区豪生国际公寓火灾事故）字面相似度仅 0.27~0.38，过不了
+# difflib 0.5 阈值 → 同一事件被拆成「多帖归组 1 行 + 热搜话题 N 行」（11-09 火灾实测）。
+# 补两级：显著词重叠（确定性，LLM 挂了也生效）+ LLM 语义归属（兜底，见 _topic_llm_assign）。
+_TOPIC_STOP_TERMS = {"太原", "山西", "迎泽区", "迎泽", "小店区", "小店", "杏花岭",
+                     "尖草坪", "万柏林", "晋源", "清徐", "阳曲", "娄烦", "古交"}
+_TOPIC_SYN = {"大火": "火灾", "起火": "火灾", "着火": "火灾"}
+_TOPIC_TOKEN_RATIO = 0.30  # 实测：真重复 0.33~0.67，无关话题 0.00
+
+
+def _kw_terms(text: str) -> set:
+    """显著词集：jieba ≥2 字词，剥城市/区划词与纯数字英文，火灾家族词归一。"""
+    try:
+        import jieba
+    except ImportError:
+        return set()
+    return {_TOPIC_SYN.get(w, w) for w in jieba.cut(text or "")
+            if len(w) >= 2 and w not in _TOPIC_STOP_TERMS
+            and not re.match(r"^[0-9a-zA-Z]+$", w)}
+
+
+def _topic_match(kw: str, evs: list[dict], ratio: float = 0.5) -> dict | None:
+    """话题词是否已被某个多帖归组事件覆盖 → 返回该事件（无覆盖返回 None）。
+
+    没有这一步时，同一事件会出现两行：LLM 归组拿走「地铁车厢挂革命事迹」3 帖，
+    热搜话题再拿剩下的 1 帖出一行「#太原地铁车厢挂满革命战士光荣事迹#」。
+    阈值 0.5 实测：真重复 0.57~0.72，不同事件 0.09~0.44，分得开。
+    命中后由调用方把剩余帖并入该事件（合并而非丢弃，源帖链接不丢）。
+
+    2026-11-10 补显著词重叠规则：话题标题句与事件名句式不同，difflib 接不住
+    同事件不同表述（11-09 火灾 3 条热搜话题全被拆行）。重叠系数 = |A∩B|/min(|A|,|B|)，
+    A=话题显著词，B=事件名+摘要显著词；实测真重复 0.33~0.67、无关话题 0.00。
+    """
+    if not kw:
+        return None
+    for e in evs:
+        name = str(e.get("name") or "")
+        if not name:
+            continue
+        if difflib.SequenceMatcher(None, kw, name).ratio() >= ratio:
+            return e
+        if len(kw) >= 6 and kw in str(e.get("summary") or ""):
+            return e
+    kw_t = _kw_terms(kw)
+    if len(kw_t) >= 2:
+        for e in evs:
+            ev_t = _kw_terms(str(e.get("name") or "") + " " + str(e.get("summary") or ""))
+            if not ev_t:
+                continue
+            if len(kw_t & ev_t) / min(len(kw_t), len(ev_t)) >= _TOPIC_TOKEN_RATIO:
+                return e
+    return None
+
+
+def _topic_llm_assign(cands: list[tuple], llm_evs: list[dict]) -> dict:
+    """热搜话题 → 多帖事件的语义归属（一次本地 LLM 调用，2026-11-10 兜底）。
+
+    词面规则（名称相似度/显著词重叠）接不住的同事件不同表述交给模型判；
+    失败/模型不可用返回 {}，调用方退回「话题各自成行」——不劣于修复前行为。
+    cands: [(kw, 全部话题帖, 未被归组的余帖)]；返回 {kw: 命中的事件 dict}。
+    """
+    if not cands or not llm_evs:
+        return {}
+    t_lines = []
+    for i, (kw, ps, _psr) in enumerate(cands, 1):
+        hottest = max(ps, key=_heat)
+        c = re.sub(r"\s+", " ", str(hottest["content"] or ""))[:60]
+        t_lines.append(f"T{i}. {kw}（{len(ps)}帖）代表帖: {c}")
+    e_lines = [f"E{i}. {e.get('name', '')} —— {str(e.get('summary') or '')[:100]}"
+               for i, e in enumerate(llm_evs, 1)]
+    sys_p = (
+        "你是太原舆情分析师。下面是「多帖归组事件」清单（E）与「同城热搜话题」清单（T）。"
+        "请判断每个话题是否在描述某个事件的同一真实事件（同一地点/同一当事人/同一起事）。\n"
+        "只输出一个 JSON 对象，不要其他文字：\n"
+        '{"assign": [{"topic": 1, "event": 2}]}\n'
+        "topic 为话题编号，event 为匹配的事件编号；不匹配任何事件时 event 填 0。"
+        "每个 topic 必须恰好出现一次；宁缺勿滥，拿不准就填 0。"
+    )
+    try:
+        import llm
+        text = llm.chat([{"role": "system", "content": sys_p},
+                         {"role": "user", "content": "\n".join(e_lines) + "\n\n" + "\n".join(t_lines)}],
+                        temperature=0.1, max_tokens=1500)
+        m = re.search(r"\{.*\}", text or "", re.S)
+        if not m:
+            return {}
+        data = json.loads(m.group(0))
+        out: dict = {}
+        items = data.get("assign", []) if isinstance(data, dict) else []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            try:
+                ti, ei = int(item.get("topic")), int(item.get("event"))
+            except (TypeError, ValueError):
+                continue
+            if 1 <= ti <= len(cands) and 1 <= ei <= len(llm_evs):
+                out[cands[ti - 1][0]] = llm_evs[ei - 1]
+        n_hit = len(out)
+        print(f"[report] 热搜话题语义归属：{len(cands)} 个待判话题，LLM 归并 {n_hit} 个")
+        return out
+    except Exception as exc:  # noqa: BLE001 —— 归属失败退回旧行为
+        print(f"[report] 热搜话题语义归属不可用（话题各自成行）: {type(exc).__name__}: {exc}")
+        return {}
+
+
+def _absorb(ev: dict, posts: list) -> None:
+    """把帖子并入已有事件（按 id 去重），并重算帖数/热度/平台/首发。"""
+    have = {p["id"] for p in ev["posts"]}
+    add = [p for p in posts if p["id"] not in have]
+    if not add:
+        return
+    ev["posts"].extend(add)
+    ev["post_count"] = len(ev["posts"])
+    ev["heat"] = sum(_heat(p) for p in ev["posts"])
+    ev["platforms"] = "·".join(sorted({PLATFORM_NAME.get(p["platform"], p["platform"])
+                                      for p in ev["posts"]}))
+    ev["first_ts"] = min(str(p["published_at"] or "") for p in ev["posts"])
+
+
+def _topic_event(kw: str, posts: list, sig: dict, analyzed: dict) -> dict:
+    """把「同城热搜话题 + 命中该话题的属地帖」合成一个事件（话题事件）。
+
+    动机（2026-10-22）：同城热搜此前是概览里一张独立对照表，与「热点事件」互不相干，
+    读报告的人得自己对榜位和事件；而热点事件里大量单帖（随手拍/银杏/吐槽）又把
+    真正的榜上热点稀释。改为：榜上话题只要有属地帖，就作为一条事件进入热点事件表，
+    名称用话题原文、帖子按话题聚合、榜位进「同城热搜」列。
+
+    情感取成员帖多数票（pos/neg/neu → 正面/负面/中性），风险取最高档，
+    摘要取最热成员帖的分析摘要（无则正文前缀）。数值全部 DB 实测。
+    """
+    a_list = [(analyzed.get(p["id"]) or {}) for p in posts]
+    cnt = {"正面": 0, "负面": 0, "中性": 0}
+    for a in a_list:
+        s = _SENT_CN.get(str(a.get("sentiment") or ""))
+        if s in cnt:          # 未分析的成员不计票，否则「没分析」会被算成「中性」
+            cnt[s] += 1
+    sentiment = max(cnt.items(), key=lambda kv: kv[1])[0] if any(cnt.values()) else "-"
+    if not any(a_list):
+        risk = "未判"
+    else:
+        risk = "低"
+        for a in a_list:
+            r = _risk_of(a)
+            if r == "高" or (r == "中" and risk == "低"):
+                risk = r
+    hottest = max(posts, key=_heat)
+    ha = analyzed.get(hottest["id"]) or {}
+    summary = re.sub(r"\s+", " ", str(ha.get("summary")
+                                      or (hottest["content"] if "content" in hottest.keys() else "")
+                                      or "")).strip()[:200]
+    return {
+        "name": f"#{kw}#",
+        "sentiment": sentiment,
+        "risk": risk,
+        "summary": summary,
+        "suggestion": "",
+        "heat": sum(_heat(p) for p in posts),
+        "post_count": len(posts),
+        "platforms": "·".join(sorted({PLATFORM_NAME.get(p["platform"], p["platform"])
+                                      for p in posts})),
+        "first_ts": min(str(p["published_at"] or "") for p in posts),
+        "posts": posts,
+        "source": "热搜话题",
+    }
+
+
+def _merge_same_eid(evs: list[dict]) -> list[dict]:
+    """按台账 eid 合并同一真实事件的行（2026-11-10）。
+
+    场景：昨夜归组把某帖收进大事件、今夜重聚类它单飞成单帖高热事件，台账按帖子
+    重叠把两者判到同一 eid → 报告里同一事件出现两行（11-09 火灾：主事件 + 忧患意识
+    单帖均挂 eid 156）。保留帖数多的一方为主体，其余行帖子并入后整行删除。
+    """
+    prim: dict = {}
+    drop: set = set()
+    for e in evs:
+        eid = e.get("eid")
+        if not eid:
+            continue
+        p = prim.get(eid)
+        if p is None:
+            prim[eid] = e
+            continue
+        big, small = (p, e) if p.get("post_count", 0) >= e.get("post_count", 0) else (e, p)
+        _absorb(big, small.get("posts", []))
+        prim[eid] = big
+        drop.add(id(small))
+    if not drop:
+        return evs
+    print(f"[report] 台账同 eid 合行：{len(drop)} 行并入同事件主体")
+    return [e for e in evs if id(e) not in drop]
+
+
+def _last_report_ts(conn) -> str | None:
+    """上期晚报生成时刻（state 表 report_last_generated，2026-11-06）。"""
+    try:
+        r = conn.execute(
+            "SELECT value FROM state WHERE key='report_last_generated'").fetchone()
+        return (r[0] if r else None) or None
+    except sqlite3.OperationalError:      # 老库未迁移 state 表
+        return None
+
+
+def _late_posts(conn, ws: str, we: str) -> list:
+    """补采回补（2026-11-06）：发布时间早于本期窗口、但在上期晚报生成后才采集入库的帖。
+
+    用于堵住「发布在窗口内 → 晚报生成时还没入库 → 下一期窗口又不含它」的永久漏报。
+    判定：published_at ∈ [ws-24h, ws) 且 collected_at ∈ [上期晚报生成时刻, we]。
+    **只回看上一期窗口**（ws-24h）：官媒站点会批量回填几天前的旧稿，若不限界，
+    晚报会被「3 天前的新闻」灌满。每帖只会在「采集完成后的第一期晚报」出现一次。
+    """
+    last = _last_report_ts(conn) or ws
+    lo = (datetime.fromisoformat(ws) - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+    # collected_at 是 ISO 带 T（2026-11-06T00:05:01），必须 replace 后才可与空格口径比较
+    try:
+        return conn.execute(
+            "SELECT * FROM posts"
+            " WHERE published_at IS NOT NULL AND published_at != ''"
+            "   AND published_at >= ? AND published_at < ?"
+            "   AND replace(COALESCE(collected_at,''),'T',' ') >= ?"
+            "   AND replace(COALESCE(collected_at,''),'T',' ') <= ?"
+            " ORDER BY published_at", (lo, ws, last, we)).fetchall()
+    except sqlite3.OperationalError:
+        return []
+
+
+def build_report(conn, day: str, now: datetime | None = None,
+                 payload_out: dict | None = None) -> str:
+    """生成晚报（markdown）：统计窗口 = 发布时间 [前一日 20:00, 当日 20:00)。
+
+    2026-11-06 口径修订（用户拍板）：滚动 24 小时窗口，与前后各期首尾相接、互不重叠。
+    旧口径（自然日 [当日 00:00, now)，2026-10-27 定）有两个永久漏斗：① 20:30 晚报生成后
+    才发布的帖，次日窗口从 00:00 起接不住；② 晚间发布、跨零点才采集入库的帖
+    （2026-11-05 17:59 发布 / 次日 00:05 采集）两边窗口都不含。现由两处补齐：
+    滚动窗口覆盖当天 20:00 前发布的内容；_late_posts()「补采回补」把上期晚报生成后
+    才入库、发布在上一期窗口内的属地帖并回本期（报告头标注 + 文末明细）。
+
+    payload_out（2026-10-22）：传入空 dict 时，额外把本报告的结构化数据填进去
+    （概览 KPI / 负面事件 / 热点事件 / 热搜分档 / 研判），供 Web 页面直接渲染。
+    markdown 与页面取自同一次计算，不存在「两套口径」。解析失败时 payload 留空，
+    页面自动只用 markdown 降级渲染。
+    """
     now = now or datetime.now()
-    day_dt = datetime.fromisoformat(day)
-    w_start = (day_dt - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    # 事件级评论聚合分析（2026-11-16）：event_comments.py 出报前落表，这里按 eid 读最新
+    _load_cm_analysis(conn, day)
+    day_start = datetime.fromisoformat(day).replace(hour=0, minute=0, second=0, microsecond=0)
+    day_end = day_start + timedelta(days=1)          # 次日 00:00（不含）
+    # 2026-11-06 口径修订（用户拍板）：晚报窗口 = 滚动 24h [前一日 20:00, 当日 20:00)。
+    # 与前后各期首尾相接、互不重叠，且覆盖到「晚报 20:30 生成」之前的完整一天。
+    # 旧口径（自然日 [当日 00:00, now)）有两个漏斗：① 20:30~24:00 发布的帖当晚报完才发、
+    # 次日窗口又从 00:00 起 → 永远漏；② 晚间发布、跨零点才入库的帖（如 2026-11-05
+    # 17:59 发布、次日 00:05 采集的「太原学校招聘薪酬为0」）两边窗口都接不住。
+    w_start = day_start - timedelta(hours=4)
+    w_end_cap = day_start + timedelta(hours=20)
+    w_end = min(w_end_cap, now)
+    if w_end < w_start:
+        w_end = w_start
+    full_day = w_end >= w_end_cap - timedelta(seconds=1)
     ws = w_start.strftime("%Y-%m-%d %H:%M:%S")
-    we = now.strftime("%Y-%m-%d %H:%M:%S")
+    we = w_end.strftime("%Y-%m-%d %H:%M:%S")
 
     posts = conn.execute(
         "SELECT * FROM posts"
@@ -196,49 +1239,156 @@ def build_report(conn, day: str, now: datetime | None = None) -> str:
     excl = conn.execute(
         "SELECT COUNT(*) c FROM posts WHERE published_at IS NULL OR published_at = ''").fetchone()["c"]
 
+    # ---- 补采回补（2026-11-06）：上期晚报生成后才入库的「窗口之前发布」帖 ----
+    # 只并入属地帖（避免把历史外地帖算进本期采集量）；这批帖在报告头显式标注，
+    # 并进入情感分布/事件/预警/热点榜的全部计算，确保单源突发热点不漏报。
+    late_rows = _late_posts(conn, ws, we)
+    late_ty = [p for p in late_rows if is_shudi_text(p["content"] or "")]
+    if late_ty:
+        posts = list(posts) + late_ty
+
     # ---- 属地过滤：报告只聚焦「太原属地相关」帖子（正文命中属地词）----
     # 搜索关键词（keyword）不作为属地证据——否则「太原曝光/太原」等搜索词会把
     # 全国性热帖误判为太原属地（历史噪声来源，见 2026-08-27 用户反馈）。
     ty_posts = [p for p in posts if is_shudi_text(p["content"] or "")]
     non_ty = len(posts) - len(ty_posts)
 
-    # 事件聚类（events.json 同窗口产物；缺失/过旧/为空 → evs_ok=False，逐帖降级）
+    # 采集渠道分桶（2026-10-27）：属地率的分子分母按「采集关键词类型」拆开，
+    # 只用本地定向词桶算「定向命中率」，才是跨日可比的采集质量指标。
+    # 混算时这个数会随当日跑了哪批词在 5.7%~75.7% 之间跳 13 倍（见 crawl_common 注释）。
+    # 注意：属地一律取本报告的判定结果（is_shudi_text），不读 posts.is_local——
+    # 后者是批次物化的，窗口内新帖可能还没标记（NULL），混用会让两个数对不上。
+    _ty_ids = {p["id"] for p in ty_posts}
+    ch_stats = channel_stats([{"keyword": p["keyword"],
+                               "is_local": 1 if p["id"] in _ty_ids else 0} for p in posts])
+    ch_local = ch_stats[CHANNEL_LOCAL]
+    ch_media = ch_stats[CHANNEL_MEDIA]
+    ch_paired = ch_stats[CHANNEL_PAIRED]
+    ch_generic = ch_stats[CHANNEL_GENERIC]
+    hit_rate = ch_stats["local_hit_rate"]
+
+    # ---- 渠道大类分计（2026-11-06 官媒直采）----
+    # 官媒（platform='site'）与自媒体（wb/dy/tt/xhs）并列入库，报告主口径仍是「综合」，
+    # 这里只做分计：概览给一行构成、第四节给「央媒看太原」单列。
+    # 口径统一用报告自己的属地判定（is_shudi_text 结果），不读 posts.is_local（批次物化、可能为 NULL）。
+    _src_meta = {r["source_id"]: (r["name"], r["tier"] or "")
+                 for r in conn.execute("SELECT source_id, name, tier FROM sources")}
+
+    def _tier_of(p) -> str:
+        """稿件档位：优先稿件级 source_tier（山西新闻网按来源报纸分档），再回退信源档。
+
+        2026-11-06：山西新闻网一站聚合《山西日报》《山西晚报》与各市党报，
+        只按 source_id 判会把「太原日报」的稿算成省媒，混淆省/市口径。
+        """
+        try:
+            t = p["source_tier"]
+        except (IndexError, KeyError):
+            t = None
+        return t or _src_meta.get(p["source_id"] or "", ("", ""))[1]
+
+    site_posts = [p for p in posts if p["platform"] == "site"]
+    site_local = [p for p in site_posts if p["id"] in _ty_ids]
+    tier_counts: dict[str, int] = {}
+    central_posts: list = []
+    for p in site_local:
+        _tier = _tier_of(p)
+        tier_counts[_tier] = tier_counts.get(_tier, 0) + 1
+        if _tier == "央媒":
+            central_posts.append(p)
+    central_posts.sort(key=lambda p: p["published_at"] or "", reverse=True)
+    self_local_n = len(ty_posts) - len(site_local)
+    central_fetched = sum(1 for p in site_posts if _tier_of(p) == "央媒")
+
+    # 事件聚类（events.json 同窗口产物；缺失/过旧/为空 → 实时归组，再失败则逐帖降级）
     posts_by_id = {p["id"]: p for p in ty_posts}
-    evs_ok, evs = _load_events(now, posts_by_id)
+    # 事件级属地继承（2026-11-09）：成员来源用全窗口帖（含非属地）——LLM 归组看内容，
+    # 归进来的无属地词帖（转载/外地网友评本地事件）不再被属地过滤静默剔除。
+    # 验收仍按 posts_by_id：事件须含 ≥1 属地成员；全非属地事件整条丢弃。
+    ev_posts_by_id = {p["id"]: p for p in posts}
+    evs_ok, evs = _load_events(conn, day, now, posts_by_id, ws,
+                               ev_posts_by_id=ev_posts_by_id)
+    evs_src = "events.json" if evs_ok else ""
+    if not evs_ok:
+        # 2026-10-22：events.json 由批次产物生成，晚报常在 8 小时后（文件过期）才跑，
+        # 导致「热点事件」退化成帖子排行榜——真正的多帖同事件判不出来。
+        # 这里补一次实时归组（一次 LLM 调用，失败/不可用即返回 None，绝不阻断报告）。
+        try:
+            from crawl_common import window_events
+            # 用 w_end（不是 now）：回溯生成历史日期时，归组窗口不能被拉到今天，
+            # 否则会把窗口外的帖子并进事件成员表（帖不在报告口径内却带着链接出现）。
+            # window_events 的 end 是开区间（published_at < end），故 +1s 与报告闭区间对齐。
+            ev_end = min(day_end, w_end + timedelta(seconds=1))
+            fresh = window_events(conn, w_start, ev_end, top_n=80)
+        except Exception as exc:  # noqa: BLE001 —— 归组不可用 → 单帖降级
+            print(f"[report] 实时事件归组不可用，按单帖展示: {exc}")
+            fresh = None
+        if fresh:
+            evs = []
+            for e in fresh:
+                members = e["posts"]
+                evs.append({
+                    "name": str(e.get("name") or "未命名事件")[:30],
+                    "sentiment": str(e.get("sentiment") or ""),
+                    "risk": str(e.get("risk") or ""),
+                    "summary": str(e.get("summary") or ""),
+                    "suggestion": str(e.get("suggestion") or ""),
+                    "owner": _owner_vote(conn, [m["id"] for m in members],
+                                         e.get("owner")),
+                    "heat": sum(_heat(m) for m in members),
+                    "post_count": len(members),
+                    "inherited_n": sum(1 for m in members if m["id"] not in posts_by_id),
+                    "platforms": e.get("platforms") or "",
+                    "first_ts": min(str(m.get("published_at") or "") for m in members),
+                    "posts": members,
+                })
+            evs.sort(key=lambda x: x["heat"], reverse=True)
+            evs_ok = True
+            evs_src = "实时归组"
+            print(f"[report] events.json 过期，已实时归组 {len(evs)} 个多帖事件")
 
-    # 窗口内属地相关帖子的评论数
-    comments_n = 0
-    ids = [p["id"] for p in ty_posts]
-    for i in range(0, len(ids), 400):
-        chunk = ids[i:i + 400]
-        if chunk:
-            qm = ",".join("?" * len(chunk))
-            comments_n += conn.execute(
-                f"SELECT COUNT(*) c FROM comments WHERE post_id IN ({qm})", chunk).fetchone()["c"]
+    # 热榜信号（2026-09 B 改造）：窗口内同城热搜快照 → 事件综合热度加权 + 热搜话题并入热点事件。
+    # hot_topics 无数据时 signals={} → 全部热榜维度自动隐身，报告与旧口径一致。
+    # 2026-10-22 P3：同城榜含本地流量池推送的域外话题，先按 classify_hot_topic 分档
+    # （ty 太原 / prov 山西省内 / out 域外），只有 ty/prov 参与热榜加权；
+    # 分档需要「该话题下有属地帖」作铁证，故信号与话题聚合统一放到下文（analyzed 之后）。
+    signals = load_hot_signals(conn, ws, we)
 
+    # 窗口内属地相关帖子的评论抽样（P2-2）：分 hot/rand/ride 三档，不合并统计。
+    # 历史评论无记录 → 按「已判 X/Y」呈现，不假装全量。
+    cm_sample = _comment_sample(conn, [p["id"] for p in ty_posts])
+    comments_n = cm_sample["total"]
+    # 平台侧标称评论数（2026-11-09 P2-4）：posts.comment_count 是采集快照里平台给的数字，
+    # 与「库里真正抓到的评论行」是两回事——报告必须两个都给，否则「评论 16 条」会被误读成
+    # 「这个窗口只有 16 条评论」（实测 11-07 窗口标称 3079 条）。
+    plat_cm = sum(_cc(p) for p in ty_posts)
+    cm_judged = cm_sample["judged"]
+    cm_dist = {"pos": 0, "neg": 0, "neu": 0}
+    for _d in cm_sample["by_kind"].values():
+        for _s, _n in _d.items():
+            if _s in cm_dist:
+                cm_dist[_s] += _n
+
+    _win_label = ("滚动 24 小时口径（前一日 20:00 ~ 当日 20:00），与前后各期首尾相接、互不重叠"
+                  if full_day else
+                  f"滚动 24 小时口径，本期截至 {we[11:16]}，此后内容归入下一期")
     lines = [f"# 太原舆情晚报 · {day}", "",
-             f"> 统计窗口：发布时间 **{ws[:16]} ~ {we[:16]}**（仅含本时间段内发布的帖子/评论）"]
+             f"> 统计窗口：发布时间 **{ws[:16]} ~ {we[:16]}**（{_win_label}）"]
+    if late_ty:
+        lines.append(f"> 补采回补：另有 **{len(late_ty)}** 条帖子发布于本期窗口之前、"
+                     f"上期晚报生成后才采集入库，已并入本期（避免晚报漏报），明细见文末")
     if excl:
         lines.append(f"> 注：另有 {excl} 条库内帖子发布时间未知，未计入本报告")
-    lines.append(f"> 热度说明：热度 = 互动（点赞+评论+转发）+ 报道加权（事件帖数-1）×{REPORT_WEIGHT}；互动多与报道多都计入热度")
+    lines.append(f"> 热度说明：热度 = 互动（点赞+评论+转发）+ 报道加权（事件帖数-1）×{REPORT_WEIGHT}"
+                 f" + 热榜加权（同城热搜 Top10 +{HOT_BONUS_TOP10}／其余 +{HOT_BONUS_REST}）；"
+                 f"互动多与报道多都计入热度")
+    for _al in _wb_city_alert():
+        lines.append(f"> {_al}")
     lines.append("")
 
-    # ---- 1. 概览 ----
-    if not ty_posts:
-        lines += ["> ⚠️ 统计窗口内无太原属地相关社媒帖子（可能登录态失效、采集任务未运行或新帖较少）。", ""]
-    by_pf: dict[str, int] = {}
-    for p in posts:
-        by_pf[p["platform"]] = by_pf.get(p["platform"], 0) + 1
-    pf_txt = " ｜ ".join(f"{PLATFORM_NAME.get(k, k)} {v} 帖" for k, v in by_pf.items()) or "-"
-    lines += ["## 一、概览", "",
-              f"- 窗口内帖子 **{len(posts)}** 条（{pf_txt}）",
-              f"- 其中太原属地相关（正文命中属地词）**{len(ty_posts)}** 条，"
-              f"另有 {non_ty} 条未命中属地（全国性内容/其他城市），不计入后续章节",
-              f"- 窗口内相关评论 **{comments_n}** 条（仅属地相关帖子）", ""]
-
-    # ---- 2. 情感分布 ----
+    # ---- 情感分布（概览/负面/热点都要用，先算）----
     dist = {"pos": 0, "neg": 0, "neu": 0}
     analyzed: dict[str, dict] = {}
+    ids = [p["id"] for p in ty_posts]   # 属地帖 id（情感分布/分析闸的取样域）
     if ids:
         for i in range(0, len(ids), 400):
             chunk = ids[i:i + 400]
@@ -249,77 +1399,652 @@ def build_report(conn, day: str, now: datetime | None = None) -> str:
                     dist[s if s in dist else "neu"] += 1
                     analyzed[row["post_id"]] = dict(row)
     total_a = sum(dist.values())
-    if total_a:
-        lines += ["## 二、情感分布", "",
-                  f"- 🟢 正面 {dist['pos']}（{dist['pos'] * 100 // max(total_a,1)}%）"
-                  f"  🔴 负面 {dist['neg']}（{dist['neg'] * 100 // max(total_a,1)}%）"
-                  f"  ⚪ 中性 {dist['neu']}（{dist['neu'] * 100 // max(total_a,1)}%）",
-                  f"- 已分析 {total_a}/{len(ty_posts)} 帖（属地相关）", ""]
-    else:
-        lines += ["## 二、情感分布", "", "- （窗口内无分析结果，可能 vLLM 未就绪）", ""]
+    # ---- 分析闸（2026-10-27）：覆盖率不足 → 「无负面」其实是「没看过」----
+    cov = (total_a / len(ty_posts)) if ty_posts else 1.0
+    gate_ok = (not ty_posts) or (cov >= ANALYSIS_MIN_COVER)
+    if not gate_ok:
+        print(f"[report] 分析闸触发：属地帖 {len(ty_posts)} 条，已分析 {total_a} 条"
+              f"（覆盖率 {cov:.0%} < {ANALYSIS_MIN_COVER:.0%}）→ 负面研判降级为「不可用」")
 
-    # ---- 3. 负面预警（只展示负面事件，全部按事件维度）----
-    # 事件维度：多帖事件（LLM 归组，情感 负面/争议）+ 未归组负面帖渲染为「单帖事件」，
-    # 不再出现逐帖平铺表；中性/关切等非负面情感不进入负面预警。
-    neg_events = ([e for e in evs
-                   if ("负面" in e["sentiment"] or "争议" in e["sentiment"])] if evs_ok else [])
-    neg_posts = [p for p in ty_posts if analyzed.get(p["id"], {}).get("sentiment") == "neg"]
-    ev_pids: set[str] = set()
-    for e in neg_events:
-        ev_pids.update(p["id"] for p in e["posts"])
-    single_neg = [p for p in neg_posts if p["id"] not in ev_pids]
-    neg_low_n = len([p for p in single_neg if _heat(p) < WARN_MIN_HEAT])
-    single_evs = [_single_event(p, analyzed[p["id"]]) for p in
-                  sorted([p for p in single_neg if _heat(p) >= WARN_MIN_HEAT],
-                         key=_heat, reverse=True)[:WARN_MAX_UNGROUPED]]
-    warn_evs = neg_events + single_evs
-    warn_evs.sort(key=_ev_heat, reverse=True)
-    lines += ["## 三、负面预警", ""]
-    if not warn_evs:
-        lines += ["- 窗口内无负面事件（情感负面/争议）✅", ""]
+    # ---- 同城热搜话题聚合（2026-10-22）：话题 → 属地帖，供「并入热点事件」使用 ----
+    # 话题只要有属地帖命中，就以该话题为一条事件进入第二节；榜上话题无属地帖覆盖时
+    # 折叠成脚注，读者仍能看到「官方榜在热什么」，但不会被当成事件、也不参与加权。
+    topic_posts: dict[str, list] = {}
+    if signals:
+        for p in ty_posts:
+            s = _post_hot(p, signals)
+            if s:
+                topic_posts.setdefault(s["keyword"], []).append(p)
+        for kw, sig in signals.items():
+            sig["level"] = classify_hot_topic(kw, len(topic_posts.get(kw, [])))
+        n_out = sum(1 for v in signals.values() if v["level"] == "out")
+        if n_out:
+            print(f"[report] 同城热搜属地分档：{len(signals)} 个话题中 {n_out} 个为域外流量池，"
+                  f"不计热榜加权（报告内折叠展示）")
+    kw_hit = {kw: len(ps) for kw, ps in topic_posts.items()}
+    snap_t, board = load_hot_board_latest(conn, ws, we) if signals else ("", [])
+    # 热榜转采台账（2026-10-27 P2-1）：区分「榜上话题我们没去采」与「采了但没有属地帖」。
+    # 两者的处置完全不同 —— 前者是采集缺口（该补），后者是话题本身不含太原信息（正常）。
+    # 没有这张表时只能笼统写「本地暂无帖覆盖」，读者无法判断是漏采还是本就无帖。
+    crawl_log = hot_crawl_seen(conn, "太原") if signals else {}
+    in_scope, off_scope = [], []
+    for s in board:
+        kw = _norm_kw(s["keyword"])
+        lvl = classify_hot_topic(kw, kw_hit.get(kw, 0))
+        (off_scope if lvl == "out" else in_scope).append((s, lvl))
+
+    # ---- 1. 概览（帖子/评论/情感/热搜各一行；明细全在第二、三节）----
+    if not ty_posts:
+        lines += ["> ⚠️ 统计窗口内无太原属地相关社媒帖子（可能登录态失效、采集任务未运行或新帖较少）。", ""]
+    by_pf: dict[str, int] = {}
+    for p in posts:
+        by_pf[p["platform"]] = by_pf.get(p["platform"], 0) + 1
+    pf_txt = " ｜ ".join(f"{PLATFORM_NAME.get(k, k)} {v} 帖" for k, v in by_pf.items()) or "-"
+    # 停采平台标注（2026-10-22）：让读简报的人知道「某平台 0 帖」是主动停采、不是故障
+    _off = sorted(platform_switch.disabled())
+    if _off:
+        pf_txt += "；已停采：" + "、".join(PLATFORM_NAME.get(p, p) for p in _off)
+    lines += ["## 一、概览", "",
+              f"- 窗口内帖子 **{len(posts)}** 条（{pf_txt}）",
+              f"- 其中太原属地相关（正文命中属地词）**{len(ty_posts)}** 条，"
+              f"另有 {non_ty} 条未命中属地（全国性内容/其他城市），不计入后续章节"]
+    if site_posts:
+        # 官媒/自媒体分栏（2026-11-06）：口径是「属地帖」，不含被折叠的省内外地稿；
+        # 官媒再按 tier 拆央媒/省媒/市媒，让读者一眼看出「今天的属地信息里有多少来自官媒口径」。
+        _tier_txt = " · ".join(f"{k or '未分级'} {v}" for k, v in
+                               sorted(tier_counts.items(), key=lambda kv: -kv[1])) or "无"
+        lines.append(f"- 渠道构成（属地）：官媒 **{len(site_local)}** 条（{_tier_txt}）"
+                     f" ｜ 自媒体 **{self_local_n}** 条（微博/抖音/头条等）")
+    lines += [
+              (f"- 采集渠道：本地定向词 **{ch_local['posts']}** 帖（属地 {ch_local['local']}，"
+               f"**定向命中率 {hit_rate:.0%}**）· 媒体账号词 {ch_media['posts']} · "
+               f"需伴随地标词 {ch_paired['posts']} · 通用主题词/热榜 {ch_generic['posts']}"
+               if hit_rate is not None else
+               "- 采集渠道：本窗口无「本地定向词」采集（全部来自通用主题词/热榜），"
+               "定向命中率不可计算"),
+              f"- 窗口内相关评论 **{comments_n}** 条（仅属地相关帖子；平台侧标称 "
+              f"{plat_cm} 条，差额为未补采/平台折叠部分，非「无人讨论」）"]
+    if comments_n and cm_judged:
+        # P2-2：抽样估计。绝不把「已判 M 条」的分布写成「评论区 X%」——分母是全量评论
+        # 时那是造假，分母是样本时必须标出抽样方式。两档差 <15pp 合并报（实测两档无
+        # 显著差异，分开列只是噪音）；≥15pp 才拆开并以随机档为准。
+        n_j = max(cm_judged, 1)
+        head = (f"- 评论情绪（**抽样估计**，非全量；属地域内共 {comments_n} 条评论，"
+                f"已判 {cm_judged} 条 = {cm_judged / max(comments_n, 1):.0%}）："
+                f"🟢 正面 {cm_dist['pos'] * 100 // n_j}%"
+                f" · ⚪ 中性 {cm_dist['neu'] * 100 // n_j}%"
+                f" · 🔴 负面 {cm_dist['neg'] * 100 // n_j}%")
+        gap = cm_sample.get("gap_pp")
+        by = cm_sample["by_kind"]
+
+        def _rate(kind: str) -> tuple[str, int]:
+            d = by.get(kind) or {}
+            n = sum(d.values())
+            return (f"{d.get('neg', 0) / n:.0%}" if n else ""), n
+
+        if gap is not None and abs(gap) >= 15:
+            hot_txt, hot_n = _rate("hot")
+            rand_txt, rand_n = _rate("rand")
+            lines.append(head + " —— ⚠️ **两档不一致，上面这个数不能用**")
+            lines.append(
+                f"  - 高赞档 {hot_n} 条负面 {hot_txt}，随机档 {rand_n} 条负面 {rand_txt}"
+                f"（差 {abs(gap)} 个百分点）：本期高赞位与尾部评论情绪明显分化，"
+                f"**判读以随机档 {rand_txt} 为准**（随机抽取不受点赞排序影响）。")
+        else:
+            note = ""
+            hot_txt, hot_n = _rate("hot")
+            rand_txt, rand_n = _rate("rand")
+            if hot_n >= 5 and rand_n >= 5:
+                note = (f"（高赞档负面 {hot_txt} vs 随机档 {rand_txt}，差 {gap:+d}pp，"
+                        f"未见点赞偏倚，故合并报）")
+            lines.append(head + note)
+        if cm_sample["asks"]:
+            lines.append("  - 评论区集中诉求："
+                         + " ｜ ".join(f"{a}（{n}）" for a, n in cm_sample["asks"][:3]))
+    elif comments_n:
+        lines.append("- 评论情绪：（本期无评论抽样样本，随每日评论分析逐步覆盖）")
+    if not gate_ok:
+        lines.append(
+            f"- 🔴 **分析链异常**：属地帖 **{len(ty_posts)}** 条，有分析结果 **{total_a}** 条"
+            f"（覆盖率 {cov:.0%}，下限 {ANALYSIS_MIN_COVER:.0%}）。本期**情感分布 / 风险等级 /"
+            f" 负面研判均不可用**；第二节的「无负面」不代表无风险，请先查 vLLM 与 "
+            f"`analyses` 表最新时间。")
+        if total_a:
+            lines.append(
+                f"　└ 仅就 {total_a} 条已分析帖的分布（不可外推）：🟢 正面 {dist['pos']}"
+                f"  🔴 负面 {dist['neg']}  ⚪ 中性 {dist['neu']}；未分析 {len(ty_posts) - total_a} 条")
+    elif total_a:
+        lines.append(
+            f"- 情感（属地帖）：🟢 正面 {dist['pos']}（{dist['pos'] * 100 // max(total_a, 1)}%）"
+            f"  🔴 负面 {dist['neg']}（{dist['neg'] * 100 // max(total_a, 1)}%）"
+            f"  ⚪ 中性 {dist['neu']}（{dist['neu'] * 100 // max(total_a, 1)}%）"
+            f"　已分析 {total_a}/{len(ty_posts)}")
     else:
-        lines.append(f"窗口内共 **{len(warn_evs)}** 个负面事件"
-                     f"（多帖事件 {len(neg_events)} 个 + 单帖事件 {len(single_evs)} 个），按综合热度降序：")
+        lines.append("- 情感（属地帖）：（窗口内无分析结果，可能 vLLM 未就绪）")
+    lines.append("")
+
+    # ---- 事件池（2026-10-22 重构）----
+    # 三类事件统一建池，第二、三节都从这里取，避免「热搜」和「事件」各说各话：
+    #   ① 多帖归组（events.json，LLM 把多篇稿件合成一个事件）
+    #   ② 热搜话题（同城榜话题 + 命中该话题的属地帖；此前是概览里一张孤立对照表）
+    #   ③ 单帖（未被①②覆盖的属地帖，按热度排）
+    # 去重优先级 ①>②>③：一个帖子只归属一条事件，避免同一内容在三类里重复出现。
+    TOP_N = 20
+    # 单帖占位上限（2026-10-27）：热点事件表原本按综合热度硬排，单帖（150+ 条、热度个位）
+    # 会靠数量把真正的多帖事件和持续事件挤出前 20，榜单看起来每天都是全新的一批小事。
+    # 改为「多帖事件 + 热搜话题优先占位，单帖只补位且最多 SINGLE_QUOTA 条」。
+    SINGLE_QUOTA = 10
+    llm_evs = evs if evs_ok else []
+    llm_pids: set[str] = set()
+    for e in llm_evs:
+        # 2026-11-06：events.json 里的单帖高热事件（single=True/仅 1 帖）标「单帖」，
+        # 不能冒充「多帖归组」——读者据此判断事件是否多源扩散。
+        e["source"] = "单帖" if (e.get("post_count") == 1 or e.get("single")) else "多帖归组"
+        llm_pids.update(p["id"] for p in e["posts"])
+    # 事件级属地继承（2026-11-09）：LLM 归组看内容，正文无属地词的帖（转载/外地
+    # 网友评本地事件）随已确认属地的事件并入展示；属地区统计（ty_posts 口径）不变。
+    inherited_posts = [p for e in llm_evs for p in e.get("posts", [])
+                       if p["id"] not in posts_by_id]
+    topic_evs: list[dict] = []
+    # 第一轮：词面规则（名称相似度 + 显著词重叠）能接住的直接并入
+    deferred: list[tuple] = []
+    for kw, ps in sorted(topic_posts.items(), key=lambda kv: -sum(_heat(p) for p in kv[1])):
+        ps_rest = [p for p in ps if p["id"] not in llm_pids]
+        if not ps_rest:
+            continue
+        mate = _topic_match(kw, llm_evs)
+        if mate is not None:
+            # 同一事件已被归组拿走大部分帖 → 余帖并入，不另起一行
+            _absorb(mate, ps_rest)
+            llm_pids.update(p["id"] for p in ps_rest)
+            continue
+        deferred.append((kw, ps, ps_rest))
+    # 第二轮（2026-11-10）：词面接不住的话题，一次 LLM 调用做语义归属；
+    # LLM 不可用时照旧各自成行（不劣于修复前）。
+    assigned = _topic_llm_assign(deferred, llm_evs)
+    for kw, ps, ps_rest in deferred:
+        mate = assigned.get(kw)
+        if mate is not None:
+            _absorb(mate, ps_rest)
+            llm_pids.update(p["id"] for p in ps_rest)
+            continue
+        topic_evs.append(_topic_event(kw, ps_rest, signals[kw], analyzed))
+    topic_pids = {p["id"] for e in topic_evs for p in e["posts"]}
+    rest = [p for p in ty_posts if p["id"] not in llm_pids and p["id"] not in topic_pids]
+    singles_all: list[dict] = []
+    for p in rest:
+        e = _single_event(p, analyzed.get(p["id"]))
+        e["source"] = "单帖"
+        singles_all.append(e)
+    pool = llm_evs + topic_evs + singles_all
+    if signals:
+        apply_hot(pool, signals)
+
+    # ---- 事件生命周期标注（2026-10-27）----
+    # 旧口径下每期都在当期帖子上重跑 LLM 聚类，事件名由模型临时起、无 id，于是同一件
+    # 真实事件每天换个名字出现、当天没新帖就整条消失（晋祠银杏 10-25 仅 4 帖 → 整条不见）。
+    # 事件台账（pipeline/event_lifecycle.py）给出「首现日 / 第几天 / 本期新增」，让跨期
+    # 可辨认；同时把「近 7 天仍在延续、本期无新帖」的事件单独捞出来（track_items），
+    # 这才是回答「前天那件事今天怎么样了」的地方。台账不可用不影响报告生成。
+    track_items: list[dict] = []
+    try:
+        from event_lifecycle import annotate as _lc_annotate, tracking as _lc_tracking
+        _lc_annotate(conn, day, llm_evs)
+        _apply_stable_name(llm_evs)
+        # 热搜话题行也接台账（2026-10-27）：榜上话题常常就是某件持续事件的当日发酵
+        # （如 10-26「#在太原邂逅宇宙级浪漫#」= 火箭事件第 3 天）。不接台账的话它会
+        # 以「-」出现在榜上，同时在延续追踪里再以事件身份出现一次，同一件事被读成两件。
+        # 注意话题行的标题仍取话题原文（它代表的是「榜单在热什么」），只补持续天数。
+        _lc_annotate(conn, day, topic_evs)
+        # 同台账 eid 合行（2026-11-10）：台账把两条事件判为同一真实事件时
+        # （典型：单帖高热事件匹配到昨日已收编的帖），并入多帖事件主体，不另出一行。
+        llm_evs = _merge_same_eid(llm_evs)
+        _kept_topics = []
+        for te in topic_evs:
+            _eid = te.get("eid")
+            _mate = next((e for e in llm_evs if _eid and e.get("eid") == _eid), None)
+            if _mate is not None:
+                _absorb(_mate, te.get("posts", []))
+                continue
+            _kept_topics.append(te)
+        topic_evs = _kept_topics
+        pool = llm_evs + topic_evs + singles_all
+        track_items = _lc_tracking(conn, day)
+    except Exception as exc:  # noqa: BLE001 —— 台账缺失/未回填的日期照常出报告
+        print(f"[report] 事件生命周期标注不可用: {type(exc).__name__}: {exc}")
+
+    # ---- 2. 负面舆情事件（负面 ∧ 太原属地）+ 关注事件（负面但事件主体非本地）----
+    # 2026-08-31（文燕帖事故修复）：负面舆情只收「事件主体发生在太原属地」的负面——
+    # 属地判定第二道闸 analyses.is_local_issue；显式非属地（=0）降级进「关注事件」
+    # 子节（仍需知晓、不当作本地风险）；未判定（NULL）保守留在负面舆情。
+    # 2026-10-22：负面池改为从统一事件池筛（多帖 + 热搜话题 + 单帖），
+    # 热搜上的负面话题不再只出现在热点表里、却漏掉负面章节。
+    neg_all = [e for e in pool if ("负面" in e["sentiment"] or "争议" in e["sentiment"])]
+    neg_local = [e for e in neg_all if not _event_nonlocal(e, analyzed)]
+    watch_evs = [e for e in neg_all if _event_nonlocal(e, analyzed)]
+    # 单帖仍按热度门槛收敛（近零互动的负面单帖噪声大），多帖/热搜话题事件不设门槛
+    neg_low_n = 0
+    kept: list[dict] = []
+    for e in neg_local:
+        if e.get("source") == "单帖" and e["heat"] < WARN_MIN_HEAT:
+            neg_low_n += 1
+            continue
+        kept.append(e)
+    single_cnt = sum(1 for e in kept if e.get("source") == "单帖")
+    warn_evs = sorted(
+        [e for e in kept if e.get("source") != "单帖"]
+        + [e for e in kept if e.get("source") == "单帖"][:WARN_MAX_UNGROUPED],
+        key=_ev_heat, reverse=True)
+
+    # ---- 负面帖评论数（2026-11-16）：评论的价值在负面语境里。大屏 KPI 由
+    # 「相关评论」（全量，独立榜单没意义）改为「负面帖评论」。
+    # 口径 = 负面情感属地帖 ∪ 负面/关注/追踪事件成员帖——杀妻案这类大事件帖子常不含
+    # 属地词、甚至整事件本期走「追踪」节（台账跨期），只数属地负面帖会把最重要的
+    # 评论区漏掉（11-15 实测 52→0）。成员帖以 event_posts 台账为准，覆盖继承帖。
+    neg_pids_ov: set[str] = {pid for pid, a in analyzed.items()
+                             if str(a.get("sentiment") or "").lower().startswith("neg")}
+    _neg_evs: list = list(warn_evs or []) + list(watch_evs or []) + list(track_items or [])
+    _neg_eids: list[str] = [str(e.get("eid")) for e in _neg_evs if e.get("eid")]
+    if _neg_eids:
+        _qm = ",".join("?" * len(_neg_eids))
+        # 成员帖限定本期窗口内发布——event_posts 是跨期台账，不卡窗口会把事件
+        # 全部历史帖的评论都算进「当日」（11-15 实测 1948 vs 实际 ~52）
+        for _r in conn.execute(
+                f"""SELECT DISTINCT ep.post_id FROM event_posts ep
+                     JOIN posts p ON p.id = ep.post_id
+                    WHERE ep.event_id IN ({_qm})
+                      AND p.published_at >= ? AND p.published_at < ?""",
+                [*_neg_eids, ws, we]):
+            neg_pids_ov.add(str(_r["post_id"]))
+    for _e in _neg_evs:
+        for _m in (_e.get("posts") or []):
+            neg_pids_ov.add(str(_m["id"]))
+    neg_comments_n = 0
+    _neg_list = list(neg_pids_ov)
+    for i in range(0, len(_neg_list), 400):
+        chunk = _neg_list[i:i + 400]
+        qm = ",".join("?" * len(chunk))
+        neg_comments_n += conn.execute(
+            f"SELECT COUNT(*) c FROM comments WHERE post_id IN ({qm})", chunk).fetchone()["c"]
+    n_multi = sum(1 for e in warn_evs if e.get("source") == "多帖归组")
+    n_topic = sum(1 for e in warn_evs if e.get("source") == "热搜话题")
+    lines += ["## 二、负面舆情事件（太原属地）", ""]
+    if not gate_ok:
+        # 分析闸：没跑通分析时，「无负面」是缺数据，不是没风险——绝不输出 ✅
+        lines += [f"- 🔴 **本期未做负面研判**：分析覆盖率 {cov:.0%}（{total_a}/{len(ty_posts)}），"
+                  f"无法判定是否存在负面事件。**这不等于「无负面」**，请勿据此下结论。", ""]
+    if not warn_evs:
+        if gate_ok:
+            lines += ["- 窗口内无太原属地负面事件（情感负面/争议 ∧ 事件主体在本地）✅", ""]
+    else:
+        if not gate_ok:
+            lines += [f"> 下列 {len(warn_evs)} 个负面事件仅来自已分析的 {total_a} 条属地帖，"
+                      f"覆盖不全，仅供参考：", ""]
+        else:
+            lines.append(f"窗口内共 **{len(warn_evs)}** 个太原属地负面事件"
+                         f"（多帖事件 {n_multi} 个 + 热搜话题事件 {n_topic} 个 + "
+                         f"单帖事件 {len(warn_evs) - n_multi - n_topic} 个），按综合热度降序：")
+        if inherited_posts:
+            lines.append(f"> 注：另有 {len(inherited_posts)} 帖正文未含属地词，因被归入"
+                         f"已确认属地的同一事件而随事件展示（事件级属地判定）。")
         lines.append("")
-        lines += ["| # | 事件 | 情感 | 风险 | 帖数 | 平台 | 综合热度 | 摘要 |",
-                  "|---|---|---|---|---|---|---|---|"]
+        lines += ["| # | 事件 | 来源 | 情感 | 风险 | 帖数 | 持续 | 平台 | 综合热度 | 评论·负面 | 同城热搜 | 摘要 |",
+                  "|---|---|---|---|---|---|---|---|---|---|---|---|"]
         for i, e in enumerate(warn_evs[:10], 1):
-            lines.append(f"| {i} | {_esc(e['name'])} | {e['sentiment']} | {e['risk']} "
-                         f"| {e['post_count']} | {_esc(e['platforms'])} | {_ev_heat(e)} "
-                         f"| {_esc(e['summary'])[:50]} |")
+            h = e.get("hot")
+            hcell = f"#{h['rank']}" if h else "-"
+            lines.append(f"| {i} | {_esc(e['name'])} | {e.get('source', '-')} | {e['sentiment']} "
+                         f"| {e['risk']} | {e['post_count']} | {_life_cell(e)} | {_esc(e['platforms'])} "
+                         f"| {_ev_heat(e)} | {_cm_cell(e)} | {hcell} | {_sum_cell(e)} |")
         lines.append("")
         for i, e in enumerate(warn_evs[:5], 1):
-            lines += _event_block(i, e)
+            e["_cms"] = _event_comments(conn, e)
+            lines += _event_block(i, e, e["_cms"])
+        # 评论驱动补渲染（2026-11-16）：事件块原本只出热度 Top5，会挡掉「本期帖少
+        # 但评论区沸腾」的事件——柳巷火灾本期仅 2 帖、热度 106 排第 7，评论却有
+        # 2144 条。带评论聚合结论的事件最多再补 3 个，保证「按事件看评论」不被
+        # 热度排序埋掉；顺序接在 Top5 之后，编号连续。
+        _extra_cm = [e for e in warn_evs[5:]
+                     if _CM_ANALYSIS.get(str(e.get("eid") or ""))]
+        for i, e in enumerate(_extra_cm[:3], 6):
+            e["_cms"] = _event_comments(conn, e)
+            lines += _event_block(i, e, e["_cms"])
         if neg_low_n:
-            lines.append(f"> 另有 {neg_low_n} 条热度 {WARN_MIN_HEAT - 1} 及以下的负面单帖（近零互动）未展示。")
+            lines.append(f"> 另有 {neg_low_n} 条热度 {WARN_MIN_HEAT - 1} 及以下的负面单帖"
+                         f"（近零互动）未展示。")
             lines.append("")
 
-    # ---- 4. 热点事件 TOP20（事件维度：多帖事件 + 单帖均按「事件」详情块展示）----
-    TOP_N = 20
-    lines += [f"## 四、热点事件 TOP{TOP_N}（窗口内）", ""]
-    if evs_ok:
-        clustered_pids: set[str] = set()
-        for e in evs:
-            clustered_pids.update(p["id"] for p in e["posts"])
-        singles = [p for p in ty_posts if p["id"] not in clustered_pids]
-        items = evs + [_single_event(p, analyzed.get(p["id"])) for p in singles]
-        items.sort(key=_ev_heat, reverse=True)
-    else:
-        # events.json 不可用：属地帖按热度渲染为单帖事件
-        items = [_single_event(p, analyzed.get(p["id"]))
-                 for p in sorted(ty_posts, key=_heat, reverse=True)[:TOP_N]]
-    if not items:
+    # 关注事件：帖子正文命中太原属地，但 LLM 判定事件主体不在本地（如本地媒体
+    # 转发全国灾害新闻）——不进负面舆情，单列供知晓。
+    watch_evs.sort(key=_ev_heat, reverse=True)
+    if watch_evs:
+        lines += ["### 关注事件（负面情感 · 事件主体非太原属地）", "",
+                  f"共 **{len(watch_evs)}** 个：帖子含太原相关信号，但事件主体经研判"
+                  "不在太原本地发生（多系本地媒体转发全国/外地新闻），不作本地负面舆情、"
+                  "仅供知晓；如需完整研判可参考事件通稿口径。", ""]
+        lines += ["| # | 事件 | 来源 | 情感 | 帖数 | 平台 | 综合热度 | 源帖 |",
+                  "|---|---|---|---|---|---|---|---|"]
+        for i, e in enumerate(watch_evs[:10], 1):
+            hot_post = max(e["posts"], key=_heat)
+            lines.append(f"| {i} | {_esc(e['name'])} | {e.get('source', '-')} | {e['sentiment']} "
+                         f"| {e['post_count']} | {_esc(e['platforms'])} | {_ev_heat(e)} "
+                         f"| {_link(hot_post)} |")
+        lines.append("")
+
+    # ---- 3. 热点事件（含同城热搜话题）----
+    # 榜位分配（2026-10-27）：「多帖事件 + 热搜话题」优先占位，单帖只补位且限 SINGLE_QUOTA。
+    # 旧写法 pool 整体按热度排，单帖动辄 150 条以上、热度个位数，靠数量把多帖事件和持续
+    # 发酵事件挤出前 20 —— 榜单退化成「今天最碎的一批小事」，读者体感就是「每天全换」。
+    _multi = sorted([e for e in pool if e.get("source") != "单帖"], key=_ev_heat, reverse=True)
+    _single = sorted([e for e in pool if e.get("source") == "单帖"], key=_ev_heat, reverse=True)
+    hot_items = _multi[:TOP_N]
+    _room = TOP_N - len(hot_items)
+    if _room > 0:
+        hot_items = hot_items + _single[:min(_room, SINGLE_QUOTA)]
+    hot_items.sort(key=_ev_heat, reverse=True)
+    # 已上榜的事件不再进「延续追踪」（榜单和追踪各列一次 = 同一件事被读成两件）
+    _listed = {e.get("eid") for e in hot_items[:TOP_N] if e.get("eid")}
+    if _listed:
+        track_items = [v for v in track_items if v["eid"] not in _listed]
+    lines += [f"## 三、热点事件 TOP{TOP_N}（含同城热搜话题）", ""]
+    if not evs_ok:
+        lines += ["> ⚠️ 事件归组（events.json 与实时归组）均不可用，多帖事件未合并；"
+                  "本节由「热搜话题 + 单帖」构成。", ""]
+    elif evs_src == "实时归组":
+        lines += ["> 注：事件归组产物（events.json）已过期或窗口不一致，本节多帖事件由实时归组生成"
+                  "（一次本地模型调用；失败时自动退化为热搜话题 + 单帖）。", ""]
+    if not hot_items:
         lines += ["- 窗口内无热点事件", ""]
     else:
-        for i, e in enumerate(items[:TOP_N], 1):
-            lines += _event_block(i, e)
+        lines += [f"窗口内共 **{len(pool)}** 条候选（多帖归组 {len(llm_evs)} · "
+                  f"热搜话题 {len(topic_evs)} · 单帖 {len(singles_all)}）；榜单优先收录"
+                  f"多帖事件与持续发酵事件，单帖最多补位 {SINGLE_QUOTA} 条，按综合热度降序。"
+                  f"「持续」列标出这件事是本期新增还是第几天，「来源」列标明事件是怎么来的。", ""]
+        if inherited_posts:
+            lines += [f"> 注：事件成员含 {len(inherited_posts)} 帖正文未含属地词"
+                      f"（多为转载或外地视角讨论），因归入已确认属地的同一事件"
+                      f"而随事件计入帖数与热度（属地区统计口径不受影响）。", ""]
+        lines += ["| # | 事件 | 来源 | 情感 | 风险 | 帖数 | 持续 | 平台 | 综合热度 | 评论·负面 | 同城热搜 | 摘要 |",
+                  "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+        for i, e in enumerate(hot_items[:TOP_N], 1):
+            h = e.get("hot")
+            hcell = f"#{h['rank']}" + (f"（{h['heat']}）" if h.get("heat") else "") if h else "-"
+            lines.append(f"| {i} | {_esc(e['name'])} | {e.get('source', '-')} | {e['sentiment']} "
+                         f"| {e['risk']} | {e['post_count']} | {_life_cell(e)} | {_esc(e['platforms'])} "
+                         f"| {_ev_heat(e)} | {_cm_cell(e)} | {hcell} | {_sum_cell(e)} |")
+        lines.append("")
+        for i, e in enumerate(hot_items[:5], 1):
+            e["_cms"] = _event_comments(conn, e)
+            lines += _event_block(i, e, e["_cms"])
+
+        # 事件延续追踪（2026-10-27）：近 7 天出现过、本期没有新帖、但还没平息的事件。
+        # 旧口径下这批事件直接从报告里消失（「前天还是热点，昨天就没影了」），读者会
+        # 误判为「事情过去了」。事实是降温≠了结，舆情事件常持续数天到数周。
+        if track_items:
+            lines += ["", f"### 事件延续追踪（近 7 天出现过、本期无新帖，尚未平息 · "
+                          f"{len(track_items)} 条）", "",
+                      "> 下列事件此前已进入报告，本期因没有新帖而未进榜。列在这里是提示"
+                      "「事情还没结束，只是暂时降温」，避免被读成已经了结。", "",
+                      "| 事件 | 首现 | 已持续 | 累计帖数 | 累计热度 | 最近活跃 | 近三日新帖 | 代表帖 |",
+                      "|---|---|---|---|---|---|---|---|"]
+            for v in track_items:
+                # 变量名不能用 cov：外层 cov 是分析覆盖率（float），复用成字符串会让
+                # 后面 payload 的 round(cov,3) 直接 TypeError（2026-10-27 踩到）。
+                recent_txt = (" · ".join(f"{r['day'][5:]}:{r['n']}"
+                                         for r in reversed(v.get("recent") or [])) or "-")
+                rep = v.get("rep")
+                link = (f"[{PLATFORM_NAME.get(rep['platform'], rep['platform'])}]"
+                        f"({rep['url']})") if rep and rep.get("url") else "-"
+                gap = (datetime.fromisoformat(day).date()
+                       - datetime.fromisoformat(v["last_active"]).date()).days
+                lines.append(
+                    f"| {_esc(v['name'])} | {v['first_day']} | {v['day_index']} 天 "
+                    f"| {v['cum_posts']} | {v['cum_heat']} "
+                    f"| {v['last_active'][5:]}（{gap} 天前） | {recent_txt} | {link} |")
+            lines.append("")
+        # 同城热搜独立板块已移除（2026-11-16 用户拍板）：榜单对照表与「榜上热议 /
+        # 未转采集 / 域外流量池」脚注不再输出。热搜话题仍照常并入热点事件、
+        # 参与热榜加权与转采集（hot_crawl），只是不再单独展示榜单本身。
+
+    # ---- 3.5 当日高频词（2026-10-28 词云）----
+    # 文档频率口径（多少条帖提到）、只算属地帖；负面/正面分桶按 analyses.sentiment。
+    try:
+        from word_cloud import build as _wc_build, summarize_line as _wc_line
+        wc = _wc_build(conn, day)
+    except Exception as exc:  # noqa: BLE001 —— 词云不可用不阻断晚报
+        wc = None
+        print(f"[report] 词云计算不可用: {type(exc).__name__}: {exc}")
+    if wc:
+        n_all = len(wc["words"]["all"])
+        if n_all:
+            lines += ["### 当日高频词（词云）", "",
+                      f"窗口内属地帖 {wc['posts']} 条，按**文档频率**（多少条帖提到该词）统计；"
+                      "页面端有完整词云视图。", ""]
+            lines.append(f"- **全部**（top15）：{_wc_line(wc['words']['all'])}")
+            if wc["words"]["neg"]:
+                lines.append(f"- **负面帖**（top15）：{_wc_line(wc['words']['neg'])}")
+            if wc["words"]["pos"]:
+                lines.append(f"- **正面帖**（top15）：{_wc_line(wc['words']['pos'])}")
+            lines.append("")
+        else:
+            lines += ["### 当日高频词（词云）", "", "- 属地帖无可统计正文", ""]
+
+    # ---- 3.6 区域分布（2026-10-28 区县热力）----
+    # 滚动 7 天窗口归因到 10 区县（区县词直接命中 > 地标折算），页面端有 SVG 热力图。
+    # 出页面数据时带 drill=True：区县代表帖进 drill.js（热力图点击看原帖用）。
+    try:
+        from geo import build as _geo_build, summarize_md as _geo_md
+        geo = _geo_build(conn, day, drill=payload_out is not None)
+        lines += ["### 区域分布（近 7 天）", ""] + _geo_md(geo)
+        # 当日窗口副本（2026-11-13）：页面热力图「近7天/当日」口径切换用——
+        # 解决"KPI 属地帖 89 vs 热力图迎泽 638"的口径混淆（89=当日，638=7 天累计）
+        geo_today = _geo_build(conn, day, days=1)
+    except Exception as exc:  # noqa: BLE001 —— 区域归因不可用不阻断晚报
+        geo = None
+        geo_today = None
+        print(f"[report] 区域归因不可用: {type(exc).__name__}: {exc}")
+
+    # ---- 4. 央媒看太原（2026-11-06）----
+    # 独立模块：只取 tier=央媒 的官媒直采稿，且必须命中太原属地词。
+    # 央广网/新华网的山西频道是省级页面，绝大多数稿件与太原无关，不能按「官媒条数」充数；
+    # 电头（「新华网太原11月4日电」）已在采集层剥离，这里拿到的是真正的报道对象。
+    lines += ["## 四、央媒看太原", ""]
+    # 口径里列出「配置了的所有央媒源」（不是只列今天有稿的）：读者才知道覆盖范围，
+    # 也避免某家当天没更新就让人以为没接这家（人民网山西更新慢，常隔日才有稿）。
+    _central_names = "、".join(sorted({n for n, t in _src_meta.values() if t == "央媒"})) or "央媒"
+    if central_posts:
+        lines.append(f"> 口径：{_central_names} 的稿件中，标题或正文命中太原属地词的部分"
+                     f"（仅发稿地电头不计）。本期央媒涉晋稿 **{central_fetched}** 条，"
+                     f"其中涉太原 **{len(central_posts)}** 条。")
+        lines += ["", "| 时间 | 媒体 | 标题 |", "|---|---|---|"]
+        for p in central_posts[:15]:
+            _nm, _tier = _src_meta.get(p["source_id"] or "", (p["nickname"] or "", ""))
+            _media = _nm or p["nickname"] or "央媒"
+            # 央媒常转载市媒稿：nickname 与源名不是同一家才注明转载来源
+            if p["nickname"] and p["nickname"] != _nm and not _same_outlet(p["nickname"], _nm):
+                _media += f"（转{p['nickname']}）"
+            _title = _esc((p["content"] or "").split("\n")[0])[:60]
+            _url = p["url"] or ""
+            _cell = f"[{_title}]({_url})" if _url else _title
+            lines.append(f"| {(p['published_at'] or '')[5:16]} | {_esc(_media)} | {_cell} |")
+        if len(central_posts) > 15:
+            lines.append(f"| … | | 另有 {len(central_posts) - 15} 条未展示 |")
+        lines.append("")
+    else:
+        lines += [f"> 口径：{_central_names} 的稿件中，标题或正文命中太原属地词的部分"
+                  f"（仅发稿地电头不计）。本期央媒涉晋稿 **{central_fetched}** 条，"
+                  f"**无涉太原稿件**。", ""]
 
     # ---- 5. 网友观点与风险研判（LLM 汇总）----
     lines += ["## 五、网友观点与风险研判", ""]
+    if not gate_ok:
+        lines += [f"> 🔴 分析覆盖率仅 {cov:.0%}（{total_a}/{len(ty_posts)}），下段研判基于"
+                  f"不完整样本，不构成当期风险结论。", ""]
     insight = _llm_insight(conn, ty_posts, analyzed, day)
     lines += [insight, ""]
 
     lines += [f"---\n*由 ai-sentiment 流水线生成 · {now.strftime('%Y-%m-%d %H:%M')}*"]
+    if hit_rate is not None:
+        lines += ["", f"*口径说明：定向命中率 {hit_rate:.0%} = 本地定向词采集内、正文命中属地词的比例"
+                      f"（本地定向词 = 太原/并州/区县名/专属地标，正文必含本地名）。媒体账号词、"
+                      f"需伴随地标词、通用主题词三桶的属地率天然偏低且随当日词表波动，"
+                      f"只报条数、不计入比率——混算会让属地率在 6%~76% 之间跳动，无法跨日比较。*"]
+
+    # ---- 结构化载荷（Web 页面用；与上面 markdown 同源同口径）----
+    # ---- 附：补采回补明细（2026-11-06）----
+    if late_ty:
+        lines += ["", "## 附：补采回补明细（上期晚报生成后入库，发布时间早于本期窗口）", "",
+                  "| 发布时间 | 平台 | 热度 | 摘要 | 链接 |", "|---|---|---|---|---|"]
+        for p in sorted(late_ty, key=_heat, reverse=True)[:20]:
+            _summ = re.sub(r"\s+", " ", (p["content"] or "")).strip()[:60]
+            _url = p["url"] or ""
+            lines.append(f"| {str(p['published_at'])[:16]} "
+                         f"| {PLATFORM_NAME.get(p['platform'], p['platform'])} "
+                         f"| {_heat(p)} | {_summ} | "
+                         + (f"[打开]({_url})" if _url else "-") + " |")
+
+    # 记录本期生成时刻（供下期「补采回补」判定，2026-11-06）
+    try:
+        conn.execute("INSERT OR REPLACE INTO state(key, value)"
+                     " VALUES('report_last_generated', ?)",
+                     (now.strftime("%Y-%m-%d %H:%M:%S"),))
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass
+
+    if payload_out is not None:
+        # 页面载荷给足评论：md 阶段只给前 5 个事件配了 3 条 _cms（版面考虑），
+        # 这里统一按 EVENT_CMS_WEB_LIMIT 重取——markdown 已渲染完，不受影响。
+        for e in warn_evs[:10]:
+            e["_cms"] = _event_comments(conn, e, limit=EVENT_CMS_WEB_LIMIT)
+        for e in watch_evs[:10]:
+            e["_cms"] = _event_comments(conn, e, limit=EVENT_CMS_WEB_LIMIT)
+        for e in hot_items[:TOP_N]:
+            e["_cms"] = _event_comments(conn, e, limit=EVENT_CMS_WEB_LIMIT)
+        payload_out.clear()
+        payload_out.update({
+            "date": day,
+            "generated_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+            "window": {"start": ws, "end": we, "full_day": full_day},
+            "analysis_gate": {
+                "ok": gate_ok,
+                "coverage": round(cov, 3),
+                "analyzed": total_a,
+                "local_posts": len(ty_posts),
+                "min_cover": ANALYSIS_MIN_COVER,
+            },
+            "events_source": evs_src,
+            "overview": {
+                "posts": len(posts),
+                "local_posts": len(ty_posts),
+                "non_local_posts": non_ty,
+                "comments": comments_n,
+            # 负面帖评论（2026-11-16）：负面情感属地帖的评论行数，KPI「负面帖评论」口径
+            "neg_comments": neg_comments_n,
+                "comments_sentiment": cm_dist,
+                "comments_judged": cm_judged,
+                # P2-2 评论抽样：分档给页面，页面按随机档优先呈现（尾部情绪更接近真实）。
+                "comment_sample": {
+                    "total": cm_sample["total"],
+                    "judged": cm_sample["judged"],
+                    "cover": round(cm_sample["cover"], 3),
+                    "by_kind": cm_sample["by_kind"],
+                    "hot_neg": None if cm_sample["hot_neg"] is None
+                    else round(cm_sample["hot_neg"], 3),
+                    "rand_neg": None if cm_sample["rand_neg"] is None
+                    else round(cm_sample["rand_neg"], 3),
+                    "gap_pp": cm_sample["gap_pp"],
+                    "asks": [{"text": a, "n": n} for a, n in cm_sample["asks"]],
+                },
+                "analyzed": total_a,
+                "platforms": {PLATFORM_NAME.get(k, k): v for k, v in by_pf.items()},
+                "sentiment": dist,
+                "disabled_platforms": [PLATFORM_NAME.get(p, p) for p in _off],
+                # 采集渠道分桶（2026-10-27）：页面「属地帖」KPI 副注用定向命中率，
+                # 不再用「占采集 X%」（后者随当日词表在 6%~76% 跳动，读不出趋势）。
+                "channels": {c: {"posts": ch_stats[c]["posts"], "local": ch_stats[c]["local"]}
+                             for c in (CHANNEL_LOCAL, CHANNEL_MEDIA,
+                                       CHANNEL_PAIRED, CHANNEL_GENERIC)},
+                "local_hit_rate": None if hit_rate is None else round(hit_rate, 3),
+            },
+            # 官媒/自媒体分计 + 央媒看太原（2026-11-06）：页面/其它模块可直接取用，
+            # 与 markdown 同源同口径，不存在两套算法。
+            "official_media": {
+                "site_posts": len(site_posts),
+                "local_posts": len(site_local),
+                "self_media_local": self_local_n,
+                "by_tier": tier_counts,
+                "central_fetched": central_fetched,
+                "central": [{
+                    "source": _src_meta.get(p["source_id"] or "", ("", ""))[0]
+                    or p["nickname"] or "",
+                    "media": p["nickname"] or "",
+                    # 后端先判好是否转载：页面不再自己比字符串（别名会误判）
+                    "reprint": bool(p["nickname"]) and not _same_outlet(
+                        p["nickname"], _src_meta.get(p["source_id"] or "", ("", ""))[0]),
+                    "published_at": p["published_at"],
+                    "title": (p["content"] or "").split("\n")[0],
+                    "url": p["url"] or "",
+                } for p in central_posts],
+            },
+            # 同城热搜独立板块已移除（2026-11-16）：页面不再渲染榜单对照，
+            # hotboard 载荷停发；热搜话题→事件并入与热榜加权逻辑不受影响。
+            "negative": {
+                "count": len(warn_evs),
+                "multi": n_multi,
+                "topic": n_topic,
+                "single": len(warn_evs) - n_multi - n_topic,
+                "low_heat_hidden": neg_low_n,
+                # 风险分级计数（2026-10-28 大屏预警带）：对全部 warn_evs 计数，
+                # 不受 items[:10] 截断影响——预警带写「高风险 X 起」必须数全量。
+                "risk_high": sum(1 for e in warn_evs
+                                 if str(e.get("risk") or "").startswith("高")),
+                "risk_mid": sum(1 for e in warn_evs
+                                if str(e.get("risk") or "").startswith("中")),
+                "items": [_ev_json(e) for e in warn_evs[:10]],
+            },
+            "watch": {
+                "count": len(watch_evs),
+                "items": [_ev_json(e) for e in watch_evs[:10]],
+            },
+            "hot": {
+                "count": len(hot_items),
+                "multi": len(llm_evs),
+                "topic": len(topic_evs),
+                "single": len(singles_all),
+                "single_quota": SINGLE_QUOTA,
+                "items": [_ev_json(e) for e in hot_items[:TOP_N]],
+            },
+            # 事件延续追踪（2026-10-27）：近 7 天出现过、本期无新帖、尚未平息的事件。
+            "tracking": [{
+                "eid": v["eid"],
+                "name": v["name"],
+                "first_day": v["first_day"],
+                "day_index": v["day_index"],
+                "cum_posts": v["cum_posts"],
+                "cum_heat": v["cum_heat"],
+                "last_active": v["last_active"],
+                "gap_days": (datetime.fromisoformat(day).date()
+                             - datetime.fromisoformat(v["last_active"]).date()).days,
+                "recent": v.get("recent") or [],
+                "rep": ({"platform": PLATFORM_NAME.get(v["rep"]["platform"], v["rep"]["platform"]),
+                         "url": v["rep"]["url"] or "",
+                         "published_at": str(v["rep"]["published_at"] or "")}
+                        if v.get("rep") else None),
+                # 事件级评论聚合分析（2026-11-16）：追踪中的事件也挂，页面追踪弹层可见
+                "cm_analysis": _CM_ANALYSIS.get(str(v.get("eid") or "")) or None,
+            } for v in track_items],
+            "insight": insight,
+            # 词云（2026-10-28）：文档频率口径，属地帖，三桶
+            "wordcloud": wc,
+            # 区域归因（2026-10-28）：滚动 7 天，10 区县，页面热力图用
+            "geo": geo,
+            # 区域归因当日窗口（2026-11-13）：热力图「近7天/当日」口径切换
+            "geo_today": geo_today,
+            # 下钻明细（2026-11-13）：词/区县/话题→帖，export_web 单独落分片
+            "drill": _build_drill(conn, day, wc, geo, in_scope,
+                                  neg_extra=list(neg_pids_ov)),
+        })
     return "\n".join(lines)
 
 
@@ -331,7 +2056,10 @@ def _llm_insight(conn, posts, analyzed: dict, day: str) -> str:
         return f"（LLM 模块不可用: {e}）"
 
     # 取样：负面帖全部 + 热帖前 10，评论各取前 3
-    focus = [p for p in posts if analyzed.get(p["id"], {}).get("sentiment") == "neg"]
+    # （2026-08-31：非太原本地事件的负面帖不参与本地风险研判取样，防全国灾害稿带偏）
+    focus = [p for p in posts
+             if analyzed.get(p["id"], {}).get("sentiment") == "neg"
+             and not _post_nonlocal(analyzed.get(p["id"]))]
     focus += [p for p in sorted(posts, key=_heat, reverse=True)[:10] if p not in focus]
     focus = focus[:15]
     if not focus:
@@ -347,7 +2075,7 @@ def _llm_insight(conn, posts, analyzed: dict, day: str) -> str:
             f"情感{a['sentiment'] if a else '未分析'}，热度{_heat(p)})：{(p['content'] or '')[:150]}\n"
             + "\n".join(f"  - {c['content'][:80]}" for c in cms))
     prompt = (
-        "你是太原市委网信办的舆情研判助手。以下是统计窗口内（前一日 00:00 至现在发布）的"
+        "你是太原市委网信办的舆情研判助手。以下是统计窗口内（当日 00:00 至统计截止时刻发布）的"
         "社媒帖子与热门评论样本，主题围绕太原（民生/经济/政务突发/城市形象）。请用 Markdown 输出：\n"
         "1. **观点聚类**：3~6 个代表性网友观点（每条一句话）；\n"
         "2. **风险研判**：是否存在需要关注的负面舆情、可能的发酵方向；\n"
@@ -366,15 +2094,29 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--date", default=date.today().isoformat())
     ap.add_argument("--no-send", action="store_true")
+    ap.add_argument("--no-web", action="store_true",
+                    help="不更新 Web 页面数据（web/data/reports.js）")
     args = ap.parse_args()
 
     conn = get_conn()
-    md = build_report(conn, args.date)
+    payload: dict = {}
+    md = build_report(conn, args.date,
+                      payload_out=None if args.no_web else payload)
     REPORT_DIR.mkdir(exist_ok=True)
     out = REPORT_DIR / f"{args.date}-舆情晚报.md"
     out.write_text(md, encoding="utf-8")
     print(f"[report] 已生成 {out}")
     log_run(conn, "report", str(out))
+
+    # 页面数据：与上面的 markdown 同一次计算，不重复调模型
+    if payload:
+        try:
+            from export_web import save_day
+            store = save_day(payload)
+            print(f"[report] 页面数据已更新：web/data/reports.js（{len(store['days'])} 期）")
+            log_run(conn, "web", f"day={args.date} exports={len(store['days'])}")
+        except Exception as exc:  # noqa: BLE001 —— 页面失败不许影响晚报推送
+            print(f"[report] 页面数据更新失败（晚报不受影响）: {type(exc).__name__}: {exc}")
 
     if not args.no_send:
         import notify

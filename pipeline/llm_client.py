@@ -3,7 +3,7 @@
 注意：本模块不参与 pipeline 自动运行（无任何运行路径 import 它），仅供 agent
 在会话中按需调用；流水线实际推理走 llm.py。移动/删除前请先确认无引用。
 
-对 agent 提供 `smart_chat(messages)`，屏蔽本地 vLLM 的上下文限制：
+对 agent 提供 `smart_chat(messages)`，屏蔽本地 LLM 服务的上下文限制：
 - 自动估算输入 token；
 - 超过 100K 自动压缩上下文（摘要老消息 / 截断超长单条 / 丢弃旧历史）；
 - 单条任务超过限制时自动 map-reduce；
@@ -22,8 +22,8 @@ from typing import Callable, Iterable
 # 复用底层 raw chat（自动唤醒 vLLM）
 from llm import chat as _raw_chat, ensure_vllm
 
-# 本地模型上下文参数（与 vLLM 服务 --max-model-len 65536 对齐，实测 64K 非 128K）
-MAX_SEQ_LEN = 65_536         # 模型最大序列长度（vllm.service --max-model-len 65536）
+# 本地模型上下文参数（与服务 n_ctx 65536 对齐，实测 64K 非 128K）
+MAX_SEQ_LEN = 65_536         # 模型最大序列长度（服务 n_ctx 65536）
 OUTPUT_RESERVE = 8_192         # 预留给输出的 buffer（含开销）
 MAX_INPUT_TOKENS = 50_000      # 工具端硬上限，超过即压缩（留足输出余量）
 MAX_OUTPUT_TOKENS = 8_000      # 单条最大输出

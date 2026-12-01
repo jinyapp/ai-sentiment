@@ -103,6 +103,15 @@ class WeiboClient(ProxyRefreshMixin):
                     f"(这里还没有内容), return empty data"
                 )
                 return {"cards": []}
+            if "还没有人评论" in msg:
+                # 零评论帖 hotflow 正常空态（ok:0 msg=还没有人评论哦~快来抢沙发！）
+                # ——非风控。不短路则每帖被 tenacity 重试 5 次×3~5s，2026-09-02 实测
+                # 属全量批 6h 跑不完的主因之一（全库评论多为零评论长尾帖）。
+                # 返回 max_id=0 使 get_note_all_comments 正常判尾退出。
+                utils.logger.info(
+                    f"[WeiboClient.request] zero-comment post for {url}, return empty comments"
+                )
+                return {"data": [], "max_id": 0, "max_id_type": 0}
             utils.logger.error(f"[WeiboClient.request] request {method}:{url} err, res:{data}")
             raise DataFetchError(msg)
         elif ok_code != 1:  # unknown error

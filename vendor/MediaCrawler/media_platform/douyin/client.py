@@ -20,6 +20,8 @@
 import asyncio
 import copy
 import json
+import re
+import time
 import urllib.parse
 from typing import TYPE_CHECKING, Any, Callable, Dict, Union, Optional
 
@@ -65,8 +67,67 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
         ]
         self.playwright_page = playwright_page
         self.cookie_dict = cookie_dict
+        # 真实设备指纹缓存（2026-11-16）：原代码把 Mac/8核/2560x1440 硬编码进请求参数，
+        # 而实际浏览器是 Windows/24核/1920x1080，Argus 交叉校验 UA 与参数即拒。
+        self._fp_cache: Optional[Dict[str, Any]] = None
         # Initialize proxy pool (from ProxyRefreshMixin)
         self.init_proxy_pool(proxy_ip_pool)
+
+    async def _device(self) -> Dict[str, Any]:
+        """读真实浏览器的设备指纹与 localStorage（首次调用缓存，避免每请求 evaluate）。
+
+        抖音 web 端把指纹同时写进 **UA（请求头）** 和 **query 参数**，两边不一致会被
+        ArgusSecurityPlugin 判为脚本。故一律以页面实际值为准，不再硬编码。
+        """
+        if self._fp_cache is not None:
+            return self._fp_cache
+        raw: Dict[str, Any] = {}
+        try:
+            raw = await self.playwright_page.evaluate(  # type: ignore
+                """() => ({
+                    ua: navigator.userAgent,
+                    platform: navigator.platform || '',
+                    cores: navigator.hardwareConcurrency || 8,
+                    mem: navigator.deviceMemory || 8,
+                    sw: screen.width, sh: screen.height,
+                    ls: Object.fromEntries(Object.entries(window.localStorage)),
+                })"""
+            ) or {}
+        except Exception:
+            raw = {}
+        ua = str(raw.get("ua") or self.headers.get("User-Agent") or "")
+        m = re.search(r"Chrome/(\d+)", ua)
+        chrome_major = m.group(1) if m else "125"
+        is_win = "Windows" in ua
+        win_ver = re.search(r"Windows NT (\d+\.\d+)", ua)
+        os_name = "Windows" if is_win else ("Mac OS" if "Mac OS" in ua else "Linux")
+        os_version = (
+            win_ver.group(1).split(".")[0] if (is_win and win_ver)
+            else ("10.15.7" if os_name == "Mac OS" else "6.5.0")
+        )
+        # uifid / verifyFp 来自 cookie（真实请求把它们作为 query 参数带上）
+        uifid = (self.cookie_dict or {}).get("UIFID") or (self.cookie_dict or {}).get("UIFID_TT") or ""
+        verify_fp = (self.cookie_dict or {}).get("s_v_web_id") or ""
+        if not uifid:
+            for k, v in (raw.get("ls") or {}).items():
+                if "uifid" in k.lower() and isinstance(v, str) and len(v) > 32:
+                    uifid = v
+                    break
+        self._fp_cache = {
+            "ua": ua,
+            "platform": str(raw.get("platform") or ("Win32" if is_win else "MacIntel")),
+            "cores": raw.get("cores") or 8,
+            "mem": raw.get("mem") or 8,
+            "sw": raw.get("sw") or 1920,
+            "sh": raw.get("sh") or 1080,
+            "chrome_major": chrome_major,
+            "os_name": os_name,
+            "os_version": os_version,
+            "uifid": uifid,
+            "verify_fp": verify_fp,
+            "local_storage": raw.get("ls") or {},
+        }
+        return self._fp_cache
 
     async def __process_req_params(
         self,
@@ -79,36 +140,56 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
         if not params:
             return
         headers = headers or self.headers
-        local_storage: Dict = await self.playwright_page.evaluate("() => window.localStorage")  # type: ignore
+        dev = await self._device()
+        local_storage: Dict = dev.get("local_storage") or {}
         common_params = {
             "device_platform": "webapp",
             "aid": "6383",
             "channel": "channel_pc_web",
-            "version_code": "190600",
-            "version_name": "19.6.0",
+            # 版本号对齐真实页面（2026-11-16 抓包：190500 / 19.5.0）
+            "version_code": "190500",
+            "version_name": "19.5.0",
             "update_version_code": "170400",
             "pc_client_type": "1",
             "cookie_enabled": "true",
             "browser_language": "zh-CN",
-            "browser_platform": "MacIntel",
+            # ---- 以下 8 项一律取真实浏览器值（原为 Mac/8核/2560x1440 硬编码）----
+            "browser_platform": dev["platform"],
             "browser_name": "Chrome",
-            "browser_version": "125.0.0.0",
+            "browser_version": f"{dev['chrome_major']}.0.0.0",
             "browser_online": "true",
             "engine_name": "Blink",
-            "os_name": "Mac OS",
-            "os_version": "10.15.7",
-            "cpu_core_num": "8",
-            "device_memory": "8",
-            "engine_version": "109.0",
+            "os_name": dev["os_name"],
+            "os_version": dev["os_version"],
+            "cpu_core_num": str(dev["cores"]),
+            "device_memory": str(dev["mem"]),
+            "engine_version": f"{dev['chrome_major']}.0.0.0",
             "platform": "PC",
-            "screen_width": "2560",
-            "screen_height": "1440",
-            'effective_type': '4g',
+            "screen_width": str(dev["sw"]),
+            "screen_height": str(dev["sh"]),
+            "pc_libra_divert": dev["os_name"],
+            "effective_type": "4g",
+            "downlink": "10",
             "round_trip_time": "50",
+            "support_dash": "1",
+            "support_h265": "1",
             "webid": get_web_id(),
             "msToken": local_storage.get("xmst"),
         }
+        # uifid / verifyFp：真实请求必带，缺失即 Argus 「Uifid Not Found」（2026-11-16 抓包确认）
+        if dev.get("uifid"):
+            common_params["uifid"] = dev["uifid"]
+        if dev.get("verify_fp"):
+            common_params["fp"] = dev["verify_fp"]
+            common_params["verifyFp"] = dev["verify_fp"]
         params.update(common_params)
+        # 页面独有但必带的业务字段（2026-11-16 抓包）
+        params["timestamp"] = str(int(time.time()))
+        if "/aweme/detail/" in uri:
+            params["origin_type"] = "video_page"
+            params["request_source"] = "600"
+        elif "/comment/list" in uri:
+            params["request_source"] = "600"
         query_string = urllib.parse.urlencode(params)
 
         # 20240927 a-bogus update (JS version)

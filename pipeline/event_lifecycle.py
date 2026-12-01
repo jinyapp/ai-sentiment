@@ -1,0 +1,794 @@
+# -*- coding: utf-8 -*-
+"""事件生命周期：把「每次报告临时聚类出来的一堆名字」变成「有稳定 id、跨天延续的事件」。
+
+## 为什么要这个模块（2026-10-27）
+
+旧口径下 `events.py` 每跑一次，都在当期窗口的帖子上重新做一次 LLM 聚类，事件名由模型
+临时起，产物 `events.json` 每次整文件覆盖。于是：
+
+- 同一件真实事件每天换一个名字出现，读者看到的是「每天都是新热点」；
+- 事件当天没有新帖就整条消失（晋祠银杏 10-25 只有 4 帖 → 10-25 晚报里彻底不见，
+  10-26 又冒出来，且换了名字）；
+- 报告无法回答「前天那件事今天怎么样了」——而这是舆情研判最常问的问题。
+
+本模块补的正是这一层：**事件是跨天存在的对象**，归组只是给它添成员。
+
+## 归属判定（三级，从强到弱）
+
+1. **帖子重叠**：本期事件的成员帖里有帖子已挂在某个已有事件下 → 直接认定同一事件。
+   覆盖「同一天重跑归组」「跨期重复收录」两种幂等场景，最强证据。
+2. **名称相似**：事件名归一化后做字符二元组 Jaccard + difflib 相似度，取最高且过阈值者。
+   覆盖「同一事件换了措辞但保留了关键实体」（如「晋祠银杏观赏」/「晋祠连理银杏观赏热潮」）。
+3. **LLM 语义判定**：剩下的候选（新事件 vs 近 7 天未结事件）一次性交给本地模型判断
+   「是不是同一件真实的事」。覆盖名称毫无字符交集的场景（如「#太原发布特色赏秋点位#」
+   与「晋祠连理银杏观赏热潮」）。一次小调用，输入只有事件名 + 摘要首句，几十行文本。
+
+三级都判不上的，才作为新事件入库。**宁可不合并，也不错合并**：错合并会把两件不相干的
+事拼成一条，热度虚高且无法拆分；漏合并只是多一条记录，下一天还有机会靠帖子/名称捞回来。
+
+## 状态机
+
+- `active`  当日有新帖 → 本期热点，进 TOP 榜
+- `cooling` 当日无新帖但近 COOL_DAYS 天内有 → 仍在延续，进「事件延续追踪」
+- `closed`  超过 COOL_DAYS 天无新帖 → 已平息，不再出现在报告里
+  再次出现新帖时自动回到 active（由 refresh 重算，不特殊处理 revived）
+
+## 用法
+
+    from event_lifecycle import attach_day
+    attach_day(conn, "2026-10-27", events, posts_by_id)   # events 就地补 eid/first_day/days
+
+作为脚本回填历史（逐日跑，依赖 events.json 或直接传 --from-json）：
+
+    python pipeline/event_lifecycle.py --rebuild      # 从 event_posts 重算全部聚合与状态
+    python pipeline/event_lifecycle.py --show 2026-10-27
+"""
+from __future__ import annotations
+
+import argparse
+import difflib
+import json
+import re
+import sqlite3
+import sys
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gbk_guard  # noqa: F401  (计划任务 GBK 控制台守卫)
+
+ROOT = Path(__file__).resolve().parent.parent
+DB_PATH = ROOT / "data" / "sentiment.db"
+
+COOL_DAYS = 3        # 超过 N 天无新帖判 closed（不进报告）
+LOOKBACK_DAYS = 7    # 只与近 N 天有过动静的事件比对（更老的靠 LLM 也难判，且易错合并）
+NAME_MATCH = 0.55    # 名称相似度直接匹配阈值（0~1）
+LLM_MAX_NEW = 25     # LLM 判定时每侧最多送多少条（控 token）
+LLM_MAX_CAND = 30
+
+
+# --------------------------------------------------------------------------- 基础工具
+
+def _heat(p) -> int:
+    """互动热度（与 report._heat / crawl_common.heat_of 同口径）。"""
+    try:
+        return int(p["liked_count"] or 0) + int(p["comment_count"] or 0) + int(p["share_count"] or 0)
+    except (KeyError, TypeError, IndexError):
+        return 0
+
+
+def _day_of(ts: str | None, fallback: str) -> str:
+    """时间戳 → YYYY-MM-DD（DB 里 ISO 带 T 与空格两种格式都有，统一前 10 位）。"""
+    s = str(ts or "").strip()
+    return s[:10] if len(s) >= 10 and s[4] == "-" else fallback
+
+
+def _norm(s: str) -> str:
+    """事件名归一化：去 #、话题符号、标点、空白，只留文字与数字。"""
+    s = str(s or "")
+    s = re.sub(r"[#＃【】\[\]（）()「」《》<>·,，。！!？?：:、/\\|~—\-_*\"'“”‘’]", "", s)
+    return re.sub(r"\s+", "", s)
+
+
+def _bigrams(s: str) -> set[str]:
+    s = _norm(s)
+    return {s[i:i + 2] for i in range(len(s) - 1)} if len(s) > 1 else ({s} if s else set())
+
+
+def name_sim(a: str, b: str) -> float:
+    """名称相似度：字符二元组 Jaccard 与 difflib 相似度取均值（短中文串上更稳）。"""
+    na, nb = _norm(a), _norm(b)
+    if not na or not nb:
+        return 0.0
+    if na in nb or nb in na:      # 一方是另一方的子串（「晋祠银杏」⊂「晋祠银杏观赏热潮」）
+        return 0.85
+    ba, bb = _bigrams(na), _bigrams(nb)
+    jac = len(ba & bb) / max(len(ba | bb), 1)
+    return round((jac + difflib.SequenceMatcher(None, na, nb).ratio()) / 2, 4)
+
+
+def _keywords(ev: dict) -> list[str]:
+    """事件主题词（弱用途：给 LLM 判定时补一点上下文，不参与匹配打分）。"""
+    text = f"{ev.get('name', '')} {ev.get('summary', '')}"
+    seen, out = set(), []
+    for w in re.findall(r"[\u4e00-\u9fff]{2,6}", text):
+        if w in seen:
+            continue
+        seen.add(w)
+        out.append(w)
+        if len(out) >= 12:
+            break
+    return out
+
+
+# --------------------------------------------------------------------------- 读候选
+
+def candidates(conn: sqlite3.Connection, day: str) -> list[dict]:
+    """近 LOOKBACK_DAYS 天有过成员帖、尚未 closed、且在该日之前已出现的事件。
+
+    `first_day <= day` 这条不能少：按日回填时若库里已有更晚日期的事件，往前回填会
+    把它们当成候选，把 10-26 才发生的事挂到 10-24 上（时间倒流）。
+    """
+    since = (date.fromisoformat(day) - timedelta(days=LOOKBACK_DAYS)).isoformat()
+    rows = conn.execute(
+        """SELECT id, name, summary, first_day, last_day, active_days, status
+             FROM events
+            WHERE last_day >= ? AND first_day <= ?
+            ORDER BY last_day DESC, id DESC""",
+        (since, day[:10])).fetchall()
+    return [dict(r) for r in rows]
+
+
+# --------------------------------------------------------------------------- 三级匹配
+
+def _match_by_posts(conn: sqlite3.Connection, post_ids: list[str],
+                    cand_ids: set[int]) -> int | None:
+    """帖子重叠：成员帖已挂在某事件下 → 同一事件（取重叠最多者）。"""
+    ids = [p for p in post_ids if p]
+    if not ids:
+        return None
+    qm = ",".join("?" * len(ids))
+    rows = conn.execute(
+        f"""SELECT event_id, COUNT(*) c FROM event_posts
+             WHERE post_id IN ({qm}) GROUP BY event_id ORDER BY c DESC LIMIT 1""",
+        ids).fetchall()
+    for r in rows:
+        if not cand_ids or r["event_id"] in cand_ids:
+            return int(r["event_id"])
+    return None
+
+
+def _match_by_name(name: str, cands: list[dict]) -> int | None:
+    best, best_sim = None, 0.0
+    for c in cands:
+        s = name_sim(name, c["name"])
+        if s > best_sim:
+            best, best_sim = int(c["id"]), s
+    return best if best_sim >= NAME_MATCH else None
+
+
+def _llm_judge(new_events: list[dict], cands: list[dict]) -> dict[int, int]:
+    """LLM 语义判定：{新事件序号(0起): 已有事件 id}。
+
+    只判「是不是同一件真实的事」，不做任何数值推断。解析失败/模型不可用 → 返回 {}，
+    调用方全部按新事件处理（宁可多一条记录，也不错合并）。
+
+    分批（2026-10-27 实测教训）：15 条新事件 × 21 个候选一次性送模型、max_tokens=800，
+    模型会先写解释再输出、JSON 被截断 → 解析失败 → 静默返回 {}，于是全部当成新事件
+    （现象：晋祠银杏 10-24 与 10-26 各占一行，等于没连上）。改为 8 条/批、1200 token，
+    并打印每批命中数，让「判定没生效」可见而不是静默。
+    """
+    if not new_events or not cands:
+        return {}
+    try:
+        from llm import chat
+    except Exception:
+        return {}
+    olds = "\n".join(
+        f"O{i}. {c['name']}（{c['summary'][:60] if c.get('summary') else '无摘要'}；"
+        f"首现 {c['first_day']}）"
+        for i, c in enumerate(cands[:LLM_MAX_CAND], 1))
+    sys_p = (
+        "你是太原舆情分析师的助手。下面是【旧清单】系统已登记、仍在延续的舆情事件，"
+        "和【新清单】今天从帖子中新归组出来的事件。\n"
+        "请判断新清单里每一条，是否就是旧清单里的某一条（同一件真实发生的事，"
+        "只是标题措辞或报道角度不同）。注意：\n"
+        "1) 指向同一个人物/同一地点/同一事件主体才算同一条；\n"
+        "2) 同一大类但不同具体事件（两起不同的火灾、两场不同的演唱会）不算同一条；\n"
+        "3) 拿不准就不配对。\n"
+        '只输出 JSON，不要任何解释文字：{"pairs":[{"new":1,"old":3}]}；'
+        '没有配对就输出 {"pairs":[]}。'
+    )
+    out: dict[int, int] = {}
+    BATCH = 8
+    for off in range(0, len(new_events), BATCH):
+        batch = new_events[off:off + BATCH]
+        news = "\n".join(
+            f"N{i}. {e.get('name', '')}（{(e.get('summary') or '无摘要')[:60]}）"
+            for i, e in enumerate(batch, 1))
+        try:
+            text = chat([{"role": "system", "content": sys_p},
+                         {"role": "user", "content": f"【旧清单】\n{olds}\n\n【新清单】\n{news}"}],
+                        temperature=0.0, max_tokens=1200)
+        except Exception as exc:  # noqa: BLE001 —— 判定不可用不阻断入库
+            print(f"[lifecycle] LLM 判定不可用，按新事件处理: {exc}")
+            continue
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", str(text).strip())
+        try:
+            data = json.loads(text[text.find("{"):text.rfind("}") + 1])
+        except Exception:
+            print(f"[lifecycle] LLM 判定输出无法解析（{len(batch)} 条按新的处理）: "
+                  f"{str(text)[:100]}")
+            continue
+        hits = 0
+        for pr in (data.get("pairs") or []):
+            if not isinstance(pr, dict):
+                continue
+            try:
+                ni, oi = int(pr.get("new")), int(pr.get("old"))
+            except (TypeError, ValueError):
+                continue
+            if 1 <= ni <= len(batch) and 1 <= oi <= len(cands):
+                out.setdefault(off + ni - 1, int(cands[oi - 1]["id"]))
+                hits += 1
+        print(f"[lifecycle] LLM 判定 批次{off // BATCH + 1}: {len(batch)} 条 → 命中 {hits}")
+    return out
+
+
+# --------------------------------------------------------------------------- 落库
+
+def _member_rows(conn: sqlite3.Connection, post_ids: list[str]) -> list[sqlite3.Row]:
+    ids = [p for p in post_ids if p]
+    if not ids:
+        return []
+    qm = ",".join("?" * len(ids))
+    return conn.execute(
+        f"""SELECT id, platform, published_at, liked_count, comment_count, share_count
+              FROM posts WHERE id IN ({qm})""", ids).fetchall()
+
+
+def _recompute(conn: sqlite3.Connection, eid: int, run_day: str,
+               ev: dict | None = None) -> None:
+    """按 event_posts 重算某事件的聚合字段与状态，并重建它的 event_days 快照。"""
+    rows = conn.execute(
+        """SELECT ep.day d, p.published_at, p.liked_count, p.comment_count, p.share_count
+             FROM event_posts ep JOIN posts p ON p.id = ep.post_id
+            WHERE ep.event_id = ?""", (eid,)).fetchall()
+    if not rows:
+        return
+    by_day: dict[str, dict] = {}
+    for r in rows:
+        d = r["d"] or _day_of(r["published_at"], run_day)
+        slot = by_day.setdefault(d, {"n": 0, "heat": 0})
+        slot["n"] += 1
+        slot["heat"] += _heat(r)
+    days = sorted(by_day)
+    first_day, last_day = days[0], days[-1]
+    posts_total = sum(v["n"] for v in by_day.values())
+    heat_total = sum(v["heat"] for v in by_day.values())
+    heat_peak = max(v["heat"] for v in by_day.values())
+    pub = sorted(str(r["published_at"] or "") for r in rows if r["published_at"])
+    first_seen = pub[0] if pub else f"{first_day} 00:00:00"
+    last_seen = pub[-1] if pub else f"{last_day} 00:00:00"
+    gap = (date.fromisoformat(run_day) - date.fromisoformat(last_day)).days
+    status = "active" if last_day >= run_day else ("cooling" if gap <= COOL_DAYS else "closed")
+
+    # 新证据补强（2026-11-10 加 ≥2 帖护栏）：单帖事件不覆盖既有事件的表述——
+    # 实测「忧患意识真的能救命」这类 1 帖事件被台账匹配到大事件后，把 name_latest
+    # 改成了自己的标题，报告「本期表述」变成一句无关的口水话。
+    if ev and len(ev.get("post_ids") or []) >= 2:
+        conn.execute(
+            """UPDATE events
+                  SET name_latest=?, sentiment=COALESCE(NULLIF(?,''), sentiment),
+                      risk=COALESCE(NULLIF(?,''), risk),
+                      summary=CASE WHEN LENGTH(COALESCE(?,'')) > LENGTH(COALESCE(summary,''))
+                                   THEN ? ELSE summary END,
+                      suggestion=COALESCE(NULLIF(?,''), suggestion),
+                      platforms=COALESCE(?, platforms)
+                WHERE id=?""",
+            (str(ev.get("name") or "")[:30], str(ev.get("sentiment") or ""),
+             str(ev.get("risk") or ""), str(ev.get("summary") or ""),
+             str(ev.get("summary") or ""), str(ev.get("suggestion") or ""),
+             str(ev.get("platforms") or "") or None, eid))
+    # 责任主体（2026-10-27 P2-3）：成员帖 analyses.owner 多数票为准（实证），
+    # LLM 归组时给的事件级 owner 兜底（语义）；都没有时保留旧值不抹掉。
+    orows = conn.execute(
+        """SELECT a.owner o, count(*) n
+             FROM event_posts ep JOIN analyses a ON a.post_id = ep.post_id
+            WHERE ep.event_id = ? AND a.owner IS NOT NULL AND TRIM(a.owner) != ''
+            GROUP BY a.owner ORDER BY n DESC, o LIMIT 3""", (eid,)).fetchall()
+    vote_owner = orows[0]["o"].strip()[:30] if orows else None
+    llm_owner = str((ev or {}).get("owner") or "").strip()[:30] or None
+    owner = vote_owner or llm_owner
+    conn.execute(
+        """UPDATE events
+              SET first_seen=?, last_seen=?, first_day=?, last_day=?, active_days=?,
+                  posts_total=?, heat_total=?, heat_peak=?, status=?, updated_at=?,
+                  owner=COALESCE(?, owner)
+            WHERE id=?""",
+        (first_seen, last_seen, first_day, last_day, len(days), posts_total,
+         heat_total, heat_peak, status, datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+         owner, eid))
+    # 逐日快照：回溯生成历史报告时按 day 取 as-of，不能只看 events 的「当前」状态。
+    # 有成员帖的那一天，该事件当天必然是 active（当天确实有新内容进来）；
+    # 「无新帖的冷却日」不落行，由 as_of() 用 last_active 与 COOL_DAYS 推算 gap。
+    cum_p = cum_h = 0
+    for d in days:
+        cum_p += by_day[d]["n"]
+        cum_h += by_day[d]["heat"]
+        conn.execute(
+            """INSERT INTO event_days(event_id, day, new_posts, cum_posts, day_heat, cum_heat, status)
+               VALUES (?,?,?,?,?,?,?)
+               ON CONFLICT(event_id, day) DO UPDATE SET
+                 new_posts=excluded.new_posts, cum_posts=excluded.cum_posts,
+                 day_heat=excluded.day_heat, cum_heat=excluded.cum_heat,
+                 status=excluded.status""",
+            (eid, d, by_day[d]["n"], cum_p, by_day[d]["heat"], cum_h, "active"))
+    conn.commit()
+
+
+def _insert_event(conn: sqlite3.Connection, day: str, ev: dict,
+                  members: list[sqlite3.Row]) -> int:
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    pub = sorted(str(r["published_at"] or "") for r in members if r["published_at"])
+    days = sorted({_day_of(r["published_at"], day) for r in members})
+    heat = sum(_heat(r) for r in members)
+    platforms = "·".join(sorted({str(r["platform"] or "") for r in members if r["platform"]}))
+    cur = conn.execute(
+        """INSERT INTO events(name, name_latest, sentiment, risk, summary, suggestion,
+                              keywords, platforms, first_seen, last_seen, first_day, last_day,
+                              active_days, posts_total, heat_total, heat_peak, status,
+                              owner, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (str(ev.get("name") or "未命名事件")[:30], str(ev.get("name") or "")[:30],
+         str(ev.get("sentiment") or ""), str(ev.get("risk") or ""),
+         str(ev.get("summary") or ""), str(ev.get("suggestion") or ""),
+         json.dumps(_keywords(ev), ensure_ascii=False), platforms,
+         pub[0] if pub else f"{day} 00:00:00", pub[-1] if pub else f"{day} 00:00:00",
+         days[0], days[-1], len(days), len(members), heat, heat, "active",
+         str(ev.get("owner") or "").strip()[:30] or None, now, now))
+    eid = int(cur.lastrowid)
+    for r in members:
+        conn.execute("INSERT OR IGNORE INTO event_posts(event_id, post_id, day) VALUES (?,?,?)",
+                     (eid, r["id"], _day_of(r["published_at"], day)))
+    conn.commit()
+    return eid
+
+
+def _norm_name(s) -> str:
+    return re.sub(r"\s+", "", str(s or ""))
+
+
+def premerge_batch(events: list[dict]) -> list[dict]:
+    """同批内去重（2026-11-16）：三级匹配只对台账查重，同批两个条目彼此不查——
+    LLM 块产出的事件与单帖/散帖兜底产出的同名事件会双双 `_insert_event`，
+    台账里同一天出现两条「太原降租通知」（206/222）就是这里漏的。
+    规则：成员帖重叠 ≥1（最强证据，与 _match_by_posts 同口径）或归一化名称
+    difflib ≥ 0.92（拦完全/近同名；0.92 不误伤「太原初雪美景/太原初雪将至」≈0.73）
+    → 并入先出现者（保 post_ids 并集、摘要取更长、评论取 max 防共享帖双计）。
+    """
+    out: list[dict] = []
+    for ev in events:
+        target = None
+        name = _norm_name(ev.get("name"))
+        for keep in out:
+            ov = len(set(ev.get("post_ids") or []) & set(keep.get("post_ids") or []))
+            ratio = difflib.SequenceMatcher(
+                None, name, _norm_name(keep.get("name"))).ratio()
+            if ov >= 1 or ratio >= 0.92:
+                target = keep
+                break
+        if target is None:
+            out.append(ev)
+            continue
+        seen = set(target.get("post_ids") or [])
+        for pid in ev.get("post_ids") or []:
+            if pid not in seen:
+                seen.add(pid)
+                target.setdefault("post_ids", []).append(pid)
+        target["post_count"] = len(target.get("post_ids") or [])
+        if len(str(ev.get("summary") or "")) > len(str(target.get("summary") or "")):
+            target["summary"] = ev.get("summary")
+        target["total_comments"] = max(
+            int(target.get("total_comments") or 0), int(ev.get("total_comments") or 0))
+        if str(ev.get("risk") or "") in ("高",) and target.get("risk") != "高":
+            target["risk"] = ev.get("risk")
+    return out
+
+
+def attach_day(conn: sqlite3.Connection, day: str, events: list[dict],
+               posts_by_id: dict, use_llm: bool = True) -> list[dict]:
+    """把某日 LLM 归组结果归属到事件台账（就地给每个事件补生命周期字段）。
+
+    events: [{name, post_ids, sentiment, risk, summary, suggestion, ...}]
+    返回同一个 list；每项新增：
+      eid / first_day / day_index（第几天）/ status / life_status / cum_posts / cum_heat / is_new
+    """
+    if not events:
+        return events
+    events = premerge_batch(events)
+    day = day[:10]
+    cands = candidates(conn, day)
+    cand_ids = {int(c["id"]) for c in cands}
+
+    assigned: dict[int, int] = {}      # events 下标 → eid
+    for i, ev in enumerate(events):
+        eid = _match_by_posts(conn, [str(p) for p in ev.get("post_ids", [])], cand_ids)
+        if eid:
+            assigned[i] = eid
+    # 名称相似（跳过已匹配的和已占用的候选）
+    for i, ev in enumerate(events):
+        if i in assigned:
+            continue
+        eid = _match_by_name(str(ev.get("name") or ""), cands)
+        if eid and eid not in assigned.values():
+            assigned[i] = eid
+    # LLM 语义判定（兜底）
+    if use_llm:
+        rest = [i for i in range(len(events)) if i not in assigned]
+        taken = set(assigned.values())
+        left_c = [c for c in cands if int(c["id"]) not in taken]
+        if rest and left_c:
+            judge = _llm_judge([events[i] for i in rest], left_c)
+            for ni, eid in judge.items():
+                if 0 <= ni < len(rest):
+                    assigned[rest[ni]] = eid
+
+    touched: set[int] = set()
+    eid_of: dict[int, int] = {}        # events 下标 → eid（含新建），供末尾回填生命周期
+    for i, ev in enumerate(events):
+        members = _member_rows(conn, [str(p) for p in ev.get("post_ids", [])])
+        if not members:
+            continue
+        eid = assigned.get(i)
+        if eid:
+            for r in members:
+                conn.execute(
+                    "INSERT OR IGNORE INTO event_posts(event_id, post_id, day) VALUES (?,?,?)",
+                    (eid, r["id"], _day_of(r["published_at"], day)))
+            conn.commit()
+        else:
+            eid = _insert_event(conn, day, ev, members)
+            assigned[i] = eid
+        _recompute(conn, eid, day, ev)
+        eid_of[i] = eid
+        touched.add(eid)
+
+    # 回填生命周期字段（同一事件可能被多个本期事件命中，按 eid 去重读库）
+    meta = {r["id"]: dict(r) for r in conn.execute(
+        f"SELECT * FROM events WHERE id IN ({','.join('?' * len(touched))})",
+        sorted(touched))} if touched else {}
+    for i, ev in enumerate(events):
+        eid = eid_of.get(i)
+        if not eid or eid not in meta:
+            continue
+        m = meta[eid]
+        ev["eid"] = eid
+        ev["first_day"] = m["first_day"]
+        ev["life_first_day"] = m["first_day"]
+        ev["life_last_day"] = m["last_day"]
+        ev["day_index"] = (date.fromisoformat(day) - date.fromisoformat(m["first_day"])).days + 1
+        ev["life_status"] = m["status"]
+        ev["is_new"] = 1 if m["first_day"] == day else 0
+        ev["cum_posts"] = m["posts_total"]
+        ev["cum_heat"] = m["heat_total"]
+        ev["stable_name"] = m["name"]
+    # 未被本期触碰的事件也要按本期日期刷新 status（否则 10-24 的事件到 10-27 仍标 active）
+    refresh_all_status(conn, day)
+    return events
+
+
+# --------------------------------------------------------------------------- 读取
+
+def _day_stats(conn: sqlite3.Connection) -> dict[int, dict[str, dict]]:
+    """{eid: {day: {n, heat}}}，一次查出全部成员帖的按日聚合。"""
+    rows = conn.execute(
+        """SELECT ep.event_id eid,
+                  COALESCE(NULLIF(ep.day,''), substr(p.published_at,1,10)) d,
+                  COUNT(*) n,
+                  SUM(COALESCE(p.liked_count,0)+COALESCE(p.comment_count,0)
+                      +COALESCE(p.share_count,0)) h
+             FROM event_posts ep LEFT JOIN posts p ON p.id = ep.post_id
+            GROUP BY ep.event_id, d""").fetchall()
+    out: dict[int, dict[str, dict]] = {}
+    for r in rows:
+        out.setdefault(int(r["eid"]), {})[r["d"]] = {"n": r["n"], "heat": r["h"] or 0}
+    return out
+
+
+def refresh_all_status(conn: sqlite3.Connection, day: str) -> None:
+    """按 as-of 日重算**全部**事件的 status 字段。
+
+    单事件 _recompute 只处理本期被触碰的事件，没被触碰的会一直停在最后一次计算时的
+    状态（10-24 的事件到 10-27 还标 active）。台账状态是给 CLI / 其他消费方看的，
+    报告本身走 as_of 现算，但字段必须可信，所以每期末尾统一刷一次（一条 SQL）。
+    """
+    conn.execute(
+        """UPDATE events SET status = CASE
+                  WHEN last_day >= ? THEN 'active'
+                  WHEN CAST(julianday(?) - julianday(last_day) AS INTEGER) <= ? THEN 'cooling'
+                  ELSE 'closed' END,
+              updated_at = ?""",
+        (day[:10], day[:10], COOL_DAYS, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+    conn.commit()
+
+
+def merge(conn: sqlite3.Connection, keep: int, drop: int) -> None:
+    """把 drop 事件并入 keep（成员帖平移，drop 删除，keep 重算）。
+
+    保留 keep 的首次定名与 first_day —— 合并后的身份取「先出现的那条」，这样跨期看到的
+    名字是稳定的，不会因为合并又换一次名。
+    """
+    if keep == drop:
+        return
+    day_iso = datetime.now().strftime("%Y-%m-%d")
+    for r in conn.execute("SELECT post_id, day FROM event_posts WHERE event_id=?", (drop,)):
+        conn.execute("INSERT OR IGNORE INTO event_posts(event_id, post_id, day) VALUES (?,?,?)",
+                     (keep, r["post_id"], r["day"]))
+    conn.execute("DELETE FROM event_posts WHERE event_id=?", (drop,))
+    conn.execute("DELETE FROM event_days WHERE event_id=?", (drop,))
+    row = conn.execute("SELECT first_day, last_day, summary, suggestion, sentiment, "
+                       "risk, name_latest FROM events WHERE id=?", (drop,)).fetchone()
+    if row:
+        conn.execute(
+            """UPDATE events
+                  SET summary=CASE WHEN LENGTH(COALESCE(?, '')) > LENGTH(COALESCE(summary, ''))
+                                   THEN ? ELSE summary END,
+                      suggestion=COALESCE(NULLIF(?, ''), suggestion),
+                      sentiment=COALESCE(NULLIF(?, ''), sentiment),
+                      risk=COALESCE(NULLIF(?, ''), risk)
+                WHERE id=?""",
+            (row["summary"] or "", row["summary"] or "", row["suggestion"] or "",
+             row["sentiment"] or "", row["risk"] or "", keep))
+    conn.execute("DELETE FROM events WHERE id=?", (drop,))
+    conn.commit()
+    if row:
+        _recompute(conn, keep, row["last_day"] or day_iso)
+
+
+def reconcile(conn: sqlite3.Connection, day: str | None = None) -> int:
+    """对账：把「应该是同一件事却各占一行」的历史事件合并掉（一次性清理 + 定期维护）。
+
+    只做「更早的事件 ← 更晚的事件」方向的合并（保留先出现者的身份），且要求两者
+    时间窗有重叠（早的那条在晚的那条首现日时还没 closed），避免把一周前的旧事强行
+    并进今天的新事。返回合并次数。
+    """
+    day = (day or datetime.now().strftime("%Y-%m-%d"))[:10]
+    evs = [dict(r) for r in conn.execute(
+        "SELECT id, name, summary, first_day, last_day, status, posts_total "
+        "FROM events ORDER BY first_day, id")]
+    merged = 0
+    for i, late in enumerate(evs):
+        if not conn.execute("SELECT 1 FROM events WHERE id=?", (late["id"],)).fetchone():
+            continue                                    # 已被并入别的条目
+        # 候选 = 首现更早、且在晚者首现时仍处于活跃窗口内的条目
+        cands = []
+        for e in evs[:i]:
+            if not conn.execute("SELECT 1 FROM events WHERE id=?", (e["id"],)).fetchone():
+                continue
+            gap = (date.fromisoformat(late["first_day"])
+                   - date.fromisoformat(e["last_day"])).days
+            if gap <= COOL_DAYS:
+                cands.append(e)
+        if not cands:
+            continue
+        judge = _llm_judge([late], cands)
+        keep = judge.get(0)
+        if keep:
+            print(f"[lifecycle] 合并：{late['name'][:20]} → {keep}")
+            merge(conn, keep, late["id"])
+            merged += 1
+    refresh_all_status(conn, day)
+    print(f"[lifecycle] 对账完成，合并 {merged} 条")
+    return merged
+
+
+def as_of(conn: sqlite3.Connection, day: str) -> dict[int, dict]:
+    """某日视角的全部事件状态（回溯生成历史报告也一致，不看 events 表的当前值）。"""
+    day = day[:10]
+    stats = _day_stats(conn)
+    evs = {int(r["id"]): dict(r) for r in conn.execute("SELECT * FROM events")}
+    out: dict[int, dict] = {}
+    for eid, by_day in stats.items():
+        if eid not in evs:
+            continue
+        days = sorted(by_day)
+        if days[0] > day:                     # 该日尚未出现
+            continue
+        upto = [d for d in days if d <= day]
+        if not upto:
+            continue
+        last_active = upto[-1]
+        new_on_day = by_day.get(day, {}).get("n", 0)
+        cum_posts = sum(by_day[d]["n"] for d in upto)
+        cum_heat = sum(by_day[d]["heat"] for d in upto)
+        gap = (date.fromisoformat(day) - date.fromisoformat(last_active)).days
+        status = "active" if new_on_day else ("cooling" if gap <= COOL_DAYS else "closed")
+        m = evs[eid]
+        out[eid] = {
+            "eid": eid,
+            "name": m["name"],
+            "name_latest": m.get("name_latest") or m["name"],
+            "sentiment": m.get("sentiment") or "",
+            "risk": m.get("risk") or "",
+            "summary": m.get("summary") or "",
+            "suggestion": m.get("suggestion") or "",
+            "first_day": days[0],
+            "last_active": last_active,
+            "day_index": (date.fromisoformat(day) - date.fromisoformat(days[0])).days + 1,
+            "new_posts": new_on_day,
+            "cum_posts": cum_posts,
+            "cum_heat": cum_heat,
+            "status": status,
+            "is_new": 1 if days[0] == day else 0,
+        }
+    return out
+
+
+def annotate(conn: sqlite3.Connection, day: str, evs: list[dict]) -> None:
+    """给 report 的事件对象补生命周期字段（就地修改）。
+
+    反查顺序：成员帖重叠（最可靠）→ 名称相似（应对 events.json 与台账不同步）。
+    查不到的（例如台账还没回填到该日）保持无字段，报告按「首现」处理，不报错。
+    """
+    if not evs:
+        return
+    life = as_of(conn, day)
+    if not life:
+        return
+    # post → eid 映射（只取本期相关帖子，避免全表扫）
+    # 注意：report 传进来的 posts 是 sqlite3.Row（没有 .get），统一按下标取。
+    pids = []
+    for e in evs:
+        for p in (e.get("posts") or []):
+            try:
+                pid = p["id"]
+            except (KeyError, TypeError, IndexError):
+                continue
+            if pid:
+                pids.append(pid)
+    post2eid: dict[str, int] = {}
+    for i in range(0, len(pids), 400):
+        chunk = pids[i:i + 400]
+        qm = ",".join("?" * len(chunk))
+        for r in conn.execute(
+                f"SELECT post_id, event_id FROM event_posts WHERE post_id IN ({qm})", chunk):
+            post2eid[r["post_id"]] = int(r["event_id"])
+    by_name = {v["name"]: k for k, v in life.items()}
+    # 增速（P0 2026-10-28）：昨日新增帖数，报告/大屏据此写「今日 N 帖 · 较昨日 ±M」。
+    # 一次批量取（事件数 ≤ 几十），台账缺昨日记录时留 None，前端不硬造 0。
+    prev_map: dict[int, int] = {}
+    try:
+        pday = (date.fromisoformat(day[:10]) - timedelta(days=1)).isoformat()
+        eids_all = list(life.keys())
+        for i in range(0, len(eids_all), 400):
+            chunk = eids_all[i:i + 400]
+            qm = ",".join("?" * len(chunk))
+            for r in conn.execute(
+                    f"SELECT event_id, new_posts FROM event_days WHERE day=? AND event_id IN ({qm})",
+                    [pday, *chunk]):
+                prev_map[int(r["event_id"])] = int(r["new_posts"] or 0)
+    except sqlite3.OperationalError:
+        prev_map = {}
+    for ev in evs:
+        eid = None
+        for p in (ev.get("posts") or []):
+            try:
+                pid = p["id"]
+            except (KeyError, TypeError, IndexError):
+                continue
+            if pid in post2eid:
+                eid = post2eid[pid]
+                break
+        if eid is None:
+            nm = str(ev.get("name") or "")
+            if nm in by_name:
+                eid = by_name[nm]
+            else:
+                best, sim = None, 0.0
+                for k, v in life.items():
+                    s = name_sim(nm, v["name"])
+                    if s > sim:
+                        best, sim = k, s
+                eid = best if sim >= NAME_MATCH else None
+        if eid and eid in life:
+            info = life[eid]
+            ev["eid"] = eid
+            ev["first_day"] = info["first_day"]
+            ev["day_index"] = info["day_index"]
+            ev["life_status"] = info["status"]
+            ev["is_new"] = info["is_new"]
+            ev["new_posts"] = info["new_posts"]
+            ev["cum_posts"] = info["cum_posts"]
+            ev["cum_heat"] = info["cum_heat"]
+            ev["last_active"] = info["last_active"]
+            ev["stable_name"] = info["name"]
+            ev["prev_posts"] = prev_map.get(eid)
+
+
+def tracking(conn: sqlite3.Connection, day: str, lookback: int = 7,
+             limit: int = 8) -> list[dict]:
+    """「仍在延续但本期没动静」的事件：近 lookback 天出现过、本期无新帖、未 closed。
+
+    这就是旧口径下会整条消失的那批事件（前天还是热点、昨天没新帖 → 报告里不见了），
+    单独列出来才能回答「前天那件事今天怎么样了」。
+    """
+    day = day[:10]
+    since = (date.fromisoformat(day) - timedelta(days=lookback)).isoformat()
+    life = as_of(conn, day)
+    picked = [v for v in life.values()
+              if v["status"] == "cooling" and v["first_day"] >= since]
+    picked.sort(key=lambda v: (v["last_active"], v["cum_heat"]), reverse=True)
+    out = []
+    for v in picked[:limit]:
+        rep = conn.execute(
+            """SELECT p.id, p.platform, p.url, p.published_at, p.content,
+                      (COALESCE(p.liked_count,0)+COALESCE(p.comment_count,0)
+                       +COALESCE(p.share_count,0)) h
+                 FROM event_posts ep JOIN posts p ON p.id = ep.post_id
+                WHERE ep.event_id = ? ORDER BY h DESC LIMIT 1""", (v["eid"],)).fetchone()
+        v = dict(v)
+        v["rep"] = dict(rep) if rep else None
+        # 近期走势：最近 3 天的每日新帖数，供报告写「降温」判断
+        rows = conn.execute(
+            """SELECT day, new_posts FROM event_days WHERE event_id=? AND day<=?
+                ORDER BY day DESC LIMIT 3""", (v["eid"], day)).fetchall()
+        v["recent"] = [{"day": r["day"], "n": r["new_posts"]} for r in rows]
+        out.append(v)
+    return out
+
+
+# --------------------------------------------------------------------------- CLI
+
+def rebuild(conn: sqlite3.Connection) -> None:
+    """从 event_posts 全量重算聚合与状态（改了 COOL_DAYS 或修了归属后运行）。"""
+    eids = [int(r["event_id"]) for r in conn.execute(
+        "SELECT DISTINCT event_id FROM event_posts")]
+    today = datetime.now().strftime("%Y-%m-%d")
+    for eid in eids:
+        _recompute(conn, eid, today)
+    print(f"[lifecycle] 重算 {len(eids)} 个事件")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--rebuild", action="store_true", help="从 event_posts 重算全部聚合与状态")
+    ap.add_argument("--show", default=None, metavar="YYYY-MM-DD", help="打印该日事件状态")
+    ap.add_argument("--tracking", default=None, metavar="YYYY-MM-DD",
+                    help="打印该日「仍在延续但无新帖」的事件")
+    ap.add_argument("--reconcile", default=None, metavar="YYYY-MM-DD",
+                    help="对账：把应属同一件事却各占一行的历史事件合并（LLM 判定）")
+    ap.add_argument("--merge", default=None, metavar="KEEP:DROP",
+                    help="人工合并两个事件，保留先出现者的身份：--merge 21:2")
+    args = ap.parse_args()
+
+    from db import get_conn
+    conn = get_conn()
+    if args.merge:
+        keep, drop = (int(x) for x in args.merge.split(":"))
+        merge(conn, keep, drop)
+        print(f"[lifecycle] 已合并 {drop} → {keep}")
+        refresh_all_status(conn, datetime.now().strftime("%Y-%m-%d"))
+    if args.reconcile:
+        reconcile(conn, args.reconcile)
+    if args.rebuild:
+        rebuild(conn)
+    if args.show:
+        life = as_of(conn, args.show)
+        rows = sorted(life.values(), key=lambda v: (-v["new_posts"], -v["cum_heat"]))
+        print(f"[lifecycle] {args.show} 共 {len(rows)} 个事件")
+        for v in rows:
+            flag = "新增" if v["is_new"] else f"第{v['day_index']}天"
+            print(f"  [{v['status']:7}] {flag:6} {v['name'][:24]:26} "
+                  f"今日{v['new_posts']:3}帖 累计{v['cum_posts']:3}帖 "
+                  f"热度{v['cum_heat']:6} 首现{v['first_day']}")
+    if args.tracking:
+        for v in tracking(conn, args.tracking):
+            print(f"  [延续] {v['name'][:24]:26} 首现 {v['first_day']} "
+                  f"最近活跃 {v['last_active']} 累计 {v['cum_posts']} 帖")
+    conn.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

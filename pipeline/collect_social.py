@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -26,7 +27,10 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gbk_guard  # noqa: F401  (计划任务 GBK 控制台守卫)
-from db import get_conn, insert_post, insert_comment, log_run  # noqa: E402
+import risk_control as rc_ctl  # noqa: E402  (B.1 节流/熔断统一策略，config/risk.yaml 驱动)
+import platform_switch  # noqa: E402  (config/platforms.yaml 平台停采开关，2026-10-22)
+import tab_sweeper  # noqa: E402  (CDP 残留标签清扫，2026-10-22 流量复盘)
+from db import get_conn, insert_post, insert_comment, bump_post_stats, log_run  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 MC_DIR = ROOT / "vendor" / "MediaCrawler"
@@ -76,6 +80,23 @@ def _cdp_alive() -> bool:
         return False
 
 
+def _tmp_env() -> dict:
+    """把子进程的 TEMP/TMP 钉到项目内 .tmp（2026-10-20）。
+
+    昨晚 00:00 全量批在系统 Temp 下 mkdtemp 被拒：
+      Playwright: EPERM ... mkdtemp 'C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\playwright-artifacts-XXXXXX'
+    → CDP 与标准模式双双启动失败，wb/xhs/dy 全平台 0 新增、批次 7 分钟空跑。
+    系统 Temp 的 EPERM 是间歇性的（多为安全软件扫描/受控文件夹访问），
+    换到项目目录可绕开；目录必须已存在且可写，失败则静默沿用系统默认。
+    """
+    tmp = ROOT / ".tmp"
+    try:
+        tmp.mkdir(parents=True, exist_ok=True)
+        return {"TEMP": str(tmp), "TMP": str(tmp), "TMPDIR": str(tmp)}
+    except OSError:
+        return {}
+
+
 def _cdp_env(platform: str) -> dict | None:
     """CDP 模式注入 MediaCrawler 的环境变量；关闭/Chrome 不在 → 返回 None（标准模式）。"""
     if not CDP["enabled"]:
@@ -89,6 +110,41 @@ def _cdp_env(platform: str) -> dict | None:
         "MC_ENABLE_CDP_MODE": "1",
         "MC_CDP_CONNECT_EXISTING": "1",
         "MC_CDP_DEBUG_PORT": str(CDP["debug_port"]),
+    }
+
+# 出口 IP 代理（2026-09-15，运维笔记 #62/#63：三平台出口 IP 被风控 461/216 停摆，
+# 神龙代理拉黑微博域名弃用 → 快代理独享代理·静态型）。
+# 作用面 = MediaCrawler 的 httpx API 请求（搜索/评论）；CDP Chrome 浏览器不走代理
+# （--proxy-server 不支持账密内嵌认证，登录态/签名仍走本机网络——搜索 461 恰好只打 API 层）。
+# 配置 config/proxy.yaml（gitignored）：enabled / platforms / static_url。
+PROXY_YAML = ROOT / "config" / "proxy.yaml"
+
+
+def _proxy_config() -> dict:
+    try:
+        cfg = yaml.safe_load(PROXY_YAML.read_text(encoding="utf-8")) or {}
+    except OSError:
+        cfg = {}
+    return {
+        "enabled": bool(cfg.get("enabled", False)),
+        "platforms": {str(p).strip().lower() for p in (cfg.get("platforms") or [])},
+        "static_url": str(cfg.get("static_url") or ""),
+    }
+
+
+PROXY = _proxy_config()  # 模块加载时读取
+
+
+def _proxy_env(platform: str) -> dict | None:
+    """该平台需走代理时返回厂商 env（MC_ENABLE_IP_PROXY 等）；否则 None。"""
+    if not PROXY["enabled"] or not PROXY["static_url"]:
+        return None
+    if platform not in PROXY["platforms"]:
+        return None
+    return {
+        "MC_ENABLE_IP_PROXY": "1",
+        "MC_IP_PROXY_PROVIDER_NAME": "static",
+        "MC_STATIC_PROXY_URL": PROXY["static_url"],
     }
 
 # xhs 登录 cookie（2026-08-31 方案 A，见运维笔记 #47）
@@ -111,14 +167,19 @@ def _xhs_cookie() -> str | None:
         return None
     return ck
 
-# MediaCrawler 单次运行的看门狗超时（秒）。
-# 无人值守场景（03:00 全量等）若某平台登录态过期，--lt qrcode 会弹出二维码
-# 无限等待扫码，进程挂死 → 互斥锁阻塞后续批次 → 级联故障。
-# 正常平台全量耗时约 2~4 小时（2026-08-27 实测 wb ≈ 4h），6 小时留足余量；
-# 超时强杀后该平台记 rc=-1、简报标注失败，其余平台继续（部分 jsonl 可入库，
-# 去重安全）。注意：强杀只杀直接子进程（python），playwright 浏览器孙进程
-# 可能残留，不影响下次运行（profile 锁由浏览器自身管理，退出即释放）。
+# MediaCrawler 单次运行的**绝对**兜底超时（秒）。
+# 2026-09-02 B.1 起，搜索批的实际超时由 config/risk.yaml 分级给出：
+#   单片 chunk_timeout_min（默认 45min）< 单平台 platform_budget_min（默认 180min）<< 本常量；
+#   detail 批（评论补齐/热帖刷新）用 min(本常量, 补齐批预算 comments.backfill_budget_min)。
+# 保留本常量只为兜住「预算配置被写成 0/负数/None」的极端情况。
+# 无人值守场景（00:00 全量等）若某平台登录态过期，--lt qrcode 会弹出二维码
+# 无限等待扫码，进程挂死 → 互斥锁阻塞后续批次 → 级联故障，故必须有硬上限。
 MC_RUN_TIMEOUT = 6 * 3600
+
+# detail 通道专用节流档案（2026-11-16）：评论端点逐帖请求，密度远高于搜索，
+# 走 risk_control.PROFILES["detail"]（18s/帖、12 帖/片、片间 180s）。
+# 只在 crawl_by_ids 内生效，不污染同进程的搜索批。
+DETAIL_PROFILE = "detail"
 
 # --platform 短名 -> jsonl 目录名（MediaCrawler AsyncFileWriter 的 platform 字符串；
 # tt=今日头条走自带 pipeline/toutiao.py 无登录搜索，目录名与短名一致）
@@ -173,7 +234,8 @@ def _norm_ts(v) -> str | None:
 
 def load_platforms() -> list[str]:
     cfg = yaml.safe_load(TOPICS_YAML.read_text(encoding="utf-8"))
-    return cfg.get("settings", {}).get("platforms", ["wb", "xhs", "dy"])
+    return platform_switch.filter_enabled(
+        cfg.get("settings", {}).get("platforms", ["wb", "xhs", "dy"]))
 
 
 def _build_cmd(platform: str, keywords=None, crawl_type: str = "search",
@@ -209,46 +271,152 @@ def _build_cmd(platform: str, keywords=None, crawl_type: str = "search",
         ids = [str(x).strip() for x in specified_id if str(x).strip()]
         if ids:
             cmd += ["--specified_id", ",".join(ids)]
-    if max_comments:
+    if max_comments is not None:
+        # 显式传 0 = 不抓评论（MediaCrawler weibo get_note_all_comments 在
+        # max_count=0 时 while len(result)<0 不进入循环，零评论接口调用）。
+        # T3 同城热搜采集用它避免评论端点风控（评论由 7 天热帖刷新步骤负责）。
         cmd += ["--max_comments_count_singlenotes", str(int(max_comments))]
     return cmd
 
 
-def crawl(platform: str, keywords=None, max_comments: int | None = None) -> int:
-    """采集单平台；MediaCrawler 详细日志重定向到文件，屏幕只留极简结果。
-    这样详细日志不进入会话上下文（省 token），但仍存盘可排查。
+def _kw_list(keywords) -> list[str]:
+    """keywords（逗号串 / 可迭代 / None）→ 去空保序列表；None/空 → []（用 base_config 默认词）。"""
+    if keywords is None:
+        return []
+    kws = ([k.strip() for k in str(keywords).split(",")] if isinstance(keywords, str)
+           else [str(k).strip() for k in keywords])
+    return [k for k in kws if k]
+
+
+def crawl(platform: str, keywords=None, max_comments: int | None = None,
+          weibo_search_type: str | None = "real_time",
+          stats_out: dict | None = None, budget_min: float | None = None) -> int:
+    """采集单平台关键词搜索，**按词分片跑 + 连续风控熔断 + 统一节流**（B.1，2026-09-02）。
+
+    为什么分片（09-02 事故的结构性修复）：旧实现把 53 个属地词一次性交给一个
+    MediaCrawler 进程，而厂商搜索循环遇风控/评论异常会 `break` 整轮关键词
+    （xhs/weibo 尤甚，见 patches/media_crawler_risk_control.md）——一个词卡住 = 整平台
+    跑不完 = 软停也救不回来（软停只能在「平台之间」生效）。现在：
+      ① 词表按 `config/risk.yaml` breaker.chunk_size（默认 12 词/片）切片，每片一个子进程；
+      ② 每片跑完扫本片日志段的风控标记 → `risk_control.Breaker` 记账，
+         连续 trip_after_chunks 片命中（硬标记 216/登录已过期 一片即中）→ **熔断**：
+         跳过该平台剩余片并写自适应冷却（命中后绝不立刻重试，运维笔记 #26/#27）；
+      ③ 每片自带超时（chunk_timeout_min，默认 45min）+ 单平台总预算（platform_budget_min，
+         默认 180min）——到点只放弃剩余片，**已采数据照常入库/分析/简报**；
+      ④ 片间按 throttle.inter_run_sleep_sec + 抖动错峰（统一节流真源，含 MC 内部请求间距，
+         经 MC_CRAWLER_MAX_SLEEP_SEC 等环境变量注入厂商进程）。
+    返回码语义（与旧版兼容）：0 全 OK；4 全程冷却跳过；-1 有片超时；其余=首个非 0 退出码。
+    `stats_out` 传入 dict 时回填本片级统计（chunks_done/skipped/markers/breaker_tripped…），
+    供批次简报显式展示「微博熔断、放弃 3 片」——rc 只有一个数字，看不出这些。
     keywords 见 _build_cmd；抓取层脚本（crawl_full/crawl_incremental）传属地词表。
-    max_comments: 单帖评论上限（03:00 全量用 topics.yaml 的 max_comments_per_post=30）。
+    max_comments: 单帖评论上限。**解耦口径下搜索批传 0**（不抓评论，评论由
+      crawl_full/crawl_incremental 的「评论补齐批」按热度定向抓）——
+      0 会同时经 --max_comments_count_singlenotes 0 与 MC_ENABLE_GET_COMMENTS=0 双保险关闭。
+    weibo_search_type: 仅 wb 生效，经 MC_WEIBO_SEARCH_TYPE 覆盖厂商 config
+      （real_time 实时 / default 综合 / popular 热门）。
+      **默认 real_time（2026-10-20 修正）**：搜索批的目的是「窗口内新帖」，而
+      default=综合流按热度排序、返回的多是历史热帖 —— 入库阶段 ID 全部已存在，
+      表现为「5/5 片全跑完、新增 0」（10-16~10-20 连续多批实证）。T3 同城热搜
+      话题词显式传 popular 采头部帖，不受此默认影响。
     platform=tt（今日头条）不走 MediaCrawler（无该平台支持），改走自带 pipeline/toutiao.py
     的 so.toutiao.com 无登录网页搜索，产物同样是 data/social_raw/tt/{kw}.jsonl。"""
     if platform == "tt":
-        # crawl_full/crawl_incremental 把 pipeline/ 注入 sys.path（无包），直接绝对导入
-        from toutiao import crawl_toutiao, crawl_trendradar_toutiao
-        kws = ([k.strip() for k in keywords.split(",")] if isinstance(keywords, str)
-               else [str(k).strip() for k in (keywords or [])])
-        kws = [k for k in kws if k]
-        t0 = time.time()
-        n_search = 0
-        if kws:
-            print(f"[crawl] 平台=tt: 搜索采集开始（头条无登录搜索，{len(kws)} 词）")
-            try:
-                n_search = crawl_toutiao(kws)
-            except Exception as e:
-                print(f"[crawl] 平台=tt 搜索异常: {e}")
-        else:
-            print("[crawl] 平台=tt: 无关键词，跳过搜索")
-        # 补充：TrendRadar 热榜头条条目（当日 news db 存在则读，不存在静默跳过）
-        n_tr = 0
+        return _crawl_toutiao(keywords, stats_out)
+    kws = _kw_list(keywords)
+    chunks = rc_ctl.chunk_items(kws) if kws else [[]]   # 无词 = 走 base_config 默认词，单片
+    brk_cfg = rc_ctl.section("breaker")
+    breaker = rc_ctl.breaker()
+    breaker.begin_run(platform, "search")               # 清 trip 闩（consec 计数保留）
+    budget = rc_ctl.Budget.minutes(
+        float(budget_min or brk_cfg.get("platform_budget_min", 180)),
+        f"{platform} 搜索批（{len(chunks)} 片）")
+    st = stats_out if stats_out is not None else {}
+    st.update({"chunks_total": len(chunks), "chunks_done": 0, "chunks_skipped": 0,
+               "markers": [], "breaker_tripped": False, "budget_hit": False,
+               "words": len(kws), "worst_rc": 0})
+    for i, chunk in enumerate(chunks):
+        remain = len(chunks) - i
+        if in_risk_cooldown(platform) or breaker.status(platform, "search").get("tripped"):
+            st["chunks_skipped"] = remain
+            break
+        t_s = budget.timeout_s(float(brk_cfg.get("chunk_timeout_min", 45)) * 60)
+        if t_s <= 0:
+            budget.note_hit()
+            st["budget_hit"] = True
+            st["chunks_skipped"] = remain
+            break
+        rc_ = _mc_run_once(platform, chunk, max_comments, weibo_search_type, t_s,
+                           i + 1, len(chunks))
+        st["chunks_done"] += 1
+        marker = last_risk_marker(platform)
+        if rc_ == -1 and not marker:
+            marker = "timeout"          # 片超时（多为卡在扫码/慢请求）同样计入连击
+        if marker:
+            st["markers"].append(marker)
+        if rc_ != 0 and st["worst_rc"] == 0:
+            st["worst_rc"] = rc_
+        bs = breaker.record(platform, "search", marker, skipped_chunks=max(0, remain - 1),
+                            detail=f"chunk {i + 1}/{len(chunks)}")
+        if bs.get("tripped"):
+            st["breaker_tripped"] = True
+            st["chunks_skipped"] = max(0, remain - 1)
+            set_risk_cooldown(platform, marker or "timeout")
+            break
+        if i < len(chunks) - 1:
+            rc_ctl.inter_run_sleep(platform, f"搜索片 {i + 2}/{len(chunks)} 前")
+    # 未熔断但本片见过风控标记（如单次 461 后下一片就正常了）→ 批末仍写冷却，
+    # 保住旧语义「命中后不立刻重试」（下一批/下一平台的该平台的运行会被冷却跳过）。
+    if st["markers"] and not st["breaker_tripped"]:
+        set_risk_cooldown(platform, st["markers"][-1])
+    worst = st["worst_rc"]
+    if worst == 0 and st["chunks_skipped"] == len(chunks):
+        return 4      # 全程冷却/熔断跳过（与旧 rc=4 语义一致，非爬取失败）
+    return worst
+
+
+def _crawl_toutiao(keywords, stats_out: dict | None = None) -> int:
+    """tt（今日头条）三通道：无登录网页搜索 + TrendRadar 热榜适配 + 太原本地 feed（#54）。
+    无登录、无评论端点 → 不参与 MediaCrawler 熔断；三通道各自 try/except 互不阻断。"""
+    from toutiao import crawl_toutiao, crawl_trendradar_toutiao
+    kws = _kw_list(keywords)
+    t0 = time.time()
+    n_search = 0
+    if kws:
+        print(f"[crawl] 平台=tt: 搜索采集开始（头条无登录搜索，{len(kws)} 词）")
         try:
-            n_tr = crawl_trendradar_toutiao()
+            n_search = crawl_toutiao(kws)
         except Exception as e:
-            print(f"[crawl] 平台=tt TrendRadar 热榜异常: {e}")
-        total = n_search + n_tr
-        print(f"[crawl] 平台=tt: 完成（搜索 {n_search} + 热榜 {n_tr} = {total} 条，{(time.time() - t0) / 60:.1f} min）")
-        return 0
-    cmd = _build_cmd(platform, keywords, max_comments=max_comments)
-    if in_risk_cooldown(platform):
-        return 4   # 冷却中：跳过本次运行（rc=4 表示风控冷却跳过，非爬取失败）
+            print(f"[crawl] 平台=tt 搜索异常: {e}")
+    else:
+        print("[crawl] 平台=tt: 无关键词，跳过搜索")
+    n_tr = 0
+    try:
+        n_tr = crawl_trendradar_toutiao()
+    except Exception as e:
+        print(f"[crawl] 平台=tt TrendRadar 热榜异常: {e}")
+    n_city = 0
+    try:
+        from toutiao_city import crawl_tt_city
+        n_city = crawl_tt_city()
+    except Exception as e:
+        print(f"[crawl] 平台=tt 太原本地feed 异常: {e}")
+    total = n_search + n_tr + n_city
+    print(f"[crawl] 平台=tt: 完成（搜索 {n_search} + 热榜 {n_tr} + 本地feed {n_city} = {total} 条，{(time.time() - t0) / 60:.1f} min）")
+    if stats_out is not None:
+        stats_out.update({"words": len(kws), "chunks_total": 1, "chunks_done": 1,
+                          "chunks_skipped": 0, "markers": [], "breaker_tripped": False,
+                          "worst_rc": 0, "tt_items": total})
+    return 0
+
+
+def _mc_run_once(platform: str, kws: list[str], max_comments: int | None,
+                 weibo_search_type: str | None, timeout_s: float,
+                 idx: int = 1, total: int = 1) -> int:
+    """跑一个 MediaCrawler 搜索子进程（一个关键词分片）。详细日志重定向到
+    `logs/{platform}_crawl.log`（不进会话上下文，省 token），屏幕只留极简结果。
+    日志段头必须保持 `===== TS crawl {platform} =====` 原格式——
+    last_risk_marker() 按该分隔符 rfind 取「本片」日志段判风控，分片信息写在下一行。"""
+    cmd = _build_cmd(platform, kws or None, max_comments=max_comments)
     log_dir = ROOT / "logs"
     log_dir.mkdir(exist_ok=True)
     log_path = log_dir / f"{platform}_crawl.log"
@@ -258,32 +426,80 @@ def crawl(platform: str, keywords=None, max_comments: int | None = None) -> int:
             log_path.replace(log_path.with_suffix(log_path.suffix + ".old"))
     except OSError:
         pass
-    print(f"[crawl] 平台={platform}: 开始（详细日志 -> {log_path}）")
+    tag = f"（片 {idx}/{total}" + (f"，{len(kws)} 词）" if kws else "，默认词表）")
+    print(f"[crawl] 平台={platform}: 开始{tag}（详细日志 -> {log_path}）")
     with open(log_path, "a", encoding="utf-8") as lf:
         lf.write(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} crawl {platform} =====\n")
+        lf.write(f"[ai-sentiment] chunk {idx}/{total} words={len(kws) or 'base_config'} "
+                 f"timeout={timeout_s:.0f}s\n")
         lf.flush()
         env = os.environ.copy()
+        env.update(_tmp_env())   # Playwright mkdtemp 绕开系统 Temp（2026-10-20 EPERM）
         cdp_env = _cdp_env(platform)
         if cdp_env:
             env.update(cdp_env)
+        # 出口 IP 代理（2026-09-15）：仅对 config/proxy.yaml platforms 内的平台注入
+        px_env = _proxy_env(platform)
+        if px_env:
+            env.update(px_env)
+            print(f"[proxy] {platform}: 经静态代理出网（仅 httpx API 请求，Chrome 不走代理）")
+        # B.1 统一节流 + 搜索批评论开关（vendor base_config 读这些 env）
+        env.update(rc_ctl.mc_env(enable_comments=(max_comments != 0)))
+        # 2026-09 A 改造：T3 同城热搜话题词走 popular 热门流（仅 wb；厂商 config 在
+        # base_config 读取，import 时求值，故用 subprocess env 注入而非改命令行参数）。
+        if weibo_search_type and platform == "wb":
+            env["MC_WEIBO_SEARCH_TYPE"] = weibo_search_type
+            print(f"[crawl] 平台=wb: 微博搜索流={weibo_search_type}（MC_WEIBO_SEARCH_TYPE 注入）")
+        # 每词抓取条数（2026-10-22 流量治理）：config/platforms.yaml 的 notes_per_keyword
+        # 按平台覆盖 vendor 默认 20；不配则保持 20，行为不变。
+        _n = platform_switch.notes_per_keyword(platform)
+        if _n:
+            env["MC_MAX_NOTES_COUNT"] = str(_n)
+            print(f"[crawl] 平台={platform}: 每词上限 {_n} 帖（config/platforms.yaml 注入）")
+        if platform == "dy":
+            # 2026-10-20：抖音搜索默认 PUBLISH_TIME_TYPE=0（不限时间）→ 搜回历史热门视频，
+            # 入库阶段全被 ID 去重、偶有新 ID 也被窗口剪掉，表现为「跑完整批、新增 0」。
+            # 批次窗口最长 24h（full），取 ONE_DAY=1 覆盖；窗口剪枝仍是最终守门人。
+            env["MC_PUBLISH_TIME_TYPE"] = "1"
+            print("[crawl] 平台=dy: 发布时限=1天（MC_PUBLISH_TIME_TYPE 注入）")
+        if platform == "xhs":
+            # 2026-10-21：xhs_config.SORT_TYPE 原为 popularity_descending（最热）→ 搜「太原」
+            # 只召回历史爆款（corner_tag 显示 10-13/3天前），新帖进不了窗口，[ingest] xhs 长期 0。
+            # 改 time_descending（最新）；窗内新帖靠批次窗口剪枝最终把关。
+            env["MC_XHS_SORT_TYPE"] = "time_descending"
+            print("[crawl] 平台=xhs: 搜索排序=最新（MC_XHS_SORT_TYPE 注入）")
+            # 2026-10-23 详情闸门：实测 11:04–11:28 三轮共 180 次详情后会话被平台作废
+            # （11:37 起详情全灭、搜索 DataFetchError、11:39 pong=False）。搜索 1 词 1 页只要
+            # 1 次请求，详情要 20 次，风控真正卡的是详情。这里注入三道闸的阈值，
+            # 逻辑在 vendor/MediaCrawler/tools/detail_gate.py，搜索流程一行未改。
+            env["MC_XHS_DEDUP_DAYS"] = env.get("MC_XHS_DEDUP_DAYS", "7")
+            env["MC_XHS_DETAIL_BUDGET"] = env.get("MC_XHS_DETAIL_BUDGET", "60")
+            _gate = Path(__file__).resolve().parents[1] / "config" / "xhs_title_gate.txt"
+            if _gate.exists() and not env.get("MC_XHS_TITLE_GATE"):
+                env["MC_XHS_TITLE_GATE"] = str(_gate)
+            print(f"[crawl] 平台=xhs: 详情闸门 去重回看 {env['MC_XHS_DEDUP_DAYS']} 天 / "
+                  f"本轮上限 {env['MC_XHS_DETAIL_BUDGET']} 次 / "
+                  + ("标题词表 " + Path(env["MC_XHS_TITLE_GATE"]).name
+                     if env.get("MC_XHS_TITLE_GATE") else "标题闸门关闭"))
         try:
             r = subprocess.run(cmd, cwd=MC_DIR, stdout=lf, stderr=subprocess.STDOUT,
-                                timeout=MC_RUN_TIMEOUT, env=env)
+                               timeout=timeout_s, env=env)
         except subprocess.TimeoutExpired:
             lf.write(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} "
-                     f"crawl {platform} TIMEOUT {MC_RUN_TIMEOUT}s killed =====\n")
-            print(f"[crawl] 平台={platform} 超时（>{MC_RUN_TIMEOUT // 3600}h，可能卡在二维码扫码），已强杀，"
-                  f"该平台本批次记为失败")
+                     f"crawl {platform} TIMEOUT {timeout_s:.0f}s killed =====\n")
+            print(f"[crawl] 平台={platform}{tag} 超时（>{timeout_s / 60:.0f}min，"
+                  f"可能卡在扫码/慢请求），已强杀；本片记为失败")
             return -1
+    # 分片结束即清掉本次留下的平台标签：CDP 复用模式不会自动关页，抖音首页标签会在
+    # 后台无限自动播视频（实测 23 个残留 = 4MB/s，关掉后 0.02MB/s，2026-10-22 流量复盘）。
+    try:
+        tab_sweeper.close_stray()
+    except Exception:
+        pass
     if r.returncode != 0:
-        print(f"[crawl] 平台={platform} 退出码 {r.returncode}（详情见 {log_path}）")
+        print(f"[crawl] 平台={platform}{tag} 退出码 {r.returncode}（详情见 {log_path}）")
     else:
-        print(f"[crawl] 平台={platform}: 完成")
-    risk = last_risk_marker(platform)
-    if risk:
-        print(f"[risk] {platform}: 本次运行检测到风控/登录标记 '{risk}'"
-              f"（461/216 CAPTCHA / blocked / 登录过期）——该平台后续热帖刷新建议跳过")
-        set_risk_cooldown(platform, risk)
+        print(f"[crawl] 平台={platform}{tag}: 完成")
     return r.returncode
 
 
@@ -296,17 +512,16 @@ _RISK_MARKERS = ("461", "216", "blocked", "captcha", "登录已过期", "datafet
 # ---- 风控自适应冷却（2026-08-29 风控降频第三轮） ----
 # 命中风控标记后写入冷却状态文件，冷却期内该平台后续运行自动跳过——绝不立刻重试
 # （命中后重试会加速封号，见运维笔记 #26/#27 经验：xhs 短时多次运行极易触发 461）。
-# 冷却时长按平台分级：xhs 461/216 最重（216=账号级→当日停跑到次日 03:00）；
+# 冷却时长按平台分级：xhs 461/216 最重（216=账号级→当日停跑到次日 00:00）；
 # wb blocked 常为评论端点软封/空帖误报 → 短冷却；dy 中。
 RISK_COOLDOWN_FILE = ROOT / "logs" / "risk_cooldown.json"
 _COOLDOWN_H = {"xhs": 4.0, "wb": 2.0, "dy": 4.0}
 
 
-def _next_3am(now: datetime) -> datetime:
-    nxt = now.replace(hour=3, minute=0, second=0, microsecond=0)
-    if nxt <= now:
-        nxt += timedelta(days=1)
-    return nxt
+def _next_midnight(now: datetime) -> datetime:
+    """次日 00:00 = 全量批锚点（2026-09-02 起 03:00→00:00，见运维笔记 #56；
+    若停在 03:00 会与 00:00 全量错身、当日 0~3 点帖缺一整天）。"""
+    return (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
 
 
 def _read_cooldown() -> dict:
@@ -336,12 +551,12 @@ def risk_cooldown_until(platform: str) -> datetime | None:
 
 
 def set_risk_cooldown(platform: str, marker: str) -> datetime:
-    """记录一次风控命中 → 冷却截止。216=账号级重风控 → 当日停跑至次日 03:00；
+    """记录一次风控命中 → 冷却截止。216=账号级重风控 → 当日停跑至次日 00:00；
     其余按 _COOLDOWN_H 分级。返回截止时间。"""
     now = datetime.now()
     if "216" in marker:
-        until = _next_3am(now)
-        why = "216 账号级重风控 → 当日停跑至次日 03:00"
+        until = _next_midnight(now)
+        why = "216 账号级重风控 → 当日停跑至次日 00:00"
     else:
         h = _COOLDOWN_H.get(platform, 4.0)
         until = now + timedelta(hours=h)
@@ -377,64 +592,141 @@ def last_risk_marker(platform: str, prefix: str = "crawl") -> str | None:
         return None
     sep = f"{prefix} {platform} ====="
     idx = text.rfind(sep)
-    seg = (text[idx:] if idx != -1 else text).lower()
-    for m in _RISK_MARKERS:
-        if m in seg:
-            return m
+    seg = (text[idx:] if idx != -1 else text)
+    # 09-15 修正：只在 WARNING/ERROR 级日志行里找标记。此前对整段做子串匹配，
+    # 而成功采集时 INFO 行会打印帖/评论 JSON，creator_hash/计数字段可能恰好
+    # 包含 "461" 等子串（实测 creator_hash '461b652b…' 触发假 461 → 误设 4h 冷却）。
+    # 真实风控信号（461/216/blocked/登录已过期/datafetcherror）恒出现在
+    # MediaCrawler WARNING/ERROR 行或 RetryError/Traceback 块里。
+    for line in seg.splitlines():
+        low = line.lower()
+        if ("error" not in low) and ("warning" not in low) and "traceback" not in low:
+            continue
+        for m in _RISK_MARKERS:
+            if m in low:
+                return m
     return None
 
 
 def crawl_by_ids(platform: str, id_or_urls: list[str],
-                 max_comments: int | None = None) -> int:
-    """detail 模式按指定 ID 直采帖子+评论，用于 03:00 全量爬取的 7 天热帖评论增量刷新。
+                 max_comments: int | None = None,
+                 stats_out: dict | None = None, budget_min: float | None = None) -> int:
+    """detail 模式按指定 ID 直采帖子+评论：**评论补齐批 / 7 天热帖刷新的唯一通道**。
 
     wb/dy 传裸帖子 ID（posts.id 去掉平台前缀）；xhs 必须传完整笔记 URL（posts.url）。
     已有帖子的新评论按评论 id INSERT OR IGNORE 去重入库，旧评论永不删除
     （铁律 #2/#8: 按帖子 ID 去重保留首个，评论跟随帖子且只增不删）。
-    ID 过多时分批（每批 50 条）避免命令行超长。
+
+    B.1 解耦后的角色（2026-09-02）：搜索批 `max_comments=0` 只采帖，评论全部走这里
+    ——评论端点（xhs 461 / wb blocked / dy 461）风险最高，独立成批后它再慢再挂也
+    **丢不到帖子**（帖已在库里，简报/分析照常走）。本函数同样分片 + 熔断：
+    连续 trip_after_chunks 片命中风控标记 → 跳过剩余片并写冷却；
+    `budget_min` 到点（默认 comments.backfill_budget_min）放弃剩余片，只丢评论不丢时间。
+
+    日志段头保持 `===== TS detail {platform} =====`（分隔符不带 x{N}）——
+    last_risk_marker(prefix="detail") 靠它 rfind 取本片日志段；旧写法
+    `detail wb x50 =====` 与分隔符不匹配，导致整份历史日志被当作「本次」扫，
+    只要历史上出现过一次风控就永久误报（09-02 一并修复）。
     """
     ids = [str(x).strip() for x in id_or_urls if str(x).strip()]
     if not ids:
         return 0
     if in_risk_cooldown(platform):
         return 4   # 冷却中：跳过 detail 直采（热帖评论刷新）
-    CH = 50
+    brk_cfg = rc_ctl.section("breaker", DETAIL_PROFILE)
+    chunks = rc_ctl.chunk_items(ids, int(brk_cfg.get("detail_chunk_size", 20)))
+    # 片间停顿（2026-11-09）：detail 是逐帖请求评论，连续几十个请求贴合平台风控窗口。
+    # 放在循环开头、冷却/预算判定之前 —— 睡醒后再判，看到的才是最新状态。
+    gap_sec = float(rc_ctl.section("breaker", DETAIL_PROFILE).get("detail_gap_sec", 0) or 0)
+    breaker = rc_ctl.breaker()
+    breaker.begin_run(platform, "detail")
+    budget = rc_ctl.Budget.minutes(
+        float(budget_min if budget_min is not None
+              else rc_ctl.section("comments").get("backfill_budget_min", 90)),
+        f"{platform} 评论补齐批（{len(chunks)} 片）")
+    st = stats_out if stats_out is not None else {}
+    st.update({"ids": len(ids), "chunks_total": len(chunks), "chunks_done": 0,
+               "chunks_skipped": 0, "markers": [], "breaker_tripped": False,
+               "budget_hit": False, "worst_rc": 0})
     log_dir = ROOT / "logs"
     log_dir.mkdir(exist_ok=True)
     log_path = log_dir / f"{platform}_crawl_detail.log"
-    worst = 0
-    for i in range(0, len(ids), CH):
-        chunk = ids[i:i + CH]
+    for i, chunk in enumerate(chunks):
+        remain = len(chunks) - i
+        if i > 0 and gap_sec > 0:
+            print(f"[crawl-byids] {platform}: 片间停顿 {gap_sec:g}s（错峰，避免连续请求触发风控）")
+            time.sleep(gap_sec)
+        if in_risk_cooldown(platform) or breaker.status(platform, "detail").get("tripped"):
+            st["chunks_skipped"] = remain
+            break
+        t_s = budget.timeout_s(MC_RUN_TIMEOUT)
+        if t_s <= 0:
+            budget.note_hit()
+            st["budget_hit"] = True
+            st["chunks_skipped"] = remain
+            break
         cmd = _build_cmd(platform, None, crawl_type="detail",
                          specified_id=chunk, max_comments=max_comments)
-        print(f"[crawl-byids] {platform}: 批次 {i // CH + 1}（{len(chunk)} 条）开始"
+        print(f"[crawl-byids] {platform}: 片 {i + 1}/{len(chunks)}（{len(chunk)} 条）开始"
               f"（详细日志 -> {log_path}）")
         with open(log_path, "a", encoding="utf-8") as lf:
-            lf.write(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} detail {platform} x{len(chunk)} =====\n")
+            lf.write(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} detail {platform} =====\n")
+            lf.write(f"[ai-sentiment] detail chunk {i + 1}/{len(chunks)} ids={len(chunk)} "
+                     f"timeout={t_s:.0f}s\n")
             lf.flush()
             env = os.environ.copy()
+            env.update(_tmp_env())   # 同上：评论补齐通道也会起 Playwright
             cdp_env = _cdp_env(platform)
             if cdp_env:
                 env.update(cdp_env)
+            # detail/评论补齐通道同样支持出口代理（评论端点同样受 461 风控）
+            px_env = _proxy_env(platform)
+            if px_env:
+                env.update(px_env)
+            env.update(rc_ctl.mc_env(enable_comments=True, profile=DETAIL_PROFILE))  # 本通道就是来抓评论的
             try:
                 r = subprocess.run(cmd, cwd=MC_DIR, stdout=lf, stderr=subprocess.STDOUT,
-                                    timeout=MC_RUN_TIMEOUT, env=env)
+                                   timeout=t_s, env=env)
             except subprocess.TimeoutExpired:
                 lf.write(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} "
-                         f"detail {platform} x{len(chunk)} TIMEOUT killed =====\n")
-                print(f"[crawl-byids] {platform}: 批次 {i // CH + 1} 超时（>{MC_RUN_TIMEOUT // 3600}h），"
-                      f"已强杀并跳过剩余批次")
-                return -1
+                         f"detail {platform} TIMEOUT {t_s:.0f}s killed =====\n")
+                print(f"[crawl-byids] {platform}: 片 {i + 1}/{len(chunks)} 超时（>{t_s / 60:.0f}min），"
+                      f"已强杀；剩余 {remain - 1} 片交由熔断/预算判定")
+                st["chunks_done"] += 1
+                if st["worst_rc"] == 0:
+                    st["worst_rc"] = -1
+                bs = breaker.record(platform, "detail", "timeout",
+                                    skipped_chunks=remain - 1, detail=f"chunk {i + 1}")
+                st["markers"].append("timeout")
+                if bs.get("tripped"):
+                    st["breaker_tripped"] = True
+                    st["chunks_skipped"] = remain - 1
+                    set_risk_cooldown(platform, "timeout")
+                    break
+                continue
+        st["chunks_done"] += 1
         if r.returncode != 0:
-            print(f"[crawl-byids] {platform}: 批次 {i // CH + 1} 退出码 {r.returncode}")
-            worst = r.returncode
-    risk = last_risk_marker(platform, prefix="detail")
-    if risk:
-        print(f"[risk] {platform}: detail 直采检测到风控标记 '{risk}'，记录冷却")
-        set_risk_cooldown(platform, risk)
+            print(f"[crawl-byids] {platform}: 片 {i + 1}/{len(chunks)} 退出码 {r.returncode}")
+            if st["worst_rc"] == 0:
+                st["worst_rc"] = r.returncode
+        marker = last_risk_marker(platform, prefix="detail")
+        if marker:
+            st["markers"].append(marker)
+        bs = breaker.record(platform, "detail", marker, skipped_chunks=max(0, remain - 1),
+                            detail=f"chunk {i + 1}/{len(chunks)} ids={len(chunk)}")
+        if bs.get("tripped"):
+            st["breaker_tripped"] = True
+            st["chunks_skipped"] = max(0, remain - 1)
+            set_risk_cooldown(platform, marker or "timeout")
+            break
+        if i < len(chunks) - 1:
+            rc_ctl.inter_run_sleep(platform, f"评论片 {i + 2}/{len(chunks)} 前", profile=DETAIL_PROFILE)
+    worst = st["worst_rc"]
     if worst == 0:
-        print(f"[crawl-byids] {platform}: 共 {len(ids)} 条完成")
-    return worst
+        done = st["chunks_done"]
+        print(f"[crawl-byids] {platform}: {done}/{len(chunks)} 片完成（{len(ids)} 条）"
+              + (f"，熔断跳过 {st['chunks_skipped']} 片" if st["chunks_skipped"] else ""))
+    return 4 if (worst == 0 and st["chunks_skipped"] == len(chunks)) else worst
 
 
 def _map_post(platform: str, d: dict) -> dict | None:
@@ -481,15 +773,52 @@ def _map_comment(platform: str, d: dict) -> dict | None:
     }
 
 
-def ingest_platform(conn, platform: str) -> tuple[int, int]:
+def ingest_platform(conn, platform: str, window=None,
+                    files_since: str | None = None) -> tuple[int, int]:
+    """把平台 jsonl 入库。
+
+    window: 可选批窗口 (start, end)，datetime 或 "YYYY-MM-DD HH:MM:SS" 字符串。
+    **2026-10-21 修复**：剪枝只处理「本批新增」，而剪枝之后评论补齐/热帖刷新还会再跑
+    ingest——它们把刚被剪掉的历史帖从旧 jsonl 里重新灌回库（当天实测误灌 52834 条，
+    积压从 0 涨到 5.3 万，analyze 被拖死）。修好文件名判据后这个问题才暴露（此前
+    ingest 什么都不入，掩盖了它）。传 window 后：出窗帖不入库，其评论一并跳过。
+
+    files_since: 可选 'YYYY-MM-DD'，只读文件名里日期 >= 该日的 jsonl（文件名形如
+    search_contents_2026-10-27.jsonl）。2026-10-27 P2-1 加：热榜增量采集每 2 小时
+    跑一次，而微博 jsonl 已积 80 个文件 / 145MB，全量重读一次要几十秒且纯属白干
+    ——增量批只可能新增当天文件，限定文件集后 ingest 从「分钟级」降到「秒级」。
+    文件名解析不出日期的一律**照读**（宁可多读不可漏读）。
+    """
     jsonl_dir = RAW_DIR / PLATFORM_DIR[platform] / "jsonl"
     if not jsonl_dir.exists():
         print(f"[ingest] {platform}: 目录不存在 {jsonl_dir}")
         return 0, 0
-    new_posts = new_comments = 0
+    new_posts = new_comments = refreshed = skipped_win = 0
+    ws = we = None
+    if window:
+        ws, we = (window[0], window[1])
+        if hasattr(ws, "strftime"):
+            ws, we = ws.strftime("%Y-%m-%d %H:%M:%S"), we.strftime("%Y-%m-%d %H:%M:%S")
+    out_of_window: set[str] = set()   # 出窗帖 id：其评论一并跳过（避免孤儿评论）
+    _date_re = re.compile(r"(\d{4}-\d{2}-\d{2})")
+    files_skipped = 0
     for f in sorted(jsonl_dir.glob("*.jsonl")):
-        is_comment = "comments." in f.name
-        is_content = "contents." in f.name
+        if files_since:
+            m = _date_re.search(f.stem)
+            if m and m.group(1) < files_since:
+                files_skipped += 1
+                continue
+        # 2026-10-20 真实缺陷修复：原判据是 `"contents." in f.name` / `"comments." in f.name`，
+        # 只匹配「文件名里 contents 后面紧跟一个点」的旧版命名（如 tt_热榜_contents.jsonl）。
+        # 而 MediaCrawler 现行按日期分文件写作 `search_contents_2026-10-20.jsonl`、
+        # `search_comments_2026-10-19.jsonl`（下划线），两个判据**都为 False** → 整个文件
+        # 被 `continue` 静默跳过。后果：微博/小红书/抖音抓多少都进不了库，
+        # `[ingest] wb: 新增帖子 0`，而头条因文件名巧合含 `contents.` 照常入库
+        # —— 这正是 8-31 起「每批保留 0~2 条」、系统静默空跑近两个月的真因。
+        # 改为子串匹配（兼容 contents / contents_ / contents.），评论优先。
+        name = f.name.lower()
+        is_comment = "comment" in name
+        is_content = (not is_comment) and ("content" in name)
         if not (is_comment or is_content):
             continue
         for line in f.read_text(encoding="utf-8").splitlines():
@@ -502,14 +831,31 @@ def ingest_platform(conn, platform: str) -> tuple[int, int]:
                 continue
             if is_content:
                 p = _map_post(platform, d)
-                if p and insert_post(conn, p):
-                    new_posts += 1
+                if p:
+                    if ws:
+                        pa = p.get("published_at")
+                        if not (pa is not None and ws <= pa < we):
+                            out_of_window.add(str(p.get("id")))
+                            skipped_win += 1
+                            continue
+                    if insert_post(conn, p):
+                        new_posts += 1
+                    # 2026-09 计数回写：重复帖把互动数单调升到更高快照
+                    # （jsonl 只增不删、每次全量重读，历史行里的旧值不会回退已有计数——
+                    # bump 内部 MAX + 更大者才更新，幂等安全）
+                    elif bump_post_stats(conn, p):
+                        refreshed += 1
             else:
                 c = _map_comment(platform, d)
+                if c and str(c.get("post_id") or "") in out_of_window:
+                    continue
                 if c and insert_comment(conn, c):
                     new_comments += 1
     conn.commit()
-    print(f"[ingest] {platform}: 新增帖子 {new_posts} / 新增评论 {new_comments}")
+    print(f"[ingest] {platform}: 新增帖子 {new_posts} / 新增评论 {new_comments}"
+          f" / 计数回写 {refreshed}"
+          + (f" / 出窗跳过 {skipped_win}" if ws else "")
+          + (f" / 旧文件跳过 {files_skipped}" if files_skipped else ""))
     return new_posts, new_comments
 
 

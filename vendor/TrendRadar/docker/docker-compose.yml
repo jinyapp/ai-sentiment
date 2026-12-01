@@ -10,6 +10,12 @@ services:
     volumes:
       - ../config:/app/config:ro
       - ../output:/app/output
+      - ../../../data/hot:/app/data_hot:ro
+      # 注：微博同城热搜补丁（fetcher.py / __main__.py 的 local_file 支持）已固化进
+      # wantcat/trendradar:latest 镜像（2026-08-31 用 docker-compose-build.yml 重建），
+      # 此处不再做文件级 bind-mount；改补丁代码后需 `docker compose -f
+      # docker-compose-build.yml up -d --build trendradar` 重建。见
+      # patches/trendradar_weibo_city.md。
 
     environment:
       - TZ=Asia/Shanghai

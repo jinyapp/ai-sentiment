@@ -31,17 +31,24 @@ CRAWLER_TYPE = (
     "search"  # Crawling type, search (keyword search) | detail (post details) | creator (creator homepage data)
 )
 # Whether to enable IP proxy
-ENABLE_IP_PROXY = False
+# ai-sentiment 2026-09-15: 改为 env 驱动（MC_ENABLE_IP_PROXY=1 开启），
+# 默认 "0" = 与旧硬编码 False 行为完全一致（不设 env 即回滚）。
+# 注意：本文件顶部没有 import os（厂商在 L69 才 import），此处需自带。
+import os  # noqa: E402
+ENABLE_IP_PROXY = os.getenv("MC_ENABLE_IP_PROXY", "0") == "1"
 
 # Number of proxy IP pools
 IP_PROXY_POOL_COUNT = 2
 
 # Proxy IP provider name
-IP_PROXY_PROVIDER_NAME = "kuaidaili"  # kuaidaili | wandouhttp | static
+# ai-sentiment 2026-09-15: env 可覆盖（MC_IP_PROXY_PROVIDER_NAME），默认仍 kuaidaili。
+IP_PROXY_PROVIDER_NAME = os.getenv("MC_IP_PROXY_PROVIDER_NAME", "kuaidaili")  # kuaidaili | wandouhttp | static
 
 # Static proxy configuration (used when IP_PROXY_PROVIDER_NAME is set to "static")
 # Format: "http://your_home_domain:port" or "http://user:password@your_home_domain:port"
-STATIC_PROXY_URL = ""
+# ai-sentiment 2026-09-15: env 可覆盖（MC_STATIC_PROXY_URL，由 pipeline/collect_social
+# 读 config/proxy.yaml 注入，凭据不入 git）。
+STATIC_PROXY_URL = os.getenv("MC_STATIC_PROXY_URL", "")
 
 # Setting to True will not open the browser (headless browser)
 # Setting False will open a browser
@@ -106,16 +113,40 @@ USER_DATA_DIR = "%s_user_data_dir"  # %s will be replaced by platform name
 START_PAGE = 1
 
 # Control the number of crawled videos/posts
-CRAWLER_MAX_NOTES_COUNT = 20  # ai-sentiment：每关键词 20 帖（2026-08-25 由 10 上调，关键词扩至 14 个后提高单量上限）
+# ai-sentiment：每关键词 20 帖（2026-08-25 由 10 上调，关键词扩至 14 个后提高单量上限）。
+# 2026-10-22 流量治理：改为可经 MC_MAX_NOTES_COUNT 覆盖（config/platforms.yaml 的
+# notes_per_keyword 按平台注入）——搜索页数≈省流的最直接杠杆，20→10 可省近一半。
+CRAWLER_MAX_NOTES_COUNT = int(os.getenv("MC_MAX_NOTES_COUNT", "20") or 20)
 
 # Controlling the number of concurrent crawlers
-MAX_CONCURRENCY_NUM = 1
+# ai-sentiment（2026-09-02 B.1 统一节流）：可经 MC_MAX_CONCURRENCY_NUM 覆盖，
+# 由 pipeline/collect_social.py 按 config/risk.yaml throttle.max_concurrency 注入。
+MAX_CONCURRENCY_NUM = int(os.getenv("MC_MAX_CONCURRENCY_NUM", "1"))
 
 # Whether to enable crawling media mode (including image or video resources), crawling media is not enabled by default
 ENABLE_GET_MEIDAS = False
 
 # Whether to enable comment crawling mode. Comment crawling is enabled by default.
-ENABLE_GET_COMMENTS = True
+# ai-sentiment（2026-09-02 B.1 评论/搜索解耦）：可经 MC_ENABLE_GET_COMMENTS=0 关闭。
+# 搜索批关评论（只采帖、快且不吃评论端点风控），评论改由 pipeline 的 detail 补齐批
+# 按热度定向抓取——评论失败从此丢不到帖子，也拖不垮整批。
+# 三平台 core.py::batch_get_note_comments 均有 `if not config.ENABLE_GET_COMMENTS: return`
+# 早退（weibo L236 / xhs L354 / dy L238），故该开关是干净的总闸。
+ENABLE_GET_COMMENTS = os.getenv("MC_ENABLE_GET_COMMENTS", "1") == "1"
+
+# 页面媒体资源拦截（ai-sentiment 2026-10-22 流量复盘）。
+# 每个分片会新开页面并 goto 平台首页，CDP 模式下真实 Chrome 会把封面图/头像/
+# 抖音自动播放的视频流/CSS/字体全下载一遍——这些字节对采集毫无贡献。
+# 置 True 后由 tools/net_filter.py 在 page.route 里 abort image/media/font/stylesheet，
+# 只放行 document/script/xhr/fetch（API JSON 不受影响）。MC_BLOCK_HEAVY_ASSETS=0 可临时关闭。
+BLOCK_HEAVY_ASSETS = os.getenv("MC_BLOCK_HEAVY_ASSETS", "1") == "1"
+
+# CDP 复用已登录 Chrome 时跳过「打开平台首页」（ai-sentiment 2026-10-22）。
+# 首页导航的唯一作用是建立登录态/cookie，而 CDP_CONNECT_EXISTING 下 cookie 本来就在
+# 浏览器 context 里；导航代价却是整页资源（抖音首页实测 20~25MB/次，且会留下一个
+# 后台自动播放的标签）。2026-10-22 实测：wb 6.7MB→1.6MB、dy 25MB→0.12MB/次，故默认 1；
+# 置 0 可回退到「打开首页」的旧行为（疑似登录态/签名异常时先关它）。
+SKIP_INDEX_GOTO = os.getenv("MC_SKIP_INDEX_GOTO", "1") == "1"
 
 # Control the number of crawled first-level comments (single video/post)
 CRAWLER_MAX_COMMENTS_COUNT_SINGLENOTES = 10
@@ -142,7 +173,18 @@ FONT_PATH = "./docs/STZHONGS.TTF"
 
 # Crawl interval（请求间固定等待秒数，三平台共用；MediaCrawler 按页/按帖/按评论组等待）
 # ai-sentiment：2→5（2026-08-29 风控降频第三轮：请求间距 2.5 倍，配合属地词隔天半量轮换）
-CRAWLER_MAX_SLEEP_SEC = 5
+# ai-sentiment（2026-09-02 B.1 统一节流）：真源移到项目侧 config/risk.yaml
+#   throttle.crawl_max_sleep_sec，经 collect_social 注入 MC_CRAWLER_MAX_SLEEP_SEC。
+#   这里只保留缺省值 5（未打本补丁/未注入 env 的手动 uv run 行为不变）。
+CRAWLER_MAX_SLEEP_SEC = int(os.getenv("MC_CRAWLER_MAX_SLEEP_SEC", "5"))
+
+# 关键词之间的停顿（秒，2026-11-16 风控补丁）
+# 背景：三平台搜索循环**只在翻页后 sleep，词与词之间零间隔** —— 小批量任务
+# （事件二次检索 / 热榜转采）把 6~8 个词连着打出去，请求特征极像脚本。
+# ai-sentiment：真源为 config/risk.yaml throttle.keyword_gap_sec，经 collect_social
+# 注入 MC_KEYWORD_GAP_SEC；缺失/未注入 = 0（旧行为，词间不停顿）。
+# 实际等待 = gap × (1 + U(0,0.6)) 抖动，避免固定节拍。
+CRAWLER_KEYWORD_GAP_SEC = int(os.getenv("MC_KEYWORD_GAP_SEC", "0"))
 
 # 是否禁用 SSL 证书验证。仅在使用企业代理、Burp Suite、mitmproxy 等会注入自签名证书的中间人代理时设为 True。
 # 警告：禁用 SSL 验证将使所有流量暴露于中间人攻击风险，请勿在生产环境中开启。

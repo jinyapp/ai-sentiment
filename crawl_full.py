@@ -1,7 +1,14 @@
-"""03:00 每日全量爬取（执行指令最终版 §四 L1275-1318，指令 #4/#5）。
+"""每日全量爬取（执行指令最终版 §四 L1275-1318，指令 #4/#5；2026-09-02 起 03:00→00:00）。
 
-流程（固定窗口 [前日 03:00, 今日 03:00) ≈ 过去 24 小时）：
-  1. 属地词表（shudi，约 106 词，OR）逐平台搜索 + 单帖 Top 10 评论
+流程（固定窗口 [前日 00:00, 今日 00:00) ≈ 过去 24 小时，锚点=执行时刻）：
+  1. T3 本地热榜：微博太原同城热搜话题词在 wb 搜索 + 桥接投 dy 搜索
+     （2026-08-31 接入，见 pipeline/weibo_city_hot.py + douyin_city_hot.py +
+     运维笔记 #50/#51；--no-t3 关闭；max_comments=0 只搜不抓评论，防 216/461 风控；
+     2026-09 A 改造：wb 侧话题词走 popular 热门流采话题下头部帖，属地词主批仍综合流；
+     热榜快照同时落库 hot_topics，供晚报「热榜命中」加权，见 pipeline/report.py）。
+     2026-09-15 顺序前置：原排在属地词批之后必被属地批冷却挡掉（09-03 起 0 次执行），
+     T3 最轻（~50 次纯搜索）故最先跑，见运维笔记 #60。
+  2. 属地词表（shudi，约 106 词，OR）逐平台搜索 + 单帖 Top 10 评论
      （topics.yaml settings.max_comments_per_post；2026-08-29 起属地词隔天
      半量轮换，单日只搜约 53 词，两天覆盖全量——风控降频第三轮）。
      属地词表覆盖全部主题范围（topics.yaml 4 大主题 ⊂ shudi 词表），无需第二轮关键词。
@@ -25,9 +32,14 @@
                                                 # 手工补爬窗口（仅剪枝/简报口径）
   python pipeline/crawl_full.py --hot-top 30    # 热帖刷新每平台取 Top N（默认 30）
 
-耗时预估：约 318 次搜索（106 词 × 3 平台 + 90 条 detail）≈ 3-5 小时（03:00 低峰）。
-运行互斥：logs/.crawl.lock 存在且不足 8 小时（另一全量/增量爬取运行中）
-时直接退出码 3，避免两个 MediaCrawler 并行。
+耗时实测（2026-08-29 起，含入库/分析/简报尾部）：6.4 ~ 7.9h，非预估的 3-5h——大头是
+各平台 5s/请求的降频与零评论帖重试（vendor 已补 还没有人评论 短路，见
+patches/media_crawler_weibo_zero_comments.md）。故 2026-09-02 起：任务改 00:00 起跑，
+软停 FULL_SOFT_MAX_HOURS=6.5h（到点放弃剩余采集、照常入库/分析/简报），
+硬顶 FULL_MAX_HOURS=8h（08:00 watchdog 自杀释放锁，只兜底真卡死，正常应走软停）。
+运行互斥：logs/.crawl.lock 存在且不足 8 小时、且锁内 pid 进程存活（或不可判定）
+时直接退出码 3，避免两个 MediaCrawler 并行；锁主人已退出（含 PID 被复用）视为
+死锁残留立即自动覆盖，不必干等 8h TTL（2026-08-31 运维笔记 #52）。
 """
 from __future__ import annotations
 
@@ -39,22 +51,30 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 PIPE = ROOT / "pipeline"
+BATCH = "full"   # 分段流量计量的批次标签（logs/traffic_stages.jsonl）
 if str(PIPE) not in sys.path:
     sys.path.insert(0, str(PIPE))
 
 import gbk_guard  # noqa: F401  (计划任务 GBK 控制台守卫)
+import risk_control as rc_ctl  # noqa: E402  (B.1 节流/熔断/解耦开关，config/risk.yaml)
+import platform_switch  # noqa: E402  (config/platforms.yaml 平台停采开关，2026-10-22)
+import traffic_meter  # noqa: E402  (分段流量计量，logs/traffic_stages.jsonl，2026-10-22)
 from collect_social import crawl, crawl_by_ids, ingest_platform, last_risk_marker  # noqa: E402
+from comment_backfill import run as run_comment_backfill  # noqa: E402  (B.1 评论补齐批)
 from crawl_common import (acquire_lock, all_post_ids,               # noqa: E402
-                          hot_items_by_platform, is_shudi_text,
-                          max_comments_from_topics, new_post_ids,
-                          platforms_from_topics, prune_posts,
+                          FULL_SOFT_MAX_HOURS,
+                          full_soft_stop_hit, hot_items_by_platform, is_shudi_text,
+                          negative_refresh_ids,
+                          new_post_ids, platforms_from_topics, prune_posts,
                           push_batch_brief, release_lock, shudi_words,
                           shudi_words_daily, window_for)
 from db import get_conn, log_run  # noqa: E402
+from weibo_city_hot import crawl_t3_hot_topics  # noqa: E402  (T3 本地热榜：微博同城热搜话题词)
+from douyin_city_hot import crawl_t3_dy_topics  # noqa: E402  (T3 本地热榜：抖音侧，微博话题词桥接)
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="03:00 每日全量爬取（属地词表 OR + 窗口剪枝 + 热帖评论刷新）")
+    ap = argparse.ArgumentParser(description="00:00 每日全量爬取（属地词表 OR + 窗口剪枝 + 热帖评论刷新）")
     ap.add_argument("--dry-run", action="store_true",
                     help="仅爬取+入库+剪枝+热帖刷新，不做 analyze/应用层/简报")
     ap.add_argument("--no-send", action="store_true", help="批次简报只写 reports/，不发邮件")
@@ -63,6 +83,10 @@ def main() -> int:
     ap.add_argument("--end", default=None, help="手工窗口终点 'YYYY-MM-DD HH:MM:SS'（补爬用）")
     ap.add_argument("--hot-top", type=int, default=30,
                     help="7 天热帖评论刷新每平台 Top N（默认 30）")
+    ap.add_argument("--refresh-neg", type=int, default=20,
+                    help="负面帖计数刷新每平台 Top N（2026-09 计数回写；0=关闭）")
+    ap.add_argument("--no-t3", action="store_true",
+                    help="关闭 T3 本地热榜（微博同城热搜话题词搜索）")
     args = ap.parse_args()
 
     now = datetime.now()
@@ -88,20 +112,81 @@ def _run(args, start: datetime, end: datetime) -> int:
     shudi_full = shudi_words()    # 属地判定：全量（不因当日只搜一半而漏判/误删）
     platforms = ([p.strip() for p in args.platforms.split(",") if p.strip()]
                  if args.platforms else platforms_from_topics())
-    max_c = max_comments_from_topics()
+    # 停采开关（2026-10-22，config/platforms.yaml）：--platforms 显式指定也服从，
+    # 避免手跑时又把已停采平台带回来。
+    _kept = platform_switch.filter_enabled(platforms)
+    _dropped = sorted(set(platforms) - set(_kept))
+    if _dropped:
+        print(f"[full] 停采平台 {_dropped}（config/platforms.yaml disabled），本批跳过")
+    platforms = _kept
+    # 单帖评论上限（2026-11-09 P2-4）：统一读 config/risk.yaml，不再读 topics.yaml。
+    # 重点帖（风险≥premium_risk_min 或 互动≥premium_heat_min）由评论补齐批自动放宽到
+    # premium_max_comments_per_post，这里给的是普通档上限。
+    max_c = int(rc_ctl.section("comments").get("backfill_max_comments_per_post", 10))
+    # B.1（2026-09-02）评论/搜索解耦：解耦口径下**搜索批不抓评论**（max_comments=0，
+    # 另经 MC_ENABLE_GET_COMMENTS=0 双保险），评论由剪枝后的「评论补齐批」按热度定向
+    # detail 直采（见 pipeline/comment_backfill.py）。回滚：config/risk.yaml
+    # comments.decoupled: false。
+    decoupled = bool(rc_ctl.section("comments").get("decoupled", True))
+    search_max_c = 0 if decoupled else max_c
     print(f"[full] 属地词 {len(shudi)}/{len(shudi_full)}（隔天轮换） | "
-          f"平台 {platforms} | 单帖评论 ≤{max_c}")
+          f"平台 {platforms} | 单帖评论 ≤{max_c}"
+          + ("｜评论解耦：搜索批不抓评论，剪枝后走评论补齐批" if decoupled else "｜旧口径：批内抓评论"))
 
     conn = get_conn()
     snap = all_post_ids(conn)
-
-    # ---- 1-2. 属地词表搜索 + 入库 ----
     crawl_stats: dict[str, dict] = {}
+    soft_stopped = False
+
+    # ---- 1. T3 本地热榜：微博同城热搜话题词搜索（2026-09-15 顺序前置）----
+    # 替代 themes.yaml 文档化的「属地词+热度阈值」代用方案（proxy: true）：
+    # 话题词直接来自微博太原同城热搜（data/hot/weibo_taiyuan_hot.json，pipeline/
+    # weibo_city_hot.py 经 CDP 登录态抓取），天生太原/山西本地，命中率远高于属地词
+    # OR 搜索。wb 用微博话题词直搜；dy 用微博话题词桥接 + 抖音太原过滤词（2026-xx
+    # 接入，见 pipeline/douyin_city_hot.py）。xhs 暂不投（无同城热榜数据源，461 风控最重）。
+    # 任一步骤不可用（CDP 未开/微博未登录/接口异常/平台冷却）→ 静默跳过，绝不阻断批次。
+    # 负载：wb 25 词 + dy 25 词 ≈ 50 次搜索/天（相对属地词半量 53 词/平台量级更轻）。
+    # 只搜帖子不抓评论（max_comments=0）：评论端点最易触发 216/461 风控，
+    # 评论由热帖刷新统一负责（2026-08-31 实测见运维笔记 #50）。
+    #
+    # 【顺序前置（2026-09-15，运维笔记 #60）】T3 原排在属地词批之后 → 属地批一熔断
+    # 就写 2~4h 冷却 → T3 的 in_risk_cooldown 必命中并静默跳过，自 09-03 起 T3
+    # 0 次执行（run_log 全历史仅 1 条）。T3 仅 ~50 次纯搜索、最轻，前置可吃到
+    # 未冷却窗口；反向保护仍保留：T3 若先撞风控写下的冷却会让属地批退避——
+    # 同一出口 IP/同一搜索端点，该退避是正确行为，故无需拆独立冷却 key（wb:t3）。
+    t3_stats: dict[str, dict] = {}
+    if args.no_t3:
+        print("[full] --no-t3：跳过同城热搜话题词搜索")
+    elif full_soft_stop_hit():
+        soft_stopped = True
+        print("[full][soft-stop] 跳过 T3 本地热榜搜索")
+    else:
+        with traffic_meter.stage("T3-微博同城热搜词", BATCH):
+            t3_stats.update(crawl_t3_hot_topics(["wb"], conn, window=(start, end)) or {})
+        with traffic_meter.stage("T3-抖音热点词", BATCH):
+            t3_stats.update(crawl_t3_dy_topics(conn, window=(start, end)) or {})
+        if t3_stats:
+            crawl_stats.update({f"{pf}_t3": s for pf, s in t3_stats.items()})
+            log_run(conn, "crawl_full",
+                    "t3 hot-topics " + ",".join(
+                        f"{pf}={s['topics']}词 new={s['new_posts']} nc={s['new_comments']}"
+                        for pf, s in t3_stats.items()))
+
+    # ---- 2. 属地词表搜索 + 入库 ----
     for pf in platforms:
-        rc = crawl(pf, shudi, max_comments=max_c)
-        np_, nc_ = ingest_platform(conn, pf)
-        crawl_stats[pf] = {"rc": rc, "new_posts": np_, "new_comments": nc_}
-    log_run(conn, "crawl_full", f"search {platforms} 词表=shudi({len(shudi)})")
+        if full_soft_stop_hit():
+            soft_stopped = True
+            print(f"[full][soft-stop] 已运行超 {FULL_SOFT_MAX_HOURS:g}h，"
+                  f"跳过剩余采集（自 {pf} 起），直接进剪枝/分析/简报收尾")
+            break
+        st: dict = {}
+        with traffic_meter.stage(f"搜索-{pf}({len(shudi)}词)", BATCH):
+            rc = crawl(pf, shudi, max_comments=search_max_c, stats_out=st)
+        np_, nc_ = ingest_platform(conn, pf, window=(start, end))
+        st.update({"rc": rc, "new_posts": np_, "new_comments": nc_})
+        crawl_stats[pf] = st
+    log_run(conn, "crawl_full", f"search {platforms} 词表=shudi({len(shudi)})"
+            + (" soft-stop" if soft_stopped else ""))
 
     # ---- 3. 窗口剪枝（仅本次新增：出窗 + 正文属地过滤） ----
     # 只看正文 content 是否命中属地词——搜索词「太原」不代表帖子本身属地，
@@ -113,27 +198,70 @@ def _run(args, start: datetime, end: datetime) -> int:
     prune = prune_posts(conn, new_ids, start, end,
                         keep_filter=lambda row: is_shudi_text(row.get("content") or ""))
 
+    # ---- 3.5 评论补齐批（B.1 解耦，2026-09-02）----
+    # 搜索批 max_comments=0 只采帖；本步对「本批新增 ∧ 剪枝后存活 ∧ 搜索快照显示有评论」
+    # 的帖按热度降序 detail 直采评论（每平台上限 comments.backfill_top_per_platform，
+    # 阶段共享墙钟预算 comments.backfill_budget_min，自带分片 + 连续风控熔断）。
+    # 放在剪枝之后 = 不给会被报告丢弃的帖白烧评论配额；失败最多丢评论，不丢帖、不丢简报。
+    comment_stats: dict[str, dict] = {}
+    if decoupled:
+        with traffic_meter.stage("评论补齐", BATCH):
+            comment_stats = run_comment_backfill(
+                conn, new_ids, platforms, max_comments=max_c, window=(start, end)) or {}
+        if comment_stats:
+            log_run(conn, "crawl_full", "comment-backfill " + ",".join(
+                f"{pf}=ids{s.get('ids', 0)} nc{s.get('new_comments', 0)}"
+                f"{'(breaker)' if s.get('breaker_tripped') else ''}"
+                f"{'(budget)' if s.get('budget_hit') else ''}"
+                for pf, s in comment_stats.items()))
+
     # ---- 4. 7 天热帖评论增量刷新（detail 直采） ----
     # tt（今日头条）不支持 detail 直采（无指定 ID 接口，自带搜索器只走关键词搜索），
-    # 直接跳过；其增量覆盖完全由 03:00 属地词搜索 + 15:00 增量批承担。
+    # 直接跳过；其增量覆盖完全由 00:00 属地词搜索 + 18:00 增量批承担。
+    # 2026-09 计数回写改造：候选 = 热帖 Top N（min_hot=100）∪ 负面帖 Top N（每平台
+    # --refresh-neg，低热度预警个案也随时间刷新）；重采所得更高互动数由
+    # ingest_platform → bump_post_stats 单调回写 posts 计数。
     hot = {k: v for k, v in hot_items_by_platform(conn, per_platform=args.hot_top).items()
            if k != "tt"}
+    if args.refresh_neg > 0:
+        neg = {k: v for k, v in negative_refresh_ids(conn, per_platform=args.refresh_neg).items()
+               if k != "tt"}
+        for pf, ids in neg.items():
+            before = len(hot.get(pf, []))
+            hot[pf] = list(dict.fromkeys(hot.get(pf, []) + ids))
+            if len(hot[pf]) > before:
+                print(f"[full][hot] {pf} 并入负面刷新候选 +{len(hot[pf]) - before} ids")
     hot_stats: dict[str, dict] = {}
     for pf, ids in hot.items():
         if pf not in platforms:
             print(f"[full][hot] {pf} 不在本次平台范围，跳过")
             continue
+        if soft_stopped or full_soft_stop_hit():
+            soft_stopped = True
+            print(f"[full][soft-stop] 跳过热帖评论刷新（自 {pf} 起）")
+            break
         if last_risk_marker(pf):
             print(f"[full][hot] {pf} 本批检测到风控/登录标记，跳过 detail 直采（避免 461/blocked 叠加）")
             hot_stats[pf] = {"ids": len(ids), "rc": -2, "new_posts": 0, "new_comments": 0, "risk": True}
             continue
-        rc = crawl_by_ids(pf, ids, max_comments=max_c)
-        np_, nc_ = ingest_platform(conn, pf)
-        hot_stats[pf] = {"ids": len(ids), "rc": rc, "new_posts": np_, "new_comments": nc_}
+        st: dict = {}
+        with traffic_meter.stage(f"热帖刷新-{pf}({len(ids)}帖)", BATCH):
+            rc = crawl_by_ids(pf, ids, max_comments=max_c, stats_out=st)
+        np_, nc_ = ingest_platform(conn, pf, window=(start, end))
+        st.update({"ids": len(ids), "rc": rc, "new_posts": np_, "new_comments": nc_})
+        hot_stats[pf] = st
         log_run(conn, "hot_refresh",
-                f"{pf} ids={len(ids)} new_posts={np_} new_comments={nc_}")
+                f"{pf} ids={len(ids)} new_posts={np_} new_comments={nc_}"
+                + (f" chunks={st.get('chunks_done')}/{st.get('chunks_total')}"
+                   f" skipped={st.get('chunks_skipped')}"
+                   f"{' breaker' if st.get('breaker_tripped') else ''}"
+                   if st.get("chunks_total") else ""))
     if not hot_stats:
         print("[full][hot] 无可刷新的热帖（或均无 URL）")
+
+    # 分段流量汇总（2026-10-22）：一眼看出本批流量花在哪个平台/阶段，
+    # 明细见 logs/traffic_stages.jsonl（python pipeline/traffic_meter.py 可复查）
+    print(traffic_meter.report(batch=BATCH))
 
     # 采集阶段结束即释放锁：analyze/应用层/简报只用 DB（WAL 安全），不再占锁，
     # 避免长耗时分析拖长锁持有时间（2026-08-28 P0-3）；main 的 finally 兜底幂等。
@@ -142,6 +270,8 @@ def _run(args, start: datetime, end: datetime) -> int:
     # ---- 5. 分析 + 应用层 + 简报 ----
     if args.dry_run:
         print(f"[full][dry-run] 完成：新增 {len(new_ids)} 帖 → 保留 {prune['kept']}；"
+              f"评论补齐 "
+              f"{ {k: v.get('new_comments', 0) for k, v in comment_stats.items()} }；"
               f"热帖刷新新增评论 "
               f"{ {k: v['new_comments'] for k, v in hot_stats.items()} }")
         log_run(conn, "crawl_full",
@@ -160,7 +290,8 @@ def _run(args, start: datetime, end: datetime) -> int:
         app_stats = run_application_layer(conn)
         print(f"[full] 应用层: {app_stats}")
         push_batch_brief(conn, "full", start, end, crawl_stats, prune, hot_stats,
-                         app_stats=app_stats, send=not args.no_send)
+                         app_stats=app_stats, send=not args.no_send,
+                         comment_stats=comment_stats)
     return 0
 
 

@@ -24,7 +24,7 @@
 
 import asyncio
 import os
-# import random  # Removed as we now use fixed config.CRAWLER_MAX_SLEEP_SEC intervals
+import random  # ai-sentiment 补丁（2026-11-16）：词间停顿抖动需要
 from asyncio import Task
 from typing import Dict, List, Optional, Tuple
 
@@ -42,6 +42,7 @@ from proxy.proxy_ip_pool import IpInfoModel, create_ip_pool
 from store import weibo as weibo_store
 from tools import utils
 from tools.cdp_browser import CDPBrowserManager
+from tools.risk_guard import KeywordBreaker  # ai-sentiment 补丁（2026-09-02 B.1 关键词熔断）
 from var import crawler_type_var, source_keyword_var
 
 from .client import WeiboClient
@@ -96,7 +97,15 @@ class WeiboCrawler(AbstractCrawler):
 
 
             self.context_page = await self.browser_context.new_page()
-            await self.context_page.goto(self.index_url)
+            # ai-sentiment 2026-10-22：拦掉首页图片/视频/字体/样式，只放行 API（省手机流量）
+            from tools.net_filter import block_heavy_assets, light_entry
+            await block_heavy_assets(self.context_page, "wb")
+            # ai-sentiment 2026-10-22：CDP 复用已登录 Chrome 时，首页导航只为建 cookie，
+            # 而 cookie 已在 context 里；导航却要拉整页资源（抖音 20~25MB/次）。
+            # SKIP_INDEX_GOTO=1 时跳过（默认 0，实测通过后再切）。
+            # CDP 复用已登录 Chrome：导航改为轻量同源页（robots.txt），
+            # 首页正文要拉几十 MB 媒体且抖音会留后台播放标签（2026-10-22）。
+            await self.context_page.goto(light_entry("wb", self.index_url))
             await asyncio.sleep(2)
 
 
@@ -160,17 +169,35 @@ class WeiboCrawler(AbstractCrawler):
             utils.logger.error(f"[WeiboCrawler.search] Invalid WEIBO_SEARCH_TYPE: {config.WEIBO_SEARCH_TYPE}")
             return
 
+        # ai-sentiment 补丁（2026-09-02 B.1）：原实现搜索接口没有任何 try/except，
+        # 一个词的 461/blocked/JSON 异常就会冒泡出 search() → 该批剩余关键词全不跑
+        # （pipeline 侧只看到一个退出码，看不出丢了多少词）。改为：单词失败 → 跳过该词
+        # 剩余页继续下一个词；连续 MC_RISK_BREAK_LIMIT 个词失败 → 熔断收尾。
+        kw_breaker = KeywordBreaker("weibo")
         for keyword in config.KEYWORDS.split(","):
+            # ai-sentiment 补丁（2026-11-16）：词间停顿。厂商只在翻页后 sleep，
+            # 词与词之间零间隔 —— 连着打 6~8 个词是最像脚本的特征。
+            # 值由 pipeline 侧 config/risk.yaml throttle.keyword_gap_sec 注入。
+            if getattr(config, "CRAWLER_KEYWORD_GAP_SEC", 0) > 0:
+                _kw_gap = config.CRAWLER_KEYWORD_GAP_SEC * (1 + random.random() * 0.6)
+                utils.logger.info(f"[keyword-gap] 词间停顿 {_kw_gap:.0f}s，下一个词: {keyword}")
+                await asyncio.sleep(_kw_gap)
             source_keyword_var.set(keyword)
             utils.logger.info(f"[WeiboCrawler.search] Current search keyword: {keyword}")
             page = 1
+            kw_failed = False
             while (page - start_page + 1) * weibo_limit_count <= config.CRAWLER_MAX_NOTES_COUNT:
                 if page < start_page:
                     utils.logger.info(f"[WeiboCrawler.search] Skip page: {page}")
                     page += 1
                     continue
                 utils.logger.info(f"[WeiboCrawler.search] search weibo keyword: {keyword}, page: {page}")
-                search_res = await self.wb_client.get_note_by_keyword(keyword=keyword, page=page, search_type=search_type)
+                try:
+                    search_res = await self.wb_client.get_note_by_keyword(keyword=keyword, page=page, search_type=search_type)
+                except Exception as ex:  # noqa: BLE001 - 风控/解析/网络异常一律按"该词失败"处理
+                    kw_failed = True
+                    utils.logger.error(f"[WeiboCrawler.search] keyword={keyword} page={page} 搜索失败，跳过该词剩余页: {ex}")
+                    break
                 note_id_list: List[str] = []
                 note_list = filter_search_result_card(search_res.get("cards"))
                 # If full text fetching is enabled, batch get full text of posts
@@ -189,7 +216,19 @@ class WeiboCrawler(AbstractCrawler):
                 await asyncio.sleep(config.CRAWLER_MAX_SLEEP_SEC)
                 utils.logger.info(f"[WeiboCrawler.search] Sleeping for {config.CRAWLER_MAX_SLEEP_SEC} seconds after page {page-1}")
 
-                await self.batch_get_notes_comments(note_id_list)
+                # ai-sentiment 补丁（2026-09-02 B.1）：评论阶段整体兜底——
+                # get_note_comments 内部已有逐帖 try/except，这里再兜一层，
+                # 保证「评论端点炸了」永远不会波及搜索批已落盘的帖子。
+                try:
+                    await self.batch_get_notes_comments(note_id_list)
+                except Exception as ex:  # noqa: BLE001
+                    utils.logger.error(f"[WeiboCrawler.search] keyword={keyword} 评论批次异常（已采帖子不受影响）: {ex}")
+
+            if kw_failed:
+                if kw_breaker.fail(keyword, "weibo search page error"):
+                    return
+            else:
+                kw_breaker.ok()
 
     async def get_specified_notes(self):
         """

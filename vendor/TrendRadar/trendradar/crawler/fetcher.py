@@ -85,7 +85,7 @@ class DataFetcher:
 
     def fetch_data(
         self,
-        id_info: Union[str, Tuple[str, str]],
+        id_info: Union[str, Tuple[str, str], Tuple[str, str, str]],
         max_retries: int = 2,
         min_retry_wait: int = 3,
         max_retry_wait: int = 5,
@@ -94,7 +94,10 @@ class DataFetcher:
         获取指定ID数据，支持重试
 
         Args:
-            id_info: 平台ID 或 (平台ID, 别名) 元组
+            id_info: 平台ID 或 (平台ID, 别名) 或 (平台ID, 别名, local_file) 元组；
+                local_file 非空时从本地 JSON 文件读取（ai-sentiment 定制：
+                微博太原同城热搜，宿主机经 CDP 登录态抓取落盘 data/hot/），
+                不再请求远程 API。
             max_retries: 最大重试次数
             min_retry_wait: 最小重试等待时间（秒）
             max_retry_wait: 最大重试等待时间（秒）
@@ -102,11 +105,29 @@ class DataFetcher:
         Returns:
             (响应文本, 平台ID, 别名) 元组，失败时响应文本为 None
         """
+        local_file = None
         if isinstance(id_info, tuple):
-            id_value, alias = id_info
+            if len(id_info) >= 3:
+                id_value, alias, local_file = id_info
+            else:
+                id_value, alias = id_info
         else:
             id_value = id_info
             alias = id_value
+
+        if local_file:
+            # 本地 JSON 数据源（newsnow items 格式: {"items": [{"title","url","mobileUrl"}]}）
+            try:
+                with open(local_file, encoding="utf-8") as f:
+                    data_text = f.read()
+                data_json = json.loads(data_text)
+                if not isinstance(data_json, dict) or "items" not in data_json:
+                    raise ValueError("本地数据源缺少 items 字段")
+            except (OSError, ValueError) as e:
+                print(f"获取 {id_value} 失败（本地文件 {local_file}）: {e}")
+                return None, id_value, alias
+            print(f"获取 {id_value} 成功（本地文件 {local_file}）")
+            return data_text, id_value, alias
 
         url = f"{self.api_url}?id={id_value}&latest"
 
@@ -174,7 +195,10 @@ class DataFetcher:
 
         for i, id_info in enumerate(ids_list):
             if isinstance(id_info, tuple):
-                id_value, name = id_info
+                if len(id_info) >= 3:
+                    id_value, name, _local_file = id_info
+                else:
+                    id_value, name = id_info
             else:
                 id_value = id_info
                 name = id_value

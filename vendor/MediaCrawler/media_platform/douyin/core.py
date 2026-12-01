@@ -37,6 +37,7 @@ from proxy.proxy_ip_pool import IpInfoModel, create_ip_pool
 from store import douyin as douyin_store
 from tools import utils
 from tools.cdp_browser import CDPBrowserManager
+from tools.risk_guard import KeywordBreaker  # ai-sentiment 补丁（2026-09-02 B.1 关键词熔断）
 from var import crawler_type_var, source_keyword_var
 
 from .client import DouYinClient
@@ -95,7 +96,15 @@ class DouYinCrawler(AbstractCrawler):
                 await self.browser_context.add_init_script(path="libs/stealth.min.js")
 
             self.context_page = await self.browser_context.new_page()
-            await self.context_page.goto(self.index_url)
+            # ai-sentiment 2026-10-22：抖音首页会自动播放视频流，必须拦掉（省手机流量）
+            from tools.net_filter import block_heavy_assets, light_entry
+            await block_heavy_assets(self.context_page, "dy")
+            # ai-sentiment 2026-10-22：CDP 复用已登录 Chrome 时，首页导航只为建 cookie，
+            # 而 cookie 已在 context 里；导航却要拉整页资源（抖音 20~25MB/次）。
+            # SKIP_INDEX_GOTO=1 时跳过（默认 0，实测通过后再切）。
+            # CDP 复用已登录 Chrome：导航改为轻量同源页（robots.txt），
+            # 首页正文要拉几十 MB 媒体且抖音会留后台播放标签（2026-10-22）。
+            await self.context_page.goto(light_entry("dy", self.index_url))
 
             self.dy_client = await self.create_douyin_client(httpx_proxy_format)
             if not await self.dy_client.pong(browser_context=self.browser_context):
@@ -130,12 +139,23 @@ class DouYinCrawler(AbstractCrawler):
         if config.CRAWLER_MAX_NOTES_COUNT < dy_limit_count:
             config.CRAWLER_MAX_NOTES_COUNT = dy_limit_count
         start_page = config.START_PAGE  # start page number
+        # ai-sentiment 补丁（2026-09-02 B.1）：搜索只 catch DataFetchError，其余异常
+        # （网络/解析/Playwright）会终止整轮关键词；评论批次调用在 try 之外。
+        # 改为逐词兜底 + 连续失败熔断（阈值 MC_RISK_BREAK_LIMIT，pipeline 侧注入）。
+        kw_breaker = KeywordBreaker("douyin")
         for keyword in config.KEYWORDS.split(","):
+            # ai-sentiment 补丁（2026-11-16）：词间停顿（值来自 risk.yaml
+            # throttle.keyword_gap_sec，经 MC_KEYWORD_GAP_SEC 注入）。
+            if getattr(config, "CRAWLER_KEYWORD_GAP_SEC", 0) > 0:
+                _kw_gap = config.CRAWLER_KEYWORD_GAP_SEC * (1 + random.random() * 0.6)
+                utils.logger.info(f"[keyword-gap] 词间停顿 {_kw_gap:.0f}s，下一个词: {keyword}")
+                await asyncio.sleep(_kw_gap)
             source_keyword_var.set(keyword)
             utils.logger.info(f"[DouYinCrawler.search] Current keyword: {keyword}")
             aweme_list: List[str] = []
             page = 0
             dy_search_id = ""
+            kw_failed = False
             while (page - start_page + 1) * dy_limit_count <= config.CRAWLER_MAX_NOTES_COUNT:
                 if page < start_page:
                     utils.logger.info(f"[DouYinCrawler.search] Skip {page}")
@@ -153,7 +173,12 @@ class DouYinCrawler(AbstractCrawler):
                         utils.logger.info(f"[DouYinCrawler.search] search douyin keyword: {keyword}, page: {page} is empty,{posts_res.get('data')}`")
                         break
                 except DataFetchError:
+                    kw_failed = True
                     utils.logger.error(f"[DouYinCrawler.search] search douyin keyword: {keyword} failed")
+                    break
+                except Exception as ex:  # noqa: BLE001
+                    kw_failed = True
+                    utils.logger.error(f"[DouYinCrawler.search] keyword={keyword} 搜索异常，跳过该词剩余页: {ex}")
                     break
 
                 page += 1
@@ -173,12 +198,21 @@ class DouYinCrawler(AbstractCrawler):
                     await self.get_aweme_media(aweme_item=aweme_info)
                 
                 # Batch get note comments for the current page
-                await self.batch_get_note_comments(page_aweme_list)
+                # ai-sentiment 补丁（2026-09-02 B.1）：评论失败不得波及搜索批已落盘帖子
+                try:
+                    await self.batch_get_note_comments(page_aweme_list)
+                except Exception as ex:  # noqa: BLE001
+                    utils.logger.error(f"[DouYinCrawler.search] keyword={keyword} 评论批次异常（帖子不受影响）: {ex}")
 
                 # Sleep after each page navigation
                 await asyncio.sleep(config.CRAWLER_MAX_SLEEP_SEC)
                 utils.logger.info(f"[DouYinCrawler.search] Sleeping for {config.CRAWLER_MAX_SLEEP_SEC} seconds after page {page-1}")
             utils.logger.info(f"[DouYinCrawler.search] keyword:{keyword}, aweme_list:{aweme_list}")
+            if kw_failed:
+                if kw_breaker.fail(keyword, "douyin search page error"):
+                    return
+            else:
+                kw_breaker.ok()
 
     async def get_specified_awemes(self):
         """Get the information and comments of the specified post from URLs or IDs"""
@@ -225,6 +259,16 @@ class DouYinCrawler(AbstractCrawler):
                 utils.logger.info(f"[DouYinCrawler.get_aweme_detail] Sleeping for {config.CRAWLER_MAX_SLEEP_SEC} seconds after fetching aweme {aweme_id}")
                 return result
             except DataFetchError as ex:
+                # 2026-11-16：detail 接口要求 x-secsdk-web-signature（secsdk 浏览器内 JS 生成，
+                # 无法在 httpx 侧构造），评论接口不要求该签名。此失败只影响「视频元数据刷新」，
+                # 不影响评论采集（batch_get_note_comments 用的是原始 ID 列表）。
+                # 必须降级为 info：ERROR 行里的 "Blocked by …Signature Not Found" 会被
+                # collect_social.last_risk_marker 命中 "blocked" → 误写 4h 冷却。
+                if "Signature Not Found" in str(ex):
+                    utils.logger.info(
+                        "[DouYinCrawler.get_aweme_detail] detail 需 secsdk 签名（已知限制，"
+                        f"跳过元数据刷新，评论照常）aweme={aweme_id}")
+                    return None
                 utils.logger.error(f"[DouYinCrawler.get_aweme_detail] Get aweme detail error: {ex}")
                 return None
             except KeyError as ex:

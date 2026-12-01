@@ -1,0 +1,40 @@
+﻿# 高频增量爬取 - 每日 18:00 执行
+# 批次号 18 → 窗口 [今日 00:00, 今日 18:00)，接在 00:00 全量批的 [前日 00:00, 今日 00:00) 之后
+# 批次期间自动占用手机热点出口，结束后自动归还办公网（scripts\egress_lib.ps1 租约）
+$ErrorActionPreference = "Continue"
+$env:PYTHONUNBUFFERED = "1"   # PS5.1 管道下 python stdout 块缓冲 ~4KB：不加这行，批次跑完前日志像空的（09-02 复盘补）
+$root = "E:\workspace\ai-sentiment"
+# 2026-10-21：计划任务会话里 python tempfile 找不到可用临时目录（tempfile.gettempdir()
+# 抛 FileNotFoundError），导致 sqlite 外部排序 / Playwright mkdtemp 失败。整棵进程树钉到
+# 项目 .tmp（E: 盘可写、与 logs 同卷），不再依赖用户/系统 TEMP。
+$env:TEMP = Join-Path $root ".tmp"
+$env:TMP  = $env:TEMP
+New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
+$py   = Join-Path $root ".venv\Scripts\python.exe"
+$stamp   = Get-Date -Format "yyyy-MM-dd_HHmm"
+$logFile = Join-Path ($root + "\logs") "inc_18_$stamp.log"
+
+"=== 高频增量(18:00)开始 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Out-File -FilePath $logFile -Encoding utf8
+
+$egressOk = $false
+try {
+    . (Join-Path $root "scripts\egress_lib.ps1")
+    Enter-CrawlerEgress -Job "inc18" -LogFile $logFile
+    $egressOk = $true
+} catch {
+    "[egress] 占出口失败，本批按当前网络继续: $($_.Exception.Message)" | Out-File -Append -FilePath $logFile -Encoding utf8
+}
+
+try {
+    # 批次前空转基线（2026-10-22 流量治理）：区分「后台流量」与「爬虫流量」
+    & $py (Join-Path $root "pipeline\traffic_meter.py") --idle 45 --batch inc18 2>&1 |
+        Out-File -Append -FilePath $logFile -Encoding utf8
+
+    # 高频增量：窗口 [今日00:00, 今日18:00)（WINDOW_HOURS["18"]=18）四大主题专项抓取（入口：顶层 crawl_incremental.py）
+    & $py (Join-Path $root "crawl_incremental.py") --batch 18 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
+} finally {
+    if ($egressOk) {
+        try { Exit-CrawlerEgress -Job "inc18" -LogFile $logFile } catch { }
+    }
+    "=== 高频增量(18:00)结束 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Out-File -Append -FilePath $logFile -Encoding utf8
+}

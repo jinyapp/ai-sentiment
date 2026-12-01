@@ -1,0 +1,3414 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>太原舆情 · 日报</title>
+<style>
+  :root{
+    --bg:#f4f3ef; --panel:#ffffff; --panel-2:#faf9f6; --line:#e3e0d8; --line-strong:#cfcbc0;
+    --ink:#1b1b1a; --ink-2:#4a4a46; --ink-3:#8a8880;
+    --neg:#b23a34; --neg-soft:#fbf0ee; --warn:#9a6a1c; --warn-soft:#fbf4e8;
+    --pos:#2f6f4f; --pos-soft:#eef6f1; --neu:#5d6b7a; --neu-soft:#eff2f5;
+    --accent:#2b4a6f; --radius:8px;
+    --mono:ui-monospace,SFMono-Regular,"Cascadia Mono",Menlo,Consolas,monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#141413; --panel:#1c1c1a; --panel-2:#232321; --line:#2e2e2b; --line-strong:#3d3d38;
+      --ink:#ecebe6; --ink-2:#b8b6ae; --ink-3:#83817a;
+      --neg:#e0776f; --neg-soft:#2c1e1c; --warn:#d3a25a; --warn-soft:#2a241a;
+      --pos:#74b996; --pos-soft:#18251f; --neu:#93a3b3; --neu-soft:#1e2429;
+      --accent:#8fb3d9;
+    }
+  }
+  *{box-sizing:border-box}
+  [hidden]{display:none !important}
+  html,body{margin:0;padding:0}
+  body{
+    background:var(--bg); color:var(--ink); font-family:var(--sans);
+    font-size:14px; line-height:1.65; -webkit-font-smoothing:antialiased;
+  }
+  a{color:var(--accent);text-decoration:none}
+  a:hover{text-decoration:underline}
+
+  /* ---------- 顶栏 ---------- */
+  .top{
+    position:sticky; top:0; z-index:20; background:var(--panel);
+    border-bottom:1px solid var(--line); backdrop-filter:saturate(1.4) blur(6px);
+  }
+  .top-in{
+    max-width:1180px; margin:0 auto; padding:12px 24px;
+    display:flex; align-items:center; gap:20px; flex-wrap:wrap;
+  }
+  .brand{display:flex;align-items:baseline;gap:10px;flex:none}
+  .brand b{font-size:16px;letter-spacing:.3px;font-weight:700}
+  .brand span{font-size:12px;color:var(--ink-3);letter-spacing:.6px}
+  .dateline{display:flex;align-items:center;gap:8px;margin-left:auto}
+  .navbtn{
+    width:26px;height:26px;border:1px solid var(--line-strong);background:var(--panel);
+    color:var(--ink-2);border-radius:6px;cursor:pointer;font-size:13px;line-height:1;
+    display:grid;place-items:center;padding:0;
+  }
+  .navbtn:hover:not(:disabled){border-color:var(--ink-3);color:var(--ink)}
+  .navbtn:disabled{opacity:.35;cursor:default}
+  select#day{
+    appearance:none;border:1px solid var(--line-strong);background:var(--panel);
+    color:var(--ink);border-radius:6px;padding:5px 26px 5px 10px;font-size:13px;
+    font-family:inherit;cursor:pointer;
+    background-image:linear-gradient(45deg,transparent 50%,var(--ink-3) 50%),linear-gradient(135deg,var(--ink-3) 50%,transparent 50%);
+    background-position:calc(100% - 15px) 12px,calc(100% - 10px) 12px;
+    background-size:5px 5px,5px 5px;background-repeat:no-repeat;
+  }
+  .stamp{font-size:12px;color:var(--ink-3);font-family:var(--mono)}
+  .tabs{display:flex;gap:2px;background:var(--bg);border:1px solid var(--line);
+        border-radius:6px;padding:2px;flex:none}
+  .tabs button{border:0;background:transparent;color:var(--ink-3);font:inherit;font-size:12.5px;
+        padding:4px 12px;border-radius:4px;cursor:pointer;white-space:nowrap}
+  .tabs button:hover{color:var(--ink)}
+  .tabs button.on{background:var(--panel);color:var(--ink);font-weight:600;
+        box-shadow:0 1px 2px rgba(0,0,0,.08)}
+  .pillbar{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 14px}
+  .pillbar button{border:1px solid var(--line-strong);background:var(--panel);color:var(--ink-2);
+        font:inherit;font-size:12.5px;padding:3px 11px;border-radius:20px;cursor:pointer}
+  .pillbar button.on{border-color:var(--accent);color:var(--accent);font-weight:600;
+        background:color-mix(in srgb,var(--accent) 8%,transparent)}
+
+  /* ---------- 布局 ---------- */
+  .wrap{max-width:1180px;margin:0 auto;padding:24px 24px 80px;display:grid;
+        grid-template-columns:170px minmax(0,1fr);gap:36px;align-items:start}
+  .wrap.no-side{grid-template-columns:minmax(0,1fr)}
+  .side{position:sticky;top:76px}
+  .side h6{margin:0 0 10px;font-size:11px;letter-spacing:1.4px;text-transform:uppercase;color:var(--ink-3);font-weight:600}
+  .side a{
+    display:flex;justify-content:space-between;gap:8px;padding:6px 8px;margin-left:-8px;
+    border-radius:5px;color:var(--ink-2);font-size:13px;border-left:2px solid transparent;
+  }
+  .side a:hover{background:var(--panel-2);text-decoration:none;color:var(--ink)}
+  .side a.on{border-left-color:var(--neg);background:var(--panel);color:var(--ink);font-weight:600}
+  .side a em{font-style:normal;color:var(--ink-3);font-family:var(--mono);font-size:12px}
+  .side .meta{margin-top:22px;padding-top:14px;border-top:1px solid var(--line);font-size:12px;color:var(--ink-3);line-height:1.8}
+
+  /* ---------- 标题 ---------- */
+  .doc-head{margin:0 0 18px}
+  .doc-head h1{margin:0 0 6px;font-size:22px;font-weight:700;letter-spacing:-.2px}
+  .doc-head .sub{color:var(--ink-2);font-size:13px}
+  .doc-head .sub b{font-family:var(--mono);font-weight:600;color:var(--ink)}
+
+  /* ---------- KPI ---------- */
+  .kpis{
+    display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));
+    border:1px solid var(--line);border-radius:var(--radius);background:var(--panel);
+    overflow:hidden;margin-bottom:26px;
+  }
+  .kpi{padding:12px 14px;border-right:1px solid var(--line)}
+  .kpi:last-child{border-right:none}
+  .kpi .k{font-size:11px;color:var(--ink-3);letter-spacing:.5px;margin-bottom:2px}
+  .kpi .v{font-size:21px;font-weight:700;font-family:var(--mono);letter-spacing:-.5px;line-height:1.25}
+  .kpi .n{font-size:11px;color:var(--ink-3)}
+  .kpi.is-neg .v{color:var(--neg)}
+  .kpi.is-ok .v{color:var(--pos)}
+
+  /* ---------- 评论区情绪（P2-2 抽样）卡已移除（2026-11-16）：评论分析统一走
+     事件级聚合（event_comments.py → 事件卡内 wCmBlock），样式见 .ev-body .cm-* ---------- */
+
+  /* ---------- 章节 ---------- */
+  section{margin:0 0 34px;scroll-margin-top:80px}
+  .sec-h{display:flex;align-items:baseline;gap:10px;margin:0 0 4px;padding-bottom:8px;border-bottom:1px solid var(--line-strong)}
+  .sec-h h2{margin:0;font-size:15px;font-weight:700;letter-spacing:.2px}
+  .sec-h .num{font-family:var(--mono);font-size:12px;color:var(--ink-3)}
+  .sec-h .cnt{margin-left:auto;font-size:12px;color:var(--ink-3)}
+  .sec-note{font-size:12.5px;color:var(--ink-3);margin:8px 0 14px}
+
+  /* ---------- 事件卡 ---------- */
+  .ev{
+    background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--neg);
+    border-radius:var(--radius);margin-bottom:10px;overflow:hidden;
+  }
+  .ev.topic{border-left-color:var(--warn)}
+  .ev.single{border-left-color:var(--line-strong)}
+  .ev.absorbed{border-left-color:var(--accent)}
+  .ev-h{display:flex;gap:10px;align-items:flex-start;padding:12px 14px;cursor:pointer;user-select:none}
+  .ev-h:hover{background:var(--panel-2)}
+  .ev-i{font-family:var(--mono);font-size:12px;color:var(--ink-3);padding-top:2px;min-width:16px}
+  .ev-main{flex:1;min-width:0}
+  .ev-t{font-size:14.5px;font-weight:650;line-height:1.45;word-break:break-word}
+  .ev-badges{display:flex;flex-wrap:wrap;gap:5px;margin-top:5px}
+  .ev-m{font-size:12px;color:var(--ink-3);margin-top:6px;display:flex;flex-wrap:wrap;gap:12px}
+  .ev-m b{font-family:var(--mono);font-weight:600;color:var(--ink-2)}
+  .chev{color:var(--ink-3);font-size:11px;padding-top:3px;transition:transform .16s}
+  .ev.open .chev{transform:rotate(90deg)}
+  .ev-body{display:none;padding:0 14px 12px 40px;border-top:1px solid var(--line);background:var(--panel-2)}
+  .ev.open .ev-body{display:block}
+  .ev-body p{margin:10px 0 0;font-size:13px;color:var(--ink-2)}
+  .ev-body .lbl{font-size:11px;letter-spacing:.6px;color:var(--ink-3);text-transform:uppercase;margin-top:12px}
+  .ev-body .sugg{border-left:2px solid var(--warn);padding-left:10px;color:var(--ink-2);font-size:13px}
+
+  .badge{
+    display:inline-flex;align-items:center;gap:4px;font-size:11px;line-height:1.7;
+    padding:1px 7px;border-radius:4px;border:1px solid var(--line-strong);
+    color:var(--ink-2);background:var(--panel);white-space:nowrap;
+  }
+  .badge.neg{color:var(--neg);border-color:color-mix(in srgb,var(--neg) 40%,transparent);background:var(--neg-soft)}
+  .badge.dispute{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 40%,transparent);background:var(--warn-soft)}
+  .badge.pos{color:var(--pos);border-color:color-mix(in srgb,var(--pos) 40%,transparent);background:var(--pos-soft)}
+  .badge.neu{color:var(--neu);background:var(--neu-soft)}
+  .badge.risk-high{background:var(--neg);border-color:var(--neg);color:#fff;font-weight:600}
+  .badge.risk-mid{color:var(--neg);border-color:color-mix(in srgb,var(--neg) 45%,transparent)}
+  .badge.hot{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 45%,transparent);background:var(--warn-soft)}
+  .badge.src{color:var(--ink-3)}
+  /* 词云（2026-10-28）：文档频率口径，字号映射帖数，三档 tab */
+  #wc-wrap{margin-top:20px;padding-top:14px;border-top:1px dashed var(--line)}
+  .wc-tabs{display:flex;align-items:center;gap:8px;margin-bottom:10px}
+  .wc-tab{border:1px solid var(--line-strong);background:var(--panel-2);color:var(--ink-2);
+    border-radius:999px;padding:2px 12px;font-size:12px;cursor:pointer;font-family:var(--sans)}
+  .wc-tab.on{background:var(--accent);border-color:var(--accent);color:#fff}
+  .wc-note{color:var(--ink-3);font-size:12px;margin-left:4px}
+  #wc-cloud{position:relative;height:330px;overflow:hidden}
+  .wc-w{position:absolute;cursor:pointer;white-space:nowrap;font-weight:600}
+  .wc-w:hover{text-decoration:underline;text-underline-offset:3px}
+  .wc-cnt{font-size:.42em;opacity:.65;margin-left:1px;font-weight:400}
+  /* 区域热力图（2026-10-28）：SVG 分级填色 + 右侧区县明细 */
+  .geo-flex{display:flex;gap:20px;align-items:flex-start}
+  .geo-map{position:relative;flex:0 0 58%;max-width:640px}
+  .geo-map svg{width:100%;height:auto;display:block}
+  .geo-path{stroke:var(--line-strong);stroke-width:1;cursor:pointer;transition:fill .15s}
+  .geo-path:hover{stroke:var(--ink);stroke-width:1.6}
+  .geo-path.on{stroke:var(--ink);stroke-width:2}
+  .geo-lbl{fill:var(--ink-2);font-size:11px;font-family:var(--sans);pointer-events:none;text-anchor:middle}
+  .geo-lbl-n{fill:var(--ink-3);font-size:10px;font-family:var(--mono);pointer-events:none;text-anchor:middle}
+  .geo-lbl-s{font-size:9.5px}
+  .geo-tip{position:absolute;pointer-events:none;background:var(--ink);color:var(--bg);
+    border-radius:6px;padding:7px 10px;font-size:12px;line-height:1.55;z-index:5;
+    box-shadow:0 4px 14px rgba(0,0,0,.25);display:none;max-width:240px}
+  .geo-tip b{font-size:13px}
+  .geo-side{flex:1;min-width:220px}
+  .geo-side-h{font-size:13px;font-weight:600;color:var(--ink-2);margin-bottom:8px}
+  .geo-tip-x{color:var(--ink-3);font-weight:400;font-size:11px;margin-left:6px}
+  .geo-row{display:flex;align-items:center;gap:8px;padding:4px 6px;border-radius:6px;cursor:pointer;font-size:13px}
+  .geo-row:hover{background:var(--panel-2)}
+  .geo-row.on{background:var(--neg-soft)}
+  .geo-row .nm{flex:0 0 4.5em;color:var(--ink)}
+  .geo-row .bar{flex:1;height:8px;border-radius:4px;background:var(--panel-2);overflow:hidden}
+  .geo-row .bar i{display:block;height:100%;border-radius:4px;background:var(--neg);opacity:.75}
+  .geo-row .v{flex:0 0 7.5em;text-align:right;color:var(--ink-3);font-family:var(--mono);font-size:12px;white-space:nowrap}
+  .geo-detail{margin-top:14px;padding:12px 14px;border:1px solid var(--line);border-radius:var(--radius);
+    background:var(--panel-2);font-size:13px}
+  .geo-detail .d-h{font-weight:600;margin-bottom:6px}
+  .geo-detail .d-ev{padding:4px 0;border-top:1px dashed var(--line)}
+  .geo-detail .d-ev:first-of-type{border-top:none}
+
+  /* ---- 下钻明细弹层（2026-11-13）：词/区县 → 代表帖 ---- */
+  /* 日报视图浅色弹层 */
+  #d-modal{position:fixed;inset:0;z-index:70;display:flex;align-items:center;justify-content:center;
+    background:rgba(15,23,26,.45);backdrop-filter:blur(2px)}
+  #d-modal[hidden]{display:none !important}
+  #d-modal .d-panel{width:min(720px,92vw);max-height:82vh;overflow:auto;background:var(--panel);
+    border:1px solid var(--line-strong);border-radius:var(--radius);padding:16px 20px 14px;
+    box-shadow:0 18px 50px rgba(0,0,0,.22)}
+  #d-modal .d-h{display:flex;align-items:center;gap:10px;font-weight:700;font-size:15.5px;margin-bottom:10px}
+  #d-modal .d-h b{flex:1;min-width:0}
+  .d-x{flex:none;border:1px solid var(--line);background:var(--panel-2);border-radius:6px;
+    padding:4px 12px;font-size:12.5px;cursor:pointer;color:var(--ink-2)}
+  .d-x:hover{border-color:var(--accent);color:var(--accent)}
+  #d-modal .d-f{margin-top:10px;font-size:11.5px;color:var(--ink-3);font-family:var(--mono)}
+  /* 代表帖行（日报浅色 / 大屏深色共用骨架） */
+  .pr-list .pr{padding:7px 0;border-top:1px dashed var(--line)}
+  .pr-list .pr:first-child{border-top:none}
+  .pr-m{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;font-size:12px}
+  .pr-pf{font-style:normal;flex:none;color:var(--accent);border:1px solid color-mix(in srgb,var(--accent) 40%,transparent);
+    border-radius:4px;padding:0 5px;font-size:11px}
+  .pr-t{font-family:var(--mono);color:var(--ink-3);font-size:11.5px}
+  .pr-s{font-style:normal;flex:none;font-size:11px;border-radius:4px;padding:0 5px}
+  .pr-s.s-neg{color:var(--neg);border:1px solid color-mix(in srgb,var(--neg) 40%,transparent)}
+  .pr-s.s-pos{color:#0E9F6E;border:1px solid color-mix(in srgb,#0E9F6E 40%,transparent)}
+  .pr-s.s-neu{color:var(--ink-3);border:1px solid var(--line)}
+  .pr-h{font-family:var(--mono);color:var(--ink-3);font-size:11.5px}
+  .pr-m a{color:var(--accent);font-weight:600;text-decoration:none}
+  .pr-m a:hover{text-decoration:underline}
+  /* 原帖/原稿按钮化（2026-11-13）：原先只有 hover 下划线，视觉上像普通过滤文字，
+     用户不知道能点。改为常驻下划线 + 外链箭头 + 细边框，把它做成明确的可点控件。 */
+  .pr-m a.pr-a{color:var(--accent);font-weight:600;text-decoration:underline;
+    text-underline-offset:3px;text-decoration-thickness:1px;display:inline-flex;
+    align-items:center;gap:3px;padding:1px 6px;border-radius:4px;
+    border:1px solid color-mix(in srgb,var(--accent) 34%,transparent);
+    transition:background .15s,border-color .15s}
+  .pr-m a.pr-a:hover{text-decoration:underline;border-color:var(--accent);
+    background:color-mix(in srgb,var(--accent) 10%,transparent)}
+  .pr-out{font-style:normal;font-size:10.5px;opacity:.85}
+  .pr-nolink{color:var(--ink-3)}
+  /* ---- postBrowser：下钻列表通用组件（2026-11-13）——序号 + 分页 + 检索 + 筛选 + 排序 ---- */
+  .pb-bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:2px 0 8px;font-size:12px}
+  .pb-q{flex:1;min-width:120px;border:1px solid var(--line);border-radius:6px;background:var(--panel-2);
+    color:var(--ink);padding:4px 9px;font-size:12.5px;outline:none}
+  .pb-q:focus{border-color:var(--accent)}
+  .pb-chip{cursor:pointer;border:1px solid var(--line);border-radius:999px;background:transparent;
+    color:var(--ink-2);font-size:11.5px;padding:2px 9px}
+  .pb-chip:hover{border-color:var(--accent);color:var(--accent)}
+  .pb-chip.on{background:var(--accent);border-color:var(--accent);color:#fff}
+  .pb-sort{font-size:11.5px;color:var(--ink-3);font-family:var(--mono)}
+  .pb-sort b{cursor:pointer;color:var(--ink-2);font-weight:600}
+  .pb-sort b.on{color:var(--accent)}
+  .pb-pg{display:flex;gap:6px;align-items:center;justify-content:center;margin-top:10px;font-size:12px;
+    color:var(--ink-2);font-family:var(--mono)}
+  .pb-pg button{cursor:pointer;border:1px solid var(--line);border-radius:6px;background:var(--panel-2);
+    color:var(--ink-2);padding:3px 10px;font-size:12px}
+  .pb-pg button:disabled{opacity:.4;cursor:default}
+  .pb-pg button:not(:disabled):hover{border-color:var(--accent);color:var(--accent)}
+  .pr-no{flex:none;min-width:22px;text-align:right;font-family:var(--mono);color:var(--ink-3);font-size:11.5px}
+  .pr-c{margin-top:3px;font-size:13px;line-height:1.6;color:var(--ink-2);word-break:break-word}
+  .pr-empty{padding:10px 0;font-size:12.5px;color:var(--ink-3)}
+  .geo-legend{display:flex;align-items:center;gap:4px;margin-top:8px;font-size:11px;color:var(--ink-3)}
+  .geo-legend i{width:22px;height:10px;border-radius:2px;display:inline-block;border:1px solid var(--line-strong)}
+  /* 事件持续天数（2026-10-27）：多帖事件跨天可辨认，避免把第 N 天的发酵误读成今天新冒出来的事 */
+  .badge.life{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 45%,transparent);
+    background:color-mix(in srgb,var(--accent) 10%,transparent);font-variant-numeric:tabular-nums}
+
+  /* ---------- 表格 ---------- */
+  .tbl-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:var(--radius);background:var(--panel)}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  thead th{
+    text-align:left;font-weight:600;font-size:11px;letter-spacing:.6px;color:var(--ink-3);
+    text-transform:uppercase;padding:8px 10px;border-bottom:1px solid var(--line-strong);
+    white-space:nowrap;background:var(--panel-2);
+  }
+  tbody td{padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top;color:var(--ink-2)}
+  tbody tr:last-child td{border-bottom:none}
+  tbody tr:hover td{background:var(--panel-2)}
+  td.n{font-family:var(--mono);text-align:right;white-space:nowrap;color:var(--ink)}
+  td.rank{font-family:var(--mono);color:var(--ink-3);width:28px}
+  td.name{color:var(--ink);font-weight:550;min-width:170px;max-width:250px;line-height:1.5}
+  td.sum{color:var(--ink-3);font-size:12.5px;min-width:200px;max-width:300px;line-height:1.6}
+  td.judge{white-space:nowrap}
+  td.judge .badge{display:block;margin-bottom:3px}
+  td.judge .badge:last-child{margin-bottom:0}
+  .lv{font-size:11px;padding:0 5px;border-radius:3px;border:1px solid currentColor;white-space:nowrap}
+  .lv.ty{color:var(--neg)} .lv.prov{color:var(--warn)} .lv.out{color:var(--ink-3)}
+  /* 热榜话题采集状态（P2-1）：未采 = 缺口，用警示色；已采 = 中性灰，不抢注意力 */
+  .cw{font-size:11px;padding:0 5px;border-radius:3px;white-space:nowrap}
+  .cw.ok{color:var(--ink-3);border:1px solid var(--line)}
+  .cw.no{color:var(--warn);border:1px solid currentColor}
+
+  /* ---------- 评论摘录 ---------- */
+  .cms{margin-top:2px}
+  .cm-more{
+    display:block;margin:6px 0 2px;padding:3px 10px;
+    border:1px solid var(--line-strong);background:var(--panel);color:var(--ink-2);
+    font:inherit;font-size:12px;border-radius:14px;cursor:pointer;
+  }
+  .cm-more:hover{border-color:var(--accent);color:var(--accent)}
+  .cm{display:flex;gap:7px;align-items:baseline;padding:5px 0;border-bottom:1px dashed var(--line);font-size:13px}
+  .cm:last-child{border-bottom:none}
+  .cm .cm-t{color:var(--ink-2);flex:1;min-width:0;word-break:break-word}
+  .cm .cm-m{color:var(--ink-3);font-size:11.5px;white-space:nowrap;font-family:var(--mono)}
+
+  /* ---------- 趋势 ---------- */
+  .tcard{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+         padding:12px 14px 8px;overflow:hidden}
+  .tlegend{display:flex;gap:16px;flex-wrap:wrap;font-size:12px;color:var(--ink-3);margin-bottom:4px}
+  .tlegend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+  .tlegend i.ln{width:14px;height:2px;border-radius:1px;vertical-align:3px}
+  #trend-chart svg{display:block;width:100%;height:auto}
+  .tcol{cursor:pointer}
+  .tcol:hover .tbar,.tcol.on .tbar{opacity:.8}
+  .tcap{font-size:12.5px;color:var(--ink-2);border-top:1px solid var(--line);
+        margin-top:6px;padding-top:7px;font-family:var(--mono);line-height:1.7}
+  .tcap b{color:var(--ink)}
+  .tcap .neg{color:var(--neg);font-weight:600}
+  .tgrid{stroke:var(--line);stroke-width:1}
+  .taxis{fill:var(--ink-3);font-size:10.5px;font-family:var(--mono)}
+  .tbar{fill:var(--accent);opacity:.55;transition:opacity .12s}
+  .tline{fill:none;stroke:var(--neg);stroke-width:1.8;stroke-linejoin:round}
+  .tdot{fill:var(--panel);stroke:var(--neg);stroke-width:1.6}
+  /* 分析异常日：负面事件数为「未判」而非 0，折线在该日断开、位置用竖虚线标出 */
+  .tna-line{stroke:var(--warn);stroke-width:1;stroke-dasharray:3 3;opacity:.55}
+  .tna{fill:var(--warn);font-size:9px;font-weight:700}
+
+  /* ---------- 大屏模式（值班室/会议室投屏：深蓝科技风，手动开关，localStorage 记忆） ---------- */
+  html.big{
+    --bg:#0a1626; --panel:#0e1e35; --panel-2:#13273f; --line:#1d3a5c; --line-strong:#2b5182;
+    --ink:#dce9f8; --ink-2:#9cb8d9; --ink-3:#5f7fa8;
+    --neg:#ff7268; --neg-soft:#33211f; --warn:#ffb35c; --warn-soft:#332a18;
+    --pos:#43d99a; --pos-soft:#11301f; --neu:#7fa8cc; --neu-soft:#152a40;
+    --accent:#4da3ff;
+  }
+  html.big body{
+    font-size:16px;
+    background:radial-gradient(1100px 520px at 50% -8%, #14304f 0%, var(--bg) 62%) fixed;
+  }
+  html.big .top{background:rgba(10,22,38,.88)}
+  html.big .doc-head h1{font-size:30px;letter-spacing:.5px;text-shadow:0 0 18px rgba(77,163,255,.35)}
+  html.big .kpi .v{font-size:27px}
+  html.big .kpi .k{font-size:13px}
+  html.big .kpi .n{font-size:12.5px}
+  html.big .sec-h h2{font-size:19px;letter-spacing:1px}
+  html.big .ev-t{font-size:17px}
+  html.big .tbar{filter:drop-shadow(0 0 5px rgba(77,163,255,.45))}
+  html.big .tline{filter:drop-shadow(0 0 5px rgba(255,114,104,.55))}
+  .navbtn.on{border-color:var(--accent);color:var(--accent)}
+  .navbtn.wide{width:auto;padding:0 10px;font-size:12px}
+
+  /* ---------- 大屏视图（值班态势屏 · 2026-10-28 重构）
+     设计稿 1920×1080 固定画布 + 等比缩放（w-stage transform:scale），
+     任何投影仪/分辨率下版式不变形。布局：中央地图为视觉锚点，左列负面事件
+     主内容，右列情感结构/热词/热点，底部热搜播报条（横向滚动）。
+     图表：真浏览器走 ECharts（web/vendor 本地文件，离线可用），
+     jsdom 烟测与 echarts 加载失败时走同款手绘 SVG/CSS 兜底，断言不漂移。 ---------- */
+  body.wall{overflow:hidden}
+  body.wall .top{display:none}
+  body.wall .wrap{max-width:none;padding:0;margin:0;grid-template-columns:minmax(0,1fr)}
+  #view-wall{position:fixed;inset:0;z-index:60;overflow:hidden;background:#070D10}
+  .w-stage{position:absolute;left:50%;top:50%;width:1920px;height:1080px;
+    transform:translate(-50%,-50%);transform-origin:center;
+    display:flex;flex-direction:column;gap:14px;padding:16px 22px 14px;
+    background:
+      radial-gradient(1300px 620px at 50% -10%, rgba(31,84,80,.40) 0%, rgba(10,20,22,0) 62%),
+      radial-gradient(900px 520px at 6% 110%, rgba(24,58,92,.22) 0%, rgba(10,20,22,0) 60%),
+      linear-gradient(180deg,#0B1416 0%,#081013 100%)}
+  .w-stage::before{content:"";position:absolute;inset:0;pointer-events:none;
+    background:
+      repeating-linear-gradient(0deg, rgba(148,196,190,.05) 0 1px, transparent 1px 96px),
+      repeating-linear-gradient(90deg, rgba(148,196,190,.05) 0 1px, transparent 1px 96px);
+    -webkit-mask-image:radial-gradient(1250px 760px at 50% 0%, rgba(0,0,0,.85), rgba(0,0,0,.18) 78%);
+    mask-image:radial-gradient(1250px 760px at 50% 0%, rgba(0,0,0,.85), rgba(0,0,0,.18) 78%)}
+  /* 面板入场（仅进入大屏时播一次） */
+  @keyframes wpin{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+  .w-stage .wp,.w-stage .w-kpi{animation:wpin .5s cubic-bezier(.22,.61,.36,1) both}
+  .w-stage .w-kpi:nth-child(2){animation-delay:.06s}
+  .w-stage .w-kpi:nth-child(3){animation-delay:.12s}
+  .w-stage .w-kpi:nth-child(4){animation-delay:.18s}
+  .w-stage .w-body .wp:nth-child(1),.w-stage .w-body>div:nth-child(2) .wp:nth-child(1){animation-delay:.1s}
+  .w-stage .w-body .wp:nth-child(2),.w-stage .w-body>div:nth-child(2) .wp:nth-child(2){animation-delay:.22s}
+  .w-stage .w-body .wp:nth-child(3){animation-delay:.3s}
+  .w-stage .w-right .wp:nth-child(2){animation-delay:.2s}
+  .w-stage .w-right .wp:nth-child(3){animation-delay:.3s}
+  @media (prefers-reduced-motion: reduce){
+    .w-stage .wp,.w-stage .w-kpi{animation:none}
+    .w-inner{animation:none !important}
+  }
+
+  /* ---------- 顶栏 ---------- */
+  .w-top{flex:none;position:relative;height:70px;display:flex;align-items:center;gap:18px;padding:0 6px 10px}
+  .w-top::after{content:"";position:absolute;left:0;right:0;bottom:0;height:2px;
+    background:linear-gradient(90deg,rgba(52,211,153,0) 0%,rgba(52,211,153,.7) 18%,rgba(52,211,153,.7) 82%,rgba(52,211,153,0) 100%)}
+  .w-top::before{content:"";position:absolute;left:50%;bottom:-3px;width:8px;height:8px;
+    transform:translateX(-50%) rotate(45deg);background:#34D399;box-shadow:0 0 12px rgba(52,211,153,.9);z-index:1}
+  .w-brand{display:flex;flex-direction:column;gap:3px}
+  /* 时间筛选按钮组（2026-11-16）：当日 / 近7天 / 近30天 / 近60天 */
+  .w-range{display:flex;gap:4px;flex:none}
+  .w-rg{background:rgba(52,211,153,.06);border:1px solid #1E3236;border-radius:3px;color:#7C9B9E;
+    font-size:12px;padding:4px 10px;cursor:pointer;letter-spacing:1px;font-weight:600;transition:all .15s}
+  .w-rg:hover{color:#34D399;border-color:#2A5C50}
+  .w-rg.on{color:#0B1512;background:#34D399;border-color:#34D399}
+  .w-brand b{font-size:25px;font-weight:800;color:#EDF6F3;letter-spacing:3px;line-height:1.1;
+    text-shadow:0 0 24px rgba(52,211,153,.25)}
+  .w-brand span{font-size:10.5px;color:#5F7376;letter-spacing:3.5px}
+  .w-title{position:absolute;left:50%;top:42%;transform:translate(-50%,-50%);
+    display:flex;align-items:center;gap:14px;white-space:nowrap}
+  .w-title b{font-weight:600;font-size:15px;letter-spacing:4px;color:#CBEFE0;
+    text-shadow:0 0 18px rgba(52,211,153,.35)}
+  .w-title i{display:block;width:120px;height:1px;background:linear-gradient(90deg,transparent,rgba(52,211,153,.8))}
+  .w-title i:last-child{transform:scaleX(-1)}
+  .w-topright{margin-left:auto;display:flex;align-items:center;gap:16px}
+  .w-win{font-family:var(--mono);font-size:12.5px;color:#6E8285;border:1px solid #1E3236;
+    padding:5px 12px;border-radius:3px;background:rgba(19,27,30,.6);white-space:nowrap}
+  .w-live{display:flex;align-items:center;gap:7px;color:#9FB3B6;font-family:var(--mono);font-size:13px}
+  .w-live i{width:9px;height:9px;border-radius:50%;background:#34D399;
+    box-shadow:0 0 10px rgba(52,211,153,.9);animation:wblink 2s ease-in-out infinite}
+  @keyframes wblink{0%,100%{opacity:1}50%{opacity:.35}}
+  .w-clock{font-family:var(--mono);font-size:21px;color:#34D399;white-space:nowrap;
+    font-variant-numeric:tabular-nums;text-shadow:0 0 16px rgba(52,211,153,.45)}
+  .w-exit{flex:none;border:1px solid #2E3B3E;background:#131C1F;color:#B9C6C8;
+    font:inherit;font-size:13px;padding:6px 14px;border-radius:3px;cursor:pointer}
+  .w-exit:hover{border-color:#F0616D;color:#F0616D}
+
+  /* ---------- 面板外壳：切角括号 + 渐变底 ---------- */
+  .wp{position:relative;background:linear-gradient(180deg,rgba(23,35,38,.82),rgba(12,19,21,.92));
+    border:1px solid #1E3236;border-radius:4px;box-shadow:inset 0 0 34px rgba(52,211,153,.045),0 8px 26px rgba(0,0,0,.35);
+    display:flex;flex-direction:column;min-height:0;min-width:0;overflow:hidden}
+  .wp::before,.wp::after{content:"";position:absolute;width:15px;height:15px;pointer-events:none;
+    border:1px solid rgba(52,211,153,.6);z-index:2}
+  .wp::before{left:-1px;top:-1px;border-right:none;border-bottom:none}
+  .wp::after{right:-1px;bottom:-1px;border-left:none;border-top:none}
+  .wp-h{flex:none;height:38px;padding:0 14px;display:flex;align-items:center;gap:9px;
+    font-size:15px;font-weight:600;color:#DCE9E7;letter-spacing:2px;
+    background:linear-gradient(90deg,rgba(52,211,153,.10),rgba(52,211,153,0) 55%);
+    border-bottom:1px solid #1E3236}
+  .wp-h::before{content:"";flex:none;width:4px;height:15px;border-radius:1px;
+    background:linear-gradient(180deg,#34D399,#0E7A5C);box-shadow:0 0 8px rgba(52,211,153,.8)}
+  .wp-h b{color:#F0616D;font-family:var(--mono);font-weight:800}
+  .wp-tip{margin-left:auto;font-size:11px;color:#5C6B6E;font-weight:400;letter-spacing:0;white-space:nowrap}
+
+  /* ---------- KPI 指标卡（迷你走势 + 环比） ---------- */
+  .w-kpis{flex:none;display:grid;grid-template-columns:repeat(4,1fr);gap:14px;height:104px}
+  .w-kpi{position:relative;border:1px solid #1E3236;border-radius:4px;padding:12px 18px 10px;
+    background:linear-gradient(180deg,rgba(25,39,42,.72),rgba(12,19,21,.9));
+    display:flex;flex-direction:column;justify-content:space-between;min-width:0;overflow:hidden;
+    cursor:pointer;transition:border-color .15s}
+  .w-kpi:hover{border-color:rgba(52,211,153,.55)}
+  .w-kpi::after{content:"";position:absolute;right:0;top:0;width:96px;height:100%;pointer-events:none;
+    background:radial-gradient(130px 76px at 100% 0%, rgba(52,211,153,.10), transparent 70%)}
+  .w-kpi .h{display:flex;align-items:center;gap:8px;color:#8FA0A3;font-size:13.5px;letter-spacing:1px}
+  .w-kpi .h svg{flex:none}
+  .w-kpi .row{display:flex;align-items:flex-end;gap:14px;min-width:0}
+  .w-kpi .n{font-size:42px;font-weight:800;font-family:var(--mono);color:#F2F7F6;line-height:.95;
+    font-variant-numeric:tabular-nums;letter-spacing:-1px;text-shadow:0 0 22px rgba(148,196,190,.18)}
+  .w-kpi .d{font-size:12px;color:#7C8C8F;padding-bottom:4px;white-space:nowrap}
+  .w-kpi .d b{font-weight:700;font-family:var(--mono);font-size:13px}
+  .w-kpi .spark{margin-left:auto;flex:none;align-self:flex-end;opacity:.9}
+  /* 环比语义色：负面事件升=红降=青绿；声量类升=青绿降=灰 */
+  .w-kpi .d .up{color:#F0616D}
+  .w-kpi .d .dn{color:#34D399}
+  .w-kpi .d .up-ok{color:#34D399}
+  .w-kpi .d .dn-ok{color:#7C8C8F}
+  .w-kpi.warn .n{color:#F0616D;text-shadow:0 0 26px rgba(240,97,109,.4)}
+  .w-kpi.warn::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;z-index:1;
+    background:#F0616D;box-shadow:0 0 12px rgba(240,97,109,.7)}
+  .w-kpi.na .n{color:#7C8C8F;font-size:30px;letter-spacing:2px}
+  .w-kpi.na .d{color:#F0616D;font-weight:600}
+  /* 分析闸条（大屏）：一行红色横幅，替代不了数字时就别放数字 */
+  .w-gate{flex:none;display:flex;align-items:center;gap:10px;padding:8px 16px;border-radius:4px;
+    background:rgba(240,97,109,.12);border:1px solid rgba(240,97,109,.55);color:#FF9AA2;
+    font-size:14px;letter-spacing:.5px}
+  .w-gate b{color:#FF7A84;font-weight:700}
+  .w-gate .dot{flex:none;width:8px;height:8px;border-radius:50%;background:#F0616D;
+    box-shadow:0 0 8px #F0616D;animation:wblink 1.6s ease-in-out infinite}
+
+  /* ---------- 分级预警带（大屏 2026-10-28 P0）----------
+     置顶一行回答「有没有事 / 多严重 / 找谁 / 怎么办」：
+     红 = 有高风险事件 · 橙 = 有中风险 · 绿 = 无中高风险。
+     分析链失效时整条隐藏——gate 红条已在回答「看不见 ≠ 没事」，别双重报警。 */
+  .w-alert{flex:none;display:flex;align-items:center;gap:14px;padding:9px 16px;border-radius:4px;
+    font-size:14px;letter-spacing:.4px;border:1px solid transparent;min-width:0}
+  .w-alert .lv{flex:none;font-size:12px;font-weight:700;letter-spacing:3px;padding:2px 10px;border-radius:3px}
+  .w-alert .ttl{flex:none;font-weight:700;white-space:nowrap}
+  .w-alert .sug{flex:1;min-width:0;font-size:13px;letter-spacing:0;white-space:nowrap;
+    overflow:hidden;text-overflow:ellipsis;text-align:right}
+  .w-alert.lv-red{background:rgba(240,97,109,.14);border-color:rgba(240,97,109,.6);color:#FFB4BA;
+    box-shadow:0 0 18px rgba(240,97,109,.12)}
+  .w-alert.lv-red .lv{background:#F0616D;color:#16100F}
+  .w-alert.lv-red .ttl{color:#FF9AA2}
+  .w-alert.lv-orange{background:rgba(240,166,75,.10);border-color:rgba(240,166,75,.5);color:#F5CD9A}
+  .w-alert.lv-orange .lv{background:#F0A64B;color:#16100F}
+  .w-alert.lv-orange .ttl{color:#F0A64B}
+  .w-alert.lv-green{background:rgba(52,211,153,.07);border-color:rgba(52,211,153,.35);color:#9FDCC5}
+  .w-alert.lv-green .lv{background:rgba(52,211,153,.85);color:#0B1A14}
+  .w-alert.lv-green .ttl{color:#7ED9B4}
+  /* 预警带内可点击事件标签（二轮 2026-10-28）：每条高/中风险事件一个 chip，点了看详情 */
+  .w-al-chip{flex:none;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+    cursor:pointer;font-size:13px;letter-spacing:0;padding:2px 10px;border-radius:3px;
+    border:1px solid rgba(255,255,255,.16);background:rgba(0,0,0,.24);transition:border-color .15s}
+  .w-al-chip:hover{border-color:currentColor}
+  .w-al-more{flex:none;font-size:12px;color:inherit;opacity:.75}
+
+  /* ---------- 大屏下钻弹层（二轮 2026-10-28）：点预警带标签 / 事件卡 → 事件详情 ---------- */
+  #w-modal{position:fixed;inset:0;z-index:80;display:flex;align-items:center;justify-content:center;
+    background:rgba(4,10,12,.74)}
+  #w-modal[hidden]{display:none !important}
+  .w-md-panel{width:880px;max-width:92vw;max-height:84vh;overflow:auto;border-radius:6px;
+    background:linear-gradient(180deg,#12211F,#0C1517);border:1px solid #2A4A50;
+    box-shadow:0 18px 60px rgba(0,0,0,.55);padding:0 0 8px}
+  .w-md-h{position:sticky;top:0;display:flex;align-items:center;gap:14px;padding:14px 20px;
+    background:#12211F;border-bottom:1px solid #1E3236;z-index:1}
+  .w-md-h b{flex:1;min-width:0;font-size:18px;font-weight:700;color:#E8F0EF;line-height:1.4;word-break:break-word}
+  .w-md-x{flex:none;border:1px solid #2E3B3E;background:#131C1F;color:#B9C6C8;font:inherit;
+    font-size:13px;padding:5px 13px;border-radius:3px;cursor:pointer}
+  .w-md-x:hover{border-color:#F0616D;color:#F0616D}
+  .w-md-badges{display:flex;gap:6px;flex-wrap:wrap;padding:12px 20px 0}
+  .w-md-sec{padding:12px 20px 0}
+  .w-md-sec i{display:block;font-style:normal;font-size:11px;letter-spacing:2px;color:#5C6B6E;margin-bottom:6px}
+  /* 事件评论区聚合分析（2026-11-16） */
+  .cm-nsrow{display:flex;align-items:center;gap:10px;margin-bottom:8px}
+  .cm-bar{flex:1;height:8px;border-radius:4px;background:#1E3236;overflow:hidden;min-width:80px}
+  .cm-bar i{display:block;height:100%;background:linear-gradient(90deg,#F0616D,#F0A64B);border-radius:4px}
+  .cm-nsv{font-size:12px;color:#F08A93;flex:none;font-weight:600}
+  .cm-sig{flex:none;font-size:11px;padding:2px 8px;border-radius:3px;border:1px solid #1E3236}
+  .cm-sig-高{color:#FF7B85;border-color:#7A2E34;background:rgba(240,97,109,.12)}
+  .cm-sig-中{color:#F0C36D;border-color:#6B5426;background:rgba(240,166,75,.12)}
+  .cm-sig-低{color:#34D399;border-color:#2A5C50;background:rgba(52,211,153,.1)}
+  .cm-digest{margin:0 0 8px;font-size:13px;line-height:1.7;color:#D7E4E2}
+  .cm-vps{display:flex;flex-direction:column;gap:4px;margin-bottom:8px}
+  .cm-vp{display:flex;align-items:baseline;gap:8px;font-size:12.5px}
+  .cm-vp-n{font-family:var(--mono);color:#5C6B6E;flex:none}
+  .cm-vp-t{color:#D7E4E2;flex:1;min-width:0}
+  .cm-vp-tone{flex:none;font-size:11px;color:#7FA8CC;border:1px solid #1E3236;border-radius:3px;padding:1px 6px}
+  .cm-vp-sh{flex:none;font-family:var(--mono);color:#8FA5A8;font-size:11.5px}
+  .cm-dms{display:flex;flex-wrap:wrap;gap:6px;align-items:baseline;font-size:12px}
+  .cm-dms b{color:#F0C36D;font-size:11px;letter-spacing:2px;margin-right:2px}
+  .cm-dms span{color:#C9D8D6;border:1px dashed #1E3236;border-radius:3px;padding:2px 8px}
+  /* 评论区事实线索（2026-11-17）：kind 徽标 + 线索 + 原文引用 + 可信度 */
+  .cm-leads{margin-top:8px;font-size:12px}
+  .cm-leads b{color:#F0A64B;font-size:11px;letter-spacing:1px;display:block;margin-bottom:5px}
+  .cm-lead{display:flex;align-items:baseline;gap:7px;flex-wrap:wrap;padding:4px 0;
+    border-top:1px dashed #1E3236;line-height:1.5}
+  .cm-lead-k{flex:none;font-size:11px;color:#8FA5A8;border:1px solid #1E3236;
+    border-radius:3px;padding:1px 6px}
+  .cm-lead-t{color:#D7E4E2;flex:1;min-width:0}
+  .cm-lead-q{color:#7C8C8F;font-size:11.5px}
+  .cm-lead-c{flex:none;font-size:11px}
+  .cm-lead-c-高{color:#34D399}
+  .cm-lead-c-中{color:#F0C36D}
+  .cm-lead-c-低{color:#7C8C8F}
+  .w-md-sec p{margin:0;font-size:13.5px;line-height:1.7;color:#C9D6D4}
+  .w-md-sec p.sug{color:#D8C08A;border-left:2px solid #F0A64B;padding-left:10px}
+  #w-modal table{width:100%;border-collapse:collapse;font-size:12.5px}
+  #w-modal th{text-align:left;font-size:11px;letter-spacing:1px;color:#5C6B6E;font-weight:600;
+    padding:6px 8px;border-bottom:1px solid #22363A;white-space:nowrap}
+  #w-modal td{padding:6px 8px;border-bottom:1px dashed #1A2B30;color:#B9C6C8;vertical-align:top}
+  #w-modal td.n{font-family:var(--mono);text-align:right;white-space:nowrap}
+  #w-modal a{color:#4DA3FF}
+  .w-md-cm{display:flex;gap:8px;align-items:baseline;padding:5px 0;border-bottom:1px dashed #1A2B30;font-size:13px}
+  .w-md-cm span{flex:1;min-width:0;color:#B9C6C8;line-height:1.6}
+  .w-md-cm em{flex:none;font-style:normal;font-family:var(--mono);font-size:11.5px;color:#5C6B6E}
+  .w-md-f{padding:14px 20px 8px;font-size:12px;color:#5C6B6E;font-family:var(--mono)}
+  /* 事件评论聚合分析进日报事件卡（2026-11-16）：日报是浅色主题，
+     wCmBlock 的深色配色在这里覆写成日报口径 */
+  .ev-body .w-md-sec{padding:10px 0 0}
+  .ev-body .w-md-sec i{color:var(--ink-3)}
+  .ev-body .cm-bar{background:#E3EAE8}
+  .ev-body .cm-nsv{color:var(--neg)}
+  .ev-body .cm-digest{color:var(--ink)}
+  .ev-body .cm-vp-n{color:var(--ink-3)}
+  .ev-body .cm-vp-t{color:var(--ink)}
+  .ev-body .cm-vp-tone{color:var(--accent);border-color:#D7E0DE}
+  .ev-body .cm-vp-sh{color:var(--ink-2)}
+  .ev-body .cm-dms b{color:var(--accent)}
+  .ev-body .cm-dms span{color:var(--ink-2);border-color:#D7E0DE}
+  .ev-body .cm-dms span u{color:var(--accent);text-decoration:none;font-weight:600;margin-right:4px}
+  /* 评论区线索浅色覆写（2026-11-17）：日报是浅主题 */
+  .ev-body .cm-leads b{color:#8a5a10}
+  .ev-body .cm-lead{border-top-color:#D7E0DE}
+  .ev-body .cm-lead-k{color:var(--ink-3);border-color:#D7E0DE}
+  .ev-body .cm-lead-t{color:var(--ink)}
+  .ev-body .cm-lead-q{color:var(--ink-3)}
+  .ev-body .cm-lead-c-高{color:#1D7A46}
+  .ev-body .cm-lead-c-中{color:#8a5a10}
+  .ev-body .cm-lead-c-低{color:var(--ink-3)}
+  /* 大屏弹层内代表帖（2026-11-13 下钻）：深色覆写 */
+  #w-modal .pr-list .pr{border-top-color:#1A2B30}
+  #w-modal .pr-pf{color:#4DA3FF;border-color:#2A4A50}
+  #w-modal .pr-t,#w-modal .pr-h{color:#5C6B6E}
+  #w-modal .pr-s.s-neg{color:#F0616D;border-color:#6B333A}
+  #w-modal .pr-s.s-pos{color:#34D399;border-color:#2A5B52}
+  #w-modal .pr-s.s-neu{color:#7C8C8F;border-color:#2A4A50}
+  #w-modal .pr-c{color:#B9C6C8}
+  #w-modal .pr-empty{color:#7C8C8F}
+  #w-modal .pr-m a.pr-a{color:#4DA3FF;border-color:#2A4A50}
+  #w-modal .pr-m a.pr-a:hover{background:rgba(77,163,255,.12);border-color:#3E7FB8}
+  /* postBrowser 深色（大屏弹层） */
+  #w-modal .pb-q{background:#0D1517;border-color:#2A4A50;color:#DCE9E7}
+  #w-modal .pb-chip{border-color:#2A4A50;color:#9FB3B6}
+  #w-modal .pb-chip.on{background:#3E7FB8;border-color:#3E7FB8;color:#fff}
+  #w-modal .pb-pg button{background:#0D1517;border-color:#2A4A50;color:#9FB3B6}
+  #w-modal .pb-pg button:not(:disabled):hover{border-color:#4DA3FF;color:#4DA3FF}
+  #w-modal .pr-no{color:#5C6B6E}
+  /* 口径切换（热力图 近7天/当日） */
+  .geo-mode{display:inline-flex;gap:0;margin-left:8px;vertical-align:middle}
+  .geo-mode button{cursor:pointer;border:1px solid var(--line-strong);background:var(--panel-2);
+    color:var(--ink-2);font-size:11px;padding:2px 8px}
+  .geo-mode button:first-child{border-radius:5px 0 0 5px}
+  .geo-mode button:last-child{border-radius:0 5px 5px 0;border-left:none}
+  .geo-mode button.on{background:var(--accent);border-color:var(--accent);color:#fff}
+  #w-modal-pg .geo-mode button,.w-h .geo-mode button{background:#0D1517;border-color:#2A4A50;color:#9FB3B6}
+  .wp-h .geo-mode button{background:#0D1517;border-color:#2A4A50;color:#9FB3B6}
+  .wp-h .geo-mode button.on{background:#2E7D6E;border-color:#2E7D6E;color:#fff}
+  #w-modal .w-md-ev{padding:7px 4px;border-bottom:1px dashed #1A2B30;font-size:13.5px;color:#E8F0EF;
+    cursor:pointer;border-radius:4px;line-height:1.5}
+  #w-modal .w-md-ev:hover{background:rgba(52,211,153,.08)}
+  #w-modal .w-md-ev-n{font-family:var(--mono);font-size:11.5px;color:#7C8C8F}
+  /* 弹层与面板头操作按钮（P2 2026-10-28）：纯前端，复制到微信 / 落地成 md */
+  .w-md-act{display:flex;gap:8px;flex-wrap:wrap;padding:14px 20px 0}
+  .w-md-act button,.wp-btn{flex:none;border:1px solid #2E3B3E;background:#131C1F;color:#B9C6C8;
+    font:inherit;font-size:12.5px;padding:5px 12px;border-radius:3px;cursor:pointer;letter-spacing:0}
+  .w-md-act button:hover,.wp-btn:hover{border-color:#34D399;color:#34D399}
+  .w-md-act button:disabled{opacity:.6;cursor:default}
+  .wp-btn{margin-left:10px;font-size:11.5px;padding:3px 10px}
+
+  /* ---------- 主体三栏 ---------- */
+  .w-body{flex:1;min-height:0;display:grid;grid-template-columns:456px minmax(0,1fr) 456px;gap:14px}
+  .w-mid{display:grid;grid-template-rows:minmax(0,1.58fr) minmax(0,1fr);gap:14px;min-height:0;min-width:0}
+  .w-right{display:grid;grid-template-rows:216px minmax(0,1fr) minmax(0,1.04fr);gap:14px;min-height:0;min-width:0}
+
+  /* 滚动区（纵向列表） */
+  .w-scroll{flex:1;min-height:0;overflow:hidden}
+  .w-inner{animation:wup var(--dur,40s) linear infinite}
+  .w-scroll:hover .w-inner{animation-play-state:paused}
+  @keyframes wup{from{transform:translateY(0)}to{transform:translateY(-50%)}}
+  .w-empty{padding:26px;text-align:center;color:#5C6B6E;font-size:14px}
+
+  /* 负面事件：时间线卡片，左侧色条按风险分级 */
+  .w-ev{margin:8px 10px;padding:10px 14px 10px 14px;border-radius:4px;position:relative;
+    background:linear-gradient(180deg,rgba(27,40,43,.72),rgba(13,20,22,.9));
+    border:1px solid #22363B;border-left:3px solid #F0616D;transition:border-color .15s}
+  .w-ev:hover{border-color:rgba(52,211,153,.5);border-left-color:#F0616D}
+  .w-ev.mid{border-left-color:#F0A64B}
+  .w-ev.low{border-left-color:#34D399}
+  .w-ev.risk-high{box-shadow:0 0 16px rgba(240,97,109,.18)}
+  .w-ev-t{font-size:16px;font-weight:700;line-height:1.45;word-break:break-word;color:#E8F0EF}
+  .w-ev-b{margin-top:6px;display:flex;gap:6px;flex-wrap:wrap}
+  .w-ev-s{margin-top:6px;color:#B9C6C8;font-size:13px;line-height:1.6}
+  .w-ev-m{margin-top:6px;color:#7C8C8F;font-size:12px;font-family:var(--mono)}
+  /* 增速语义（P0 2026-10-28）：帖量升=红（要关注）、降=青绿（在退） */
+  .w-ev-m b{color:#C9D6D4;font-weight:700}
+  .w-ev-m .vel-up{color:#F0616D}
+  .w-ev-m .vel-dn{color:#34D399}
+  body.wall .w-ev.geo-hit{border-color:#F0616D;box-shadow:0 0 0 1px rgba(240,97,109,.65),0 0 18px rgba(240,97,109,.25)}
+
+  /* 热点 TOP */
+  .w-hot-it{margin:7px 10px;padding:7px 12px;background:rgba(20,30,33,.7);
+    border:1px solid #1E3236;border-radius:4px;display:flex;gap:10px;align-items:baseline;
+    cursor:pointer;transition:border-color .15s}
+  .w-hot-it:hover{border-color:rgba(52,211,153,.55)}
+  .w-hot-it .rk{font-family:var(--mono);color:#34D399;font-weight:700;flex:none;font-size:13px}
+  .w-hot-it:nth-child(1) .rk,.w-hot-it:nth-child(2) .rk,.w-hot-it:nth-child(3) .rk{color:#F0A64B}
+  .w-hot-it .nm{flex:1;min-width:0;font-size:14px;color:#E8F0EF;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+  .w-hot-it .sc{font-family:var(--mono);color:#7C8C8F;font-size:12px;flex:none}
+  /* 热点行评论风险信号徽标（2026-11-16）：仅 risk_signal=高 时出现 */
+  .cm-sigchip{flex:none;font-size:12px;filter:saturate(1.2)}
+
+  /* ---------- 区域热力（中央主图） ---------- */
+  .w-geo-wrap{flex:1;min-height:0;display:flex;gap:10px;padding:6px 12px 10px;min-height:0}
+  #w-geo-map{flex:1.6;min-width:0;position:relative;min-height:0}
+  #w-geo-rank{flex:1;min-width:0;overflow:hidden;padding-top:8px;display:flex;flex-direction:column}
+  .w-rank-h{flex:none;font-size:11px;color:#5C6B6E;letter-spacing:1px;margin-bottom:6px}
+  /* 兜底 SVG 地图（jsdom / echarts 不可用） */
+  body.wall .geo-path{stroke:#263235;transition:fill .15s}
+  body.wall .geo-path:hover{stroke:#B9C6C8}
+  body.wall .geo-lbl{fill:#9FB3B6}
+  body.wall .geo-lbl-n{fill:#6E8285}
+  body.wall .geo-legend{color:#7C8C8F}
+  body.wall .geo-legend i{border-color:#263235}
+  body.wall .geo-tip{background:#E8ECEC;color:#12211f}
+  /* 排行侧栏复用日报 geo-row，深色覆写 */
+  body.wall .geo-row{color:#B9C6C8;padding:3px 6px;font-size:13px}
+  body.wall .geo-row:hover{background:rgba(52,211,153,.07)}
+  body.wall .geo-row.on{background:rgba(240,97,109,.16)}
+  body.wall .geo-row .nm{color:#DCE9E7}
+  body.wall .geo-row .bar{background:#16232A;height:7px}
+  body.wall .geo-row .bar i{background:linear-gradient(90deg,#0E7A5C,#C24858);opacity:.9}
+  body.wall .geo-row .v{color:#7C8C8F}
+  /* 高风险区县标记（P1 2026-10-28）：地图红圈 + 排行红点，两条渲染路径都有 */
+  .geo-hi-ring{fill:none;stroke:#FF4D5A;stroke-width:1.8;opacity:.9}
+  body.wall .geo-hi-ring{filter:drop-shadow(0 0 6px rgba(255,77,90,.9))}
+  .geo-hi{flex:none;font-size:10.5px;font-family:var(--mono);font-weight:700;color:#0B1A14;
+    background:#F0616D;border-radius:3px;padding:0 4px;line-height:1.5;margin-left:4px}
+
+  /* ---------- 情感结构（HTML 环形，无依赖） ---------- */
+  #w-sent{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;padding:6px 16px}
+  .w-sent-flex{display:flex;align-items:center;gap:26px}
+  .w-donut{width:148px;height:148px;border-radius:50%;position:relative;flex:none;
+    filter:drop-shadow(0 0 16px rgba(240,97,109,.22))}
+  .w-donut::before{content:"";position:absolute;inset:13px;border-radius:50%;background:#0D1517;
+    border:1px solid #1E3236;box-shadow:inset 0 0 14px rgba(0,0,0,.5)}
+  .w-donut-c{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;
+    justify-content:center;z-index:1}
+  .w-donut-c b{font-size:25px;font-family:var(--mono);color:#F0616D;line-height:1.1;
+    font-variant-numeric:tabular-nums}
+  .w-donut-c span{font-size:10.5px;color:#7C8C8F;letter-spacing:1px;margin-top:2px}
+  .w-sent-lg{display:flex;flex-direction:column;gap:8px;min-width:0}
+  .w-sent-lg .sl{display:flex;align-items:center;gap:9px;font-size:13.5px;color:#B9C6C8;white-space:nowrap}
+  .w-sent-lg .sl i{flex:none;width:10px;height:10px;border-radius:2px}
+  .w-sent-lg .sl b{font-family:var(--mono);color:#F2F7F6;font-size:15px;margin-left:2px}
+  .w-sent-lg .sl.t{font-size:11.5px;color:#5C6B6E;margin-top:2px}
+  /* 情感结构可点（2026-11-13）：环形与图例 hover 提示可下钻 */
+  .sl-click{cursor:pointer;transition:filter .15s}
+  .w-sent-lg .sl.sl-click:hover{color:#F2F7F6}
+  .w-sent-lg .sl.sl-click:hover b{color:#4DA3FF}
+  .w-donut.sl-click:hover{filter:brightness(1.15)}
+
+  /* ---------- 词云 ---------- */
+  #w-wc-cloud{flex:1;position:relative;overflow:hidden;min-height:0;padding:2px 8px}
+  body.wall .wc-w{position:absolute;white-space:nowrap;font-weight:600;cursor:default;
+    transition:transform .16s,text-shadow .16s}
+  body.wall .wc-w:hover{transform:scale(1.14);z-index:3;
+    text-shadow:0 0 14px currentColor}
+
+  /* 徽章在深色大屏下的配色（覆盖普通视图的浅色徽章） */
+  body.wall .badge{border-color:#2E3B3E;background:#1A2528;color:#B9C6C8}
+  body.wall .badge.neg{background:rgba(240,97,109,.14);border-color:rgba(240,97,109,.4);color:#F0616D}
+  body.wall .badge.dispute{background:rgba(240,166,75,.14);border-color:rgba(240,166,75,.4);color:#F0A64B}
+  body.wall .badge.pos{background:rgba(52,211,153,.14);border-color:rgba(52,211,153,.4);color:#34D399}
+  body.wall .badge.risk-high{background:rgba(240,97,109,.18);border-color:rgba(240,97,109,.5);color:#F0616D}
+  body.wall .badge.risk-mid{background:rgba(240,166,75,.14);border-color:rgba(240,166,75,.4);color:#F0A64B}
+  body.wall .badge.life{background:rgba(52,211,153,.1);border-color:rgba(52,211,153,.4);color:#5EEAD4}
+  body.wall .badge.hot{background:rgba(240,166,75,.12);border-color:rgba(240,166,75,.4);color:#F0A64B}
+  /* 责任主体徽章（P0 2026-10-28）：领导看卡先找「找谁」，蓝系与风险色区分开 */
+  body.wall .badge.own{background:rgba(77,163,255,.13);border-color:rgba(77,163,255,.42);color:#7FB7E8}
+  /* 处置建议行：事件卡内直接给一句「怎么办」，来源 = LLM 归组的 suggestion */
+  .w-ev-sug{margin-top:5px;display:flex;gap:7px;align-items:baseline;font-size:12.5px;line-height:1.55;color:#D8C08A}
+  .w-ev-sug b{flex:none;color:#F0A64B;font-size:11px;letter-spacing:2px;font-weight:600}
+  /* 评论区风向条（2026-11-16）：事件卡上一眼看出「评论有多少、负面占多少」。
+     数据 = event_comment_stats（事件累计口径）；无聚合数据不渲染，绝不出现空壳 */
+  .w-ev-cm{margin-top:5px;display:flex;align-items:center;gap:8px;font-size:11.5px;color:#8FA3A8}
+  .w-ev-cm .bar{flex:none;width:64px;height:5px;border-radius:3px;background:#1B2A30;
+    overflow:hidden;position:relative}
+  .w-ev-cm .bar i{position:absolute;left:0;top:0;bottom:0;background:#F0616D;border-radius:3px}
+  .w-ev-cm .t{white-space:nowrap}
+  .w-ev-cm .sig-t{flex:none;font-size:10.5px;font-weight:700;letter-spacing:1px;padding:1px 7px;
+    border-radius:3px;background:rgba(240,97,109,.16);color:#FF8A94;border:1px solid rgba(240,97,109,.5)}
+  .w-ev-cm .sig-t.mid{background:rgba(240,166,75,.13);color:#F5CD9A;border-color:rgba(240,166,75,.45)}
+
+  /* ---------- 走势图兜底 SVG 的深色配色（echarts 不可用时） ---------- */
+  body.wall .tgrid{stroke:#22343A;stroke-width:1}
+  body.wall .taxis{fill:#7C8C8F;font-size:11px;font-family:var(--mono)}
+  body.wall .tbar{fill:#34D399;opacity:.7}
+  body.wall .tline{fill:none;stroke:#F0A64B;stroke-width:2;stroke-linejoin:round}
+  body.wall .tdot{fill:#0C1214;stroke:#F0A64B;stroke-width:1.8}
+  #w-trend{flex:1;min-height:0;padding:6px 10px 8px}
+  #w-trend svg{display:block;width:100%;height:100%}
+  /* ECharts 容器：初始隐藏的兜底 SVG 由 renderWallCharts 接管时清空 */
+  .w-ec{width:100%;height:100%}
+
+
+
+  /* ---------- 提示条 ---------- */
+  .empty{
+    display:flex;gap:10px;align-items:center;padding:14px 16px;border-radius:var(--radius);
+    background:var(--pos-soft);border:1px solid color-mix(in srgb,var(--pos) 30%,transparent);
+    color:var(--pos);font-size:13.5px;font-weight:550;
+  }
+  .empty.warn{background:var(--warn-soft);border-color:color-mix(in srgb,var(--warn) 30%,transparent);color:var(--warn)}
+  .empty.mute{background:var(--panel-2);border-color:var(--line);color:var(--ink-3);font-weight:400}
+  /* 分析闸：分析链失效时的红色拦截条（2026-10-27）。与 .empty.warn 区分开——
+     「警告」是可以带着看，「分析不可用」是结论本身不成立，必须用负面色。 */
+  .empty.gate{
+    background:var(--neg-soft);border:1px solid color-mix(in srgb,var(--neg) 45%,transparent);
+    color:var(--neg);align-items:flex-start;line-height:1.7;
+  }
+  .empty.gate b{font-weight:700}
+  .kpi.is-na .v{color:var(--ink-3)}
+  .kpi.is-na .n{color:var(--neg);font-weight:600}
+  .foot-note{font-size:12px;color:var(--ink-3);margin-top:10px;line-height:1.75}
+  .foot-note b{color:var(--ink-2)}
+
+  /* ---------- 研判 ---------- */
+  .md{
+    background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+    padding:16px 20px;
+  }
+  .md h3{margin:18px 0 6px;font-size:13.5px;font-weight:700;color:var(--ink)}
+  .md h3:first-child{margin-top:0}
+  .md > h3:first-child{font-size:16px;letter-spacing:-.2px}
+  .md table{font-size:12.5px}
+  .md table th, .md table td{white-space:nowrap;padding:7px 10px}
+  .md table td:last-child, .md table th:last-child{white-space:normal;min-width:220px}
+  .md p{margin:6px 0;font-size:13.5px;color:var(--ink-2)}
+  .md ul{margin:6px 0;padding-left:20px}
+  .md li{margin:4px 0;font-size:13.5px;color:var(--ink-2)}
+  .md strong{color:var(--ink);font-weight:650}
+  .md hr{border:none;border-top:1px solid var(--line);margin:14px 0}
+
+  /* ---------- 页脚 ---------- */
+  .page-foot{margin-top:40px;padding-top:14px;border-top:1px solid var(--line);
+             font-size:12px;color:var(--ink-3);display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
+
+  @media (max-width:900px){
+    .wrap{grid-template-columns:1fr;gap:18px;padding:18px 16px 60px}
+    .side{display:none}
+    .top-in{padding:10px 16px;gap:12px}
+    .brand span{display:none}
+    .ev-body{padding-left:14px}
+  }
+  /* ---------- 手机（≤600px） ---------- */
+  @media (max-width:600px){
+    body{font-size:13px}
+    .top-in{padding:8px 12px;gap:8px}
+    .brand b{font-size:14px}
+    .stamp{display:none}
+    .tabs button{padding:4px 9px}
+    .navbtn{width:24px;height:24px}
+    .wrap{padding:14px 12px 60px}
+    .doc-head h1{font-size:18px}
+    .doc-head .sub{font-size:12px;word-break:break-all}
+    .kpis{grid-template-columns:repeat(3,1fr)}
+    .kpi{padding:9px 10px}
+    .kpi .v{font-size:17px}
+    .kpi .n{font-size:10px}
+    .ev-h{padding:10px 12px}
+    .ev-i{display:none}
+    .ev-body{padding:0 12px 10px 14px}
+    .ev-t{font-size:13.5px}
+    td.name{min-width:0;max-width:none}
+    th.sum,td.sum{display:none}
+    .md{padding:12px 14px}
+    .md table td:last-child,.md table th:last-child{min-width:120px}
+    /* 趋势图在手机上横向可滑，避免坐标字号被压到看不清 */
+    #trend-chart{overflow-x:auto;-webkit-overflow-scrolling:touch}
+    #trend-chart svg{min-width:520px}
+  }
+  /* ---------- 大屏（≥1600px）：值班室/会议室投屏，放宽版心加大字号 ---------- */
+  @media (min-width:1600px){
+    body{font-size:15px}
+    .wrap{max-width:1600px;grid-template-columns:210px minmax(0,1fr);gap:44px}
+    .top-in{max-width:1600px}
+    .doc-head h1{font-size:26px}
+    .kpi{padding:16px 20px}
+    .kpi .v{font-size:26px}
+    .kpi .k{font-size:12px}
+    .ev{margin-bottom:14px}
+    .ev-t{font-size:16px}
+    .ev-body p{font-size:14px}
+    .cm{font-size:14px}
+    table{font-size:13.5px}
+    td.name{max-width:380px}
+    td.sum{max-width:440px;font-size:13px}
+    .md p,.md li{font-size:14.5px}
+    .sec-h h2{font-size:17px}
+  }
+  @media print{
+    .top,.side{display:none} .wrap{display:block;padding:0;max-width:none}
+    body{background:#fff} .ev,.tbl-wrap,.md,.kpis{break-inside:avoid}
+    .ev-body{display:block !important}
+  }
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="top-in">
+    <div class="brand"><b>太原舆情 · 日报</b><span>AI-SENTIMENT DAILY</span></div>
+    <div class="tabs">
+      <button data-view="report" class="on">日报</button>
+      <button data-view="briefs">批次简报</button>
+    </div>
+    <div class="dateline">
+      <button class="navbtn wide" id="bigmode" title="值班态势大屏：事件为主、自动滚动、实时时钟；Esc 或「退出」返回">🖥 大屏</button>
+      <button class="navbtn" id="prev" title="前一天（←）">‹</button>
+      <select id="day"></select>
+      <button class="navbtn" id="next" title="后一天（→）">›</button>
+      <span class="stamp" id="stamp"></span>
+    </div>
+  </div>
+</header>
+
+<div class="wrap">
+  <nav class="side">
+    <h6>本期目录</h6>
+    <a href="#trend">近期趋势</a>
+    <a href="#neg">负面舆情事件 <em id="c-neg">0</em></a>
+    <a href="#hot">热点事件 <em id="c-hot">0</em></a>
+    <a href="#insight">风险研判</a>
+    <div class="meta" id="side-meta"></div>
+  </nav>
+
+  <main id="main">
+    <div id="view-report">
+    <div class="doc-head">
+      <h1 id="doc-title">太原舆情日报</h1>
+      <div class="sub" id="doc-sub"></div>
+    </div>
+
+    <div class="empty warn" id="no-data" hidden style="margin-bottom:18px"></div>
+    <div class="empty gate" id="ana-gate" hidden style="margin-bottom:18px"></div>
+
+    <div class="kpis" id="kpis"></div>
+
+    <section id="trend">
+      <div class="sec-h"><span class="num">01</span><h2>近期趋势</h2>
+        <span class="cnt" id="trend-cnt"></span></div>
+      <div class="sec-note">柱 = 属地帖数（左轴）· 红线 = 负面事件数（右轴）。点任意一天看当日明细；天数按「有日报的期数」计，跳过无日报日期。</div>
+      <div class="pillbar" id="trend-range">
+        <button data-n="7" class="on">近 7 期</button>
+        <button data-n="14">近 14 期</button>
+        <button data-n="30">近 30 期</button>
+      </div>
+      <div class="tcard">
+        <div class="tlegend">
+          <span><i style="background:var(--accent)"></i>属地帖数</span>
+          <span><i class="ln" style="background:var(--neg)"></i>负面事件数</span>
+        </div>
+        <div id="trend-chart"></div>
+        <div class="tcap" id="trend-cap"></div>
+      </div>
+    </section>
+
+    <section id="neg">
+      <div class="sec-h"><span class="num">02</span><h2>负面舆情事件</h2>
+        <span class="cnt" id="neg-cnt"></span></div>
+      <div class="sec-note">按「太原属地 ∧ 情感负面/争议」筛选，综合热度 = 互动 + 报道加权 + 热榜加权。</div>
+      <div id="neg-list"></div>
+    </section>
+
+    <section id="hot">
+      <div class="sec-h"><span class="num">03</span><h2>热点事件</h2>
+        <span class="cnt" id="hot-cnt"></span></div>
+      <div class="sec-note">事件来源三类：多帖归组（模型把多篇稿件合成一个事件）· 热搜话题 · 单帖。同一帖只归属一条事件。</div>
+      <div id="hot-body"></div>
+      <div id="wc-wrap" hidden>
+        <div class="wc-tabs">
+          <button class="wc-tab on" data-k="all" type="button">全部</button>
+          <button class="wc-tab" data-k="neg" type="button">负面</button>
+          <button class="wc-tab" data-k="pos" type="button">正面</button>
+          <span class="wc-note" id="wc-note"></span>
+        </div>
+        <div id="wc-cloud"></div>
+      </div>
+    </section>
+
+    <section id="central">
+      <div class="sec-h"><span class="num">04</span><h2>央媒看太原</h2>
+        <span class="cnt" id="central-cnt"></span></div>
+      <div class="sec-note">口径：央媒驻晋机构（央广网·山西 / 新华网·山西 / 人民网·山西 / 中新网·山西）稿件中，标题或正文命中太原属地词的部分；仅发稿地电头（「新华网太原X月X日电」）不计。与社媒帖综合计入上方事件，本节只做央媒单口径陈列。</div>
+      <div id="central-body"></div>
+    </section>
+
+    <section id="geo">
+      <div class="sec-h"><span class="num">05</span><h2>区域热力</h2>
+        <span class="cnt" id="geo-cnt"></span>
+        <span class="geo-mode" id="geo-mode" title="切换统计口径"></span></div>
+      <div class="sec-note" id="geo-note">滚动 7 天窗口（与顶部 KPI 的当日口径不同）· 区县词直接命中 &gt; 地标折算；未定位帖不硬归，比例见脚注。颜色越深 = 负面帖越多，点击区县看事件与相关帖。</div>
+      <div class="geo-flex">
+        <div class="geo-map" id="geo-map"></div>
+        <div class="geo-side">
+          <div class="geo-side-h">区县明细 <span class="geo-tip">点击地图或表头排序</span></div>
+          <div id="geo-list"></div>
+        </div>
+      </div>
+      <div class="geo-detail" id="geo-detail" hidden></div>
+    </section>
+
+    <section id="insight">
+      <div class="sec-h"><span class="num">06</span><h2>网友观点与风险研判</h2></div>
+      <div class="md" id="insight-body"></div>
+    </section>
+
+    <div class="page-foot">
+      <span id="foot-left"></span>
+      <span>数据与 markdown 报告同源 · 页面模板固定，每日只更新数据文件</span>
+    </div>
+    </div>
+
+    <div id="view-briefs" hidden>
+      <div class="doc-head">
+        <h1 id="b-title">批次简报</h1>
+        <div class="sub" id="b-sub"></div>
+      </div>
+      <div class="pillbar" id="b-pills"></div>
+      <div class="md" id="b-body"></div>
+      <div class="page-foot">
+        <span id="b-foot"></span>
+        <span>采集批次的过程记录 · 每日成品见「日报」</span>
+      </div>
+    </div>
+
+    <div id="view-wall" hidden>
+      <div class="w-stage" id="w-stage">
+        <header class="w-top">
+          <div class="w-brand"><b>太原舆情 · 态势大屏</b><span>TAIYUAN SENTIMENT RADAR</span></div>
+          <div class="w-title"><i></i><b>属地舆情 · 实时态势</b><i></i></div>
+          <div class="w-topright">
+            <div class="w-range" id="w-range" title="统计窗口：热力图/情感结构为单期口径，其余随筛选聚合"></div>
+            <div class="w-win" id="w-date"></div>
+            <div class="w-live"><i></i><span>实时</span></div>
+            <div class="w-clock" id="w-clock"></div>
+            <button class="w-exit" id="w-exit" title="返回普通视图（Esc）">✕ 退出</button>
+          </div>
+        </header>
+        <div class="w-kpis" id="w-kpis"></div>
+        <div class="w-alert" id="w-alert" hidden></div>
+        <div class="w-gate" id="w-gate" hidden></div>
+        <div class="w-body">
+          <section class="wp">
+            <div class="wp-h">负面舆情事件 <b id="w-neg-n"></b>
+              <span class="wp-tip">自动滚动 · 悬停暂停</span>
+              <button class="wp-btn" id="w-flt-clear" type="button" hidden></button>
+              <button class="wp-btn" id="w-exp" type="button" title="把本期负面事件导出为 markdown">导出简报</button>
+            </div>
+            <div class="w-scroll" id="w-neg-scroll"><div class="w-inner" id="w-neg-list"></div></div>
+          </section>
+          <div class="w-mid">
+            <section class="wp">
+              <div class="wp-h">区域热力 <span class="geo-mode" id="w-geo-mode" title="切换统计口径：顶部 KPI 为当日数"></span> <span class="wp-tip" id="w-geo-tip">色深 = 负面帖数 · 点击区县下钻</span></div>
+              <div class="w-geo-wrap">
+                <div id="w-geo-map"></div>
+                <div id="w-geo-rank"></div>
+              </div>
+            </section>
+            <section class="wp">
+              <div class="wp-h">近 7 期声量走势 <span class="wp-tip">柱 = 属地帖 · 线 = 负面事件数</span></div>
+              <div id="w-trend"></div>
+            </section>
+          </div>
+          <div class="w-right">
+            <section class="wp">
+              <div class="wp-h">属地帖情感结构 <span class="wp-tip" id="w-sent-tip"></span></div>
+              <div id="w-sent"></div>
+            </section>
+            <section class="wp">
+              <div class="wp-h">今日热词 <span class="wp-tip">字号越大 · 提及帖数越多</span></div>
+              <div id="w-wc-cloud"></div>
+            </section>
+            <section class="wp">
+              <div class="wp-h">热点事件 TOP</div>
+              <div class="w-scroll" id="w-hot-scroll"><div class="w-inner" id="w-hot-list"></div></div>
+            </section>
+          </div>
+        </div>
+      </div>
+      <div id="w-modal" hidden></div>
+    </div>
+  </main>
+<div id="d-modal" hidden></div>
+</div>
+
+<script src="data/reports.js"></script>
+<script src="data/agg.js"></script>
+<script src="data/drill.js"></script>
+<script src="data/geo.js"></script>
+<script>
+(function(){
+  "use strict";
+  var STORE = window.__REPORTS__ || null;
+  var DAYS = STORE && STORE.days ? STORE.days : {};
+  var order = Object.keys(DAYS).sort().reverse();
+  var cur = order[0] || null;
+
+  var $ = function(s){ return document.querySelector(s); };
+  var esc = function(s){
+    return String(s == null ? "" : s)
+      .replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")
+      .replace(/"/g,"&quot;");
+  };
+  var num = function(n){ 
+    n = Number(n||0);
+    return n >= 10000 ? (n/10000).toFixed(1).replace(/\.0$/,"") + "万" : String(n);
+  };
+  var fmtTime = function(s){
+    s = String(s||"");
+    return s.length >= 16 ? s.slice(5,16) : s;
+  };
+
+  function sentBadge(s){
+    if(!s) return "";
+    if(s.indexOf("负") === 0) return '<span class="badge neg">负面</span>';
+    if(s.indexOf("争议") >= 0) return '<span class="badge dispute">争议</span>';
+    if(s.indexOf("正") === 0) return '<span class="badge pos">正面</span>';
+    return '<span class="badge neu">' + esc(s) + "</span>";
+  }
+  function riskBadge(r){
+    if(!r) return "";
+    if(r.indexOf("高") === 0) return '<span class="badge risk-high">风险 高</span>';
+    if(r.indexOf("中") === 0) return '<span class="badge risk-mid">风险 中</span>';
+    return '<span class="badge">风险 低</span>';
+  }
+  function hotBadge(h){
+    if(!h || !h.rank) return "";
+    return '<span class="badge hot">热搜 #' + h.rank +
+      (h.heat ? " · " + num(h.heat) : "") + "</span>";
+  }
+  function srcClass(src){
+    if(src === "热搜话题") return " topic";
+    if(src === "单帖") return " single";
+    if(src === "多帖归组") return "";
+    return " absorbed";
+  }
+
+  function evCard(e, i){
+    var nm = (e.name || "").trim();
+    var sum = (e.summary || "").trim();
+    // 单帖事件的「名称」就是摘要前 30 字，正文里再显示一遍是纯重复
+    var showSum = sum && sum.slice(0, 18) !== nm.slice(0, 18);
+    var posts = (e.posts || []).map(function(p){
+      var link = p.url
+        ? '<a href="' + esc(p.url) + '" target="_blank" rel="noopener">' + esc(p.platform) + " 原帖</a>"
+        : esc(p.platform) + " 无链接";
+      return "<tr><td>" + esc(p.platform) + '</td><td class="n">' + fmtTime(p.published_at) +
+        '</td><td class="n">' + num(p.heat) + "</td><td>" + link + "</td></tr>";
+    }).join("");
+    // 热门评论摘录（带评论情感标注；未判不标，用 💬 占位）。
+    // 默认展示前 3 条（与 markdown 版面一致），更多条折叠，「展开更多评论」按钮放出。
+    var cmsHtml = "";
+    var cms = e.comments || [];
+    if(cms.length){
+      var cmRow = function(c){
+        var mark = c.sentiment === "neg" ? "🔴" : c.sentiment === "pos" ? "🟢" : c.sentiment === "neu" ? "⚪" : "💬";
+        return '<div class="cm"><span>' + mark + '</span>' +
+          '<span class="cm-t">「' + esc(c.content) + "」</span>" +
+          '<span class="cm-m">' + esc(c.platform) + " · 赞 " + (c.liked_count || 0) + "</span></div>";
+      };
+      var CM_SHOW = 3;
+      var head = cms.slice(0, CM_SHOW).map(cmRow).join("");
+      var rest = cms.slice(CM_SHOW);
+      var more = rest.length
+        ? '<button type="button" class="cm-more">展开更多评论（' +
+          rest.length + "）</button>" +
+          '<div class="cms cm-rest" hidden>' + rest.map(cmRow).join("") + "</div>"
+        : "";
+      cmsHtml = '<div class="lbl">热门评论（' + cms.length + "）</div>" +
+        '<div class="cms">' + head + "</div>" + more;
+    }
+    return '<article class="ev' + srcClass(e.source) + '" data-i="' + i + '">' +
+      '<div class="ev-h">' +
+        '<span class="ev-i">' + String(i).padStart(2,"0") + "</span>" +
+        '<div class="ev-main">' +
+          '<div class="ev-t">' + esc(e.name) + "</div>" +
+          '<div class="ev-badges">' + sentBadge(e.sentiment) + riskBadge(e.risk) +
+            hotBadge(e.hot) +
+            (e.day_index > 1 && e.first_day
+              ? '<span class="badge life" title="首现 ' + esc(e.first_day) + '，累计 ' +
+                (e.cum_posts || e.post_count || 1) + ' 帖">第' + e.day_index + '天</span>'
+              : "") +
+            (e.source ? '<span class="badge src">' + esc(e.source) + "</span>" : "") +
+          "</div>" +
+          (showSum ? '<div class="ev-m" style="display:block;color:var(--ink-2)">' + esc(sum) + "</div>" : "") +
+          '<div class="ev-m">' +
+            "<span><b>" + (e.post_count||1) + "</b> 帖</span>" +
+            "<span>" + esc(e.platforms || "-") + "</span>" +
+            "<span>综合热度 <b>" + num(e.score) + "</b></span>" +
+            "<span>首发 " + fmtTime(e.first_ts) + "</span>" +
+            (e.owner ? '<span title="责任主体（成员帖多数票）">🏢 ' + esc(e.owner) + "</span>" : "") +
+          "</div>" +
+        "</div>" +
+        '<span class="chev">▶</span>' +
+      "</div>" +
+      '<div class="ev-body">' +
+        (e.suggestion ? '<div class="lbl">处置建议</div><div class="sugg">' + esc(e.suggestion) + "</div>" : "") +
+        // 事件级评论聚合分析（2026-11-16）：event_comments.py 产出，复用大屏弹层的
+        // wCmBlock（同 script 块函数声明提升可达）；浅色覆写见 .ev-body .cm-* 样式
+        wCmBlock(e.cm_analysis) +
+        cmsHtml +
+        '<div class="lbl">源帖（' + (e.posts||[]).length + "）</div>" +
+        '<div class="tbl-wrap" style="margin-top:6px"><table><thead><tr>' +
+          "<th>平台</th><th>发布时间</th><th>热度</th><th>链接</th>" +
+        "</tr></thead><tbody>" + (posts || '<tr><td colspan="4">无源帖</td></tr>') + "</tbody></table></div>" +
+      "</div>" +
+    "</article>";
+  }
+
+  function hotTable(items){
+    if(!items.length) return '<div class="empty mute">本窗口无热点事件。</div>';
+    var rows = items.map(function(e, i){
+      return "<tr>" +
+        '<td class="rank">' + (i+1) + "</td>" +
+        '<td class="name">' + esc(e.name) + "</td>" +
+        "<td>" + (e.source ? '<span class="badge src">' + esc(e.source) + "</span>" : "-") + "</td>" +
+        '<td class="judge">' + sentBadge(e.sentiment) + riskBadge(e.risk) + "</td>" +
+        '<td class="n">' + (e.post_count||1) + "</td>" +
+        '<td class="n">' + num(e.score) + "</td>" +
+        "<td>" + (e.hot ? "<b style=\"font-family:var(--mono)\">#" + e.hot.rank + "</b>" : "-") + "</td>" +
+        '<td class="sum">' + esc((e.summary||"").slice(0,72)) + "</td>" +
+      "</tr>";
+    }).join("");
+    return '<div class="tbl-wrap"><table><thead><tr>' +
+      "<th>#</th><th>事件</th><th>来源</th><th>判定</th><th>帖数</th>" +
+      "<th>热度</th><th>热搜</th><th class=\"sum\">摘要</th>" +
+      "</tr></thead><tbody>" + rows + "</tbody></table></div>";
+  }
+
+  function mdLite(src){
+    var lines = String(src||"").split(/\r?\n/), out = [], inUl = false, i = 0;
+    var inline = function(t){
+      return esc(t)
+        .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+        .replace(/`([^`]+)`/g, '<code style="font-family:var(--mono);font-size:12.5px">$1</code>');
+    };
+    var closeUl = function(){ if(inUl){ out.push("</ul>"); inUl = false; } };
+    var isRow = function(l){ return /^\s*\|/.test(l); };
+    var cells = function(l){
+      return l.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(function(x){ return x.trim(); });
+    };
+    while(i < lines.length){
+      var ln = lines[i], t = ln.trim();
+      if(!t){ closeUl(); i++; continue; }
+      if(isRow(ln)){
+        var block = [];
+        while(i < lines.length && isRow(lines[i])){ block.push(lines[i]); i++; }
+        var body = block, head = null, hasSep = false;
+        if(body.length >= 2 && /^[\s|:\-]+$/.test(body[1]) && body[1].indexOf("-") >= 0){
+          head = body[0]; body = body.slice(2); hasSep = true;
+        }
+        if(hasSep){
+          out.push('<div class="tbl-wrap" style="margin:12px 0"><table><thead><tr>' +
+            cells(head).map(function(h){ return "<th>" + inline(h) + "</th>"; }).join("") +
+            "</tr></thead><tbody>" +
+            body.map(function(r){
+              return "<tr>" + cells(r).map(function(c){
+                return "<td>" + inline(c) + "</td>";
+              }).join("") + "</tr>";
+            }).join("") + "</tbody></table></div>");
+        } else {
+          out.push(body.map(function(r){ return "<p>" + inline(r) + "</p>"; }).join(""));
+        }
+        continue;
+      }
+      if(/^#{1,4}\s/.test(t)){ closeUl(); out.push("<h3>" + inline(t.replace(/^#{1,4}\s+/,"")) + "</h3>"); i++; continue; }
+      if(/^[-*]\s+/.test(t)){ if(!inUl){ out.push("<ul>"); inUl = true; }
+        out.push("<li>" + inline(t.replace(/^[-*]\s+/,"")) + "</li>"); i++; continue; }
+      if(/^---+$/.test(t)){ closeUl(); out.push("<hr>"); i++; continue; }
+      if(/^>\s?/.test(t)){ closeUl(); out.push('<p style="color:var(--ink-3)">' + inline(t.replace(/^>\s?/,"")) + "</p>"); i++; continue; }
+      closeUl(); out.push("<p>" + inline(t) + "</p>"); i++;
+    }
+    closeUl();
+    return out.join("");
+  }
+
+  /* 央媒看太原（2026-11-06）：官媒/自媒体分栏后的单口径视图。
+     央媒山西频道是省级页面，绝大多数稿件与太原无关，因此只列命中属地词（已剥电头）的条目；
+     无稿时明确写「无涉太原稿件」，不拿「央媒条数」充数。 */
+  function centralTable(om){
+    om = om || {};
+    var items = om.central || [];
+    if(!items.length){
+      return '<div class="empty mute">本期央媒涉晋稿 ' + num(om.central_fetched || 0) +
+        ' 条，其中无涉太原稿件。</div>';
+    }
+    var rows = items.map(function(p){
+      var media = p.source || "央媒";
+      // reprint 由后端判（源名有别名：中新网山西=中国新闻网、人民网山西=人民网－山西频道）；
+      // 老数据没有该字段时退回字符串比较。
+      var isReprint = (typeof p.reprint === "boolean")
+        ? p.reprint : (p.media && p.media !== p.source);
+      if(isReprint) media += "（转" + p.media + "）";
+      var t = (p.published_at || "").slice(5, 16);
+      var title = esc(p.title || "");
+      var cell = p.url ? '<a href="' + esc(p.url) + '" target="_blank" rel="noopener">' + title + "</a>" : title;
+      return '<tr><td class="n">' + esc(t) + '</td><td>' + esc(media) +
+        '</td><td class="name">' + cell + "</td></tr>";
+    }).join("");
+    return '<div class="tbl-wrap"><table><thead><tr><th>时间</th><th>媒体</th><th>标题</th></tr></thead><tbody>' +
+      rows + "</tbody></table></div>" +
+      '<div class="foot-note">央媒涉晋稿 ' + num(om.central_fetched || 0) + " 条，其中涉太原 " +
+      items.length + " 条；「转XX」= 央媒转载市媒稿件（首发不是央媒）。</div>";
+  }
+
+  function watchBlock(wa){
+    var items = wa.items || [];
+    if(!items.length) return "";
+    var rows = items.map(function(e, i){
+      var url = e.posts && e.posts[0] ? e.posts[0].url : "";
+      return "<tr>" +
+        '<td class="rank">' + (i+1) + "</td>" +
+        '<td class="name">' + esc(e.name) + "</td>" +
+        "<td>" + sentBadge(e.sentiment) + "</td>" +
+        '<td class="n">' + (e.post_count||1) + "</td>" +
+        '<td class="n">' + num(e.score) + "</td>" +
+        "<td>" + (url ? '<a href="' + esc(url) + '" target="_blank" rel="noopener">原帖</a>' : "-") + "</td>" +
+      "</tr>";
+    }).join("");
+    return '<h3 style="font-size:13px;margin:24px 0 4px;color:var(--ink-2)">关注事件 · 负面情感但事件主体非太原属地</h3>' +
+      '<div class="sec-note" style="margin:0 0 10px">帖子含太原相关信号，但经研判事件不在本地发生（多为本地媒体转发），' +
+      "不作本地负面预警、仅供知晓。</div>" +
+      '<div class="tbl-wrap"><table><thead><tr><th>#</th><th>事件</th><th>情感</th><th>帖数</th>' +
+      "<th>综合热度</th><th>源帖</th></tr></thead><tbody>" + rows + "</tbody></table></div>";
+  }
+
+  /* ================= 近期趋势（纯前端，取自同源 reports.js） ================= */
+  var TRE_N = 7, TRE_SEL = null;   // TRE_N 展示期数；TRE_SEL 选中柱子的下标（点柱看明细）
+
+  function trendRows(endDay, n){
+    // 只取「有日报数据」的期，且不晚于当前查看日；跳过无日报日期（不插空柱，避免读成 0）
+    var list = DAYS_REPORT.filter(function(d){ return d <= endDay; }).sort();
+    return list.slice(-n).map(function(k){
+      var dd = DAYS[k], o = dd.overview || {}, s = o.sentiment || {};
+      var ana = o.analyzed || 0, neg = s.neg || 0;
+      // gate：该日分析链失效（覆盖率低于下限）→ 负面事件数是「未判」而不是 0，
+      // 趋势图必须断开折线，否则会被读成「那天很平静」（2026-10-27 分析闸）。
+      var g = dd.analysis_gate || {};
+      var gated = g.ok === false;
+      var anaN = gated && g.analyzed != null ? g.analyzed : ana;
+      return { day: k, posts: o.local_posts || 0, comments: o.comments || 0,
+               evNeg: (dd.negative || {}).count || 0,
+               pct: anaN ? Math.round(100 * neg / anaN) : 0, neg: neg, ana: anaN,
+               gate: gated, cov: g.coverage == null ? null : g.coverage,
+               ch: o.channels || null, hr: o.local_hit_rate == null ? null : o.local_hit_rate };
+    });
+  }
+
+  function trendCap(r){
+    if(!r) return "";
+    // 采集异常日必须点明：柱高≈0 是数据缺失，不是当天舆情平静
+    var ch = r.ch || {}, chL = (ch.local || {}).posts || 0, chG = (ch.generic || {}).posts || 0;
+    var warn = r.posts === 0
+      ? "　⚠️ 该日无属地帖入库（采集任务未运行或异常），不代表舆情为零"
+      : (r.posts < 20 ? "　⚠️ 该日属地帖异常偏少，数据可能不全，勿与其他日直接比较" : "");
+    // 低柱但采集在跑 → 多半是当天以通用词/媒体词为主（属地率混算时代的假信号）
+    if (chL && chG > chL * 2 && r.posts < 120 && !warn) {
+      warn = "　ℹ️ 该日采集以通用主题词为主（本地定向词仅 " + chL + " 帖、通用 " +
+        chG + " 帖），属地帖少是投放结构所致，不代表舆情变冷";
+    }
+    // 分析异常日：「未判」不能显示成「0 个」（否则曲线凹点会被读成舆情回落）
+    return "<b>" + r.day + "</b>　属地帖 " + r.posts + " · 评论 " + r.comments +
+      (r.gate
+        ? ' · 负面事件 <span class="neg">未判</span><span style="color:var(--warn)">（分析覆盖率 ' +
+          (r.cov == null ? "-" : Math.round(r.cov * 100) + "%") +
+          "，低于下限，已分析 " + r.ana + "/" + r.posts + " · 数字不可用）</span>"
+        : ' · 负面事件 <span class="neg">' + r.evNeg + "</span> 个 · 负面占比 " + r.pct + "%" +
+          "（" + r.neg + "/" + r.ana + " 属地帖已分析）") +
+      (warn ? '<span style="color:var(--warn)">' + warn + "</span>" : "");
+  }
+
+  function renderTrend(endDay, n){
+    var rows = trendRows(endDay, n);
+    var box = $("#trend-chart"), cap = $("#trend-cap"), cnt = $("#trend-cnt");
+    if(rows.length < 2){
+      cnt.textContent = "";
+      box.innerHTML = '<div class="empty mute">趋势图至少需要 2 期日报，当前窗口内 ' + rows.length + " 期。</div>";
+      cap.textContent = "";
+      return;
+    }
+    cnt.textContent = rows.length + " 期（" + rows[0].day.slice(5) + " ~ " +
+      rows[rows.length - 1].day.slice(5) + "）" +
+      (rows.length < n ? " · 已是全部日报数据，更早日期未导出" : "");
+
+    // 只在真有分析异常日时才挂第三条图例，平时不占版面
+    var lg = document.querySelector("#trend .tlegend");
+    if(lg){
+      var old = lg.querySelector(".lg-na");
+      if(old) old.parentNode.removeChild(old);
+      if(rows.some(function(r){ return r.gate; })){
+        var sp = document.createElement("span");
+        sp.className = "lg-na";
+        sp.innerHTML = '<i class="ln" style="background:var(--warn);opacity:.7"></i>分析异常（负面未判）';
+        lg.appendChild(sp);
+      }
+    }
+
+    var W = 720, H = 250, PL = 34, PR = 40, PT = 14, PB = 28;
+    var pw = W - PL - PR, ph = H - PT - PB;
+    var maxP = Math.max.apply(null, rows.map(function(r){ return r.posts; }).concat([1]));
+    var maxE = Math.max.apply(null, rows.map(function(r){ return r.evNeg; }).concat([1]));
+    var stepP = Math.max(10, Math.ceil(maxP / 4 / 10) * 10);
+    var stepE = Math.max(1, Math.ceil(maxE / 4));   // 右轴刻度取整数，避免 0.75 这类读数
+    maxP = stepP * 4; maxE = stepE * 4;
+
+    var bw = pw / rows.length, barW = Math.min(34, Math.max(6, bw * 0.5));
+    var xc = function(i){ return PL + bw * (i + 0.5); };
+    var yP = function(v){ return PT + ph * (1 - v / maxP); };
+    var yE = function(v){ return PT + ph * (1 - v / maxE); };
+
+    var g = [];
+    for(var t = 0; t <= 4; t++){
+      var y = PT + ph * t / 4;
+      g.push('<line class="tgrid" x1="' + PL + '" y1="' + y + '" x2="' + (W - PR) + '" y2="' + y + '"/>');
+      g.push('<text class="taxis" x="' + (PL - 6) + '" y="' + (y + 3.5) + '" text-anchor="end">' +
+        Math.round(maxP * (1 - t / 4)) + "</text>");
+      g.push('<text class="taxis" x="' + (W - PR + 6) + '" y="' + (y + 3.5) + '">' +
+        Math.round(maxE * (1 - t / 4)) + "</text>");
+    }
+    rows.forEach(function(r, i){
+      var h = Math.max(1, ph * (r.posts / maxP));
+      var evTxt = r.gate ? "未判（分析链异常）" : r.evNeg + " 个";
+      g.push('<g class="tcol" data-i="' + i + '"><title>' + r.day + "｜属地帖 " + r.posts +
+        " · 评论 " + r.comments + " · 负面事件 " + evTxt + "</title>" +
+        '<rect class="tbar" x="' + (xc(i) - barW / 2) + '" y="' + (PT + ph - h) +
+          '" width="' + barW + '" height="' + h + '" rx="2"/>' +
+        '<rect x="' + (xc(i) - bw / 2) + '" y="' + PT + '" width="' + bw +
+          '" height="' + ph + '" fill="transparent"/></g>');
+      if(r.gate){          // 分析异常日：竖虚线占位，「这里没有可信的负面数字」
+        g.push('<line class="tna-line" x1="' + xc(i) + '" y1="' + PT + '" x2="' + xc(i) +
+          '" y2="' + (PT + ph) + '"/>');
+        g.push('<text class="tna" x="' + (xc(i) + 4) + '" y="' + (PT + 9) + '">!</text>');
+      }
+    });
+    // 折线按「可信日」分段：遇到分析异常日必须断开。连过去会在图上形成一个凹点，
+    // 被读成「那天舆情回落」，而实际是「那天没分析」（2026-10-27）。
+    var segs = [], curSeg = [];
+    rows.forEach(function(r, i){
+      if(r.gate){
+        if(curSeg.length){ segs.push(curSeg); curSeg = []; }
+        return;
+      }
+      curSeg.push(xc(i) + "," + yE(r.evNeg));
+    });
+    if(curSeg.length) segs.push(curSeg);
+    segs.forEach(function(s){
+      if(s.length > 1) g.push('<polyline class="tline" points="' + s.join(" ") + '"/>');
+    });
+    rows.forEach(function(r, i){
+      if(r.gate) return;
+      g.push('<circle class="tdot" cx="' + xc(i) + '" cy="' + yE(r.evNeg) + '" r="3"/>');
+    });
+    var every = Math.ceil(rows.length / 8);
+    rows.forEach(function(r, i){
+      if(i % every === 0 || i === rows.length - 1)
+        g.push('<text class="taxis" x="' + xc(i) + '" y="' + (H - 8) +
+          '" text-anchor="middle">' + r.day.slice(5) + "</text>");
+    });
+    box.innerHTML = '<svg viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="近期趋势">' +
+      g.join("") + "</svg>";
+
+    var sel = (TRE_SEL != null && TRE_SEL < rows.length) ? TRE_SEL : rows.length - 1;
+    cap.innerHTML = trendCap(rows[sel]);
+    var cols = box.querySelectorAll(".tcol");
+    Array.prototype.forEach.call(cols, function(col){
+      if(Number(col.dataset.i) === sel) col.classList.add("on");
+      col.addEventListener("click", function(){
+        TRE_SEL = Number(col.dataset.i);
+        Array.prototype.forEach.call(cols, function(c){ c.classList.remove("on"); });
+        col.classList.add("on");
+        cap.innerHTML = trendCap(rows[Number(col.dataset.i)]);
+      });
+    });
+  }
+
+  /* ================= 日报视图 ================= */
+  // 全局「评论区情绪」抽样卡已移除（2026-11-16 用户拍板）：把所有事件的评论混在
+  // 一起算一个负面率没有判读价值。评论分析统一走事件级——event_comments.py 聚合
+  // 落 event_comment_stats，report 按 eid 挂进事件 JSON，事件卡展开内直接渲染。
+
+  // ---- 词云（2026-10-28）：阿基米德螺线布局，中心大四周小、互不重叠；
+  //      放不下的词自动缩字号重试，仍放不下就丢弃（标准词云行为）。
+  //      文档频率口径；日报视图与大屏视图共用 layoutCloud，仅配色不同。 ----
+  var _wc = null, _wcKey = "all";
+  var _wcPalette = {
+    all: ["#2b4a6f", "#b23a34", "#2f6f4f", "#9a6a1c", "#5d6b7a", "#7c5ca8", "#a8542f"],
+    neg: ["#b23a34", "#c05621", "#9a6a1c", "#8a2f2b", "#a04b3a", "#7a4444"],
+    pos: ["#2f6f4f", "#2b4a6f", "#3d8f6a", "#5d6b7a", "#2e7d5b"],
+    wall: ["#34D399", "#F0616D", "#F0A64B", "#6EA8FE", "#B78AF7", "#5EEAD4",
+           "#F472B6", "#A3E635"]
+  };
+  function spiralPlace(cx, cy, w, h, pad, placed, W, H){
+    // 椭圆螺线：宽容器横向走得快些，尽量用满版面
+    for(var k = 0; k < 900; k++){
+      var th = k * 0.35, r = 2 + k * 0.9;
+      var x = cx + r * Math.cos(th) * 1.6;
+      var y = cy + r * Math.sin(th) * 0.9;
+      var x1 = x - w / 2, y1 = y - h / 2, x2 = x + w / 2, y2 = y + h / 2;
+      if(x1 < 2 || y1 < 1 || x2 > W - 2 || y2 > H - 1) continue;
+      var hit = false;
+      for(var j = 0; j < placed.length; j++){
+        var p = placed[j];
+        if(x1 < p.x2 + pad && x2 > p.x1 - pad && y1 < p.y2 + pad && y2 > p.y1 - pad){
+          hit = true; break;
+        }
+      }
+      if(!hit) return { x1: x1, y1: y1, x2: x2, y2: y2 };
+    }
+    return null;
+  }
+  function wcMeasure(w, fs){
+    // 字宽估算（不依赖 canvas，jsdom 烟测也能跑）：CJK ≈ 1em（中文字体恒定），
+    // ASCII ≈ 0.6em；再吃掉 4% 余量防临界重叠。中文为主的词云误差可忽略。
+    var px = 0;
+    for(var i = 0; i < w.length; i++) px += w.charCodeAt(i) > 0x2e80 ? fs : fs * 0.6;
+    return px * 1.04;
+  }
+  function layoutCloud(el, items, palette, showCount){
+    el.innerHTML = "";
+    // clientWidth 在 jsdom（烟测）里恒为 0，真实浏览器才 measurable——
+    // 兜底 640×330 让烟测也能验布局算法；真实页面若拿到 0 说明容器不可见，
+    // resize 监听会在可见后重排。
+    var W = el.clientWidth || 640, H = el.clientHeight || 330;
+    if(W < 80 || H < 60 || !items.length) return false;
+    var placed = [];
+    var maxN = items[0].n, minN = items[items.length - 1].n;
+    var cx = W / 2, cy = H / 2;
+    var fsMax = Math.max(16, Math.min(44, H * 0.13));   // 顶格字号随容器高度走
+    items.forEach(function(it, i){
+      var t = maxN > minN
+        ? (Math.sqrt(it.n) - Math.sqrt(minN)) / (Math.sqrt(maxN) - Math.sqrt(minN))
+        : (i === 0 ? 1 : 0.25);
+      var fs = 13 + (fsMax - 13) * t;
+      var box = null;
+      while(fs >= 11){
+        var pad = 2 + fs * 0.12;
+        var w = wcMeasure(it.w, fs) + (showCount ? String(it.n).length * fs * 0.38 + 4 : 0);
+        var h = fs * 1.18;
+        box = spiralPlace(cx, cy, w, h, pad, placed, W, H);
+        if(box) break;
+        // 2026-11-13 修死循环：fs 已到下限 11 仍放不下时，fs*0.82 会被 Math.max(11,…) 顶回 11，
+        // 循环永不终止 → 整页卡死（jsdom 烟测 CPU 满转被杀、真实浏览器直接冻结）。
+        // 到下限仍放不下 = 丢弃该词，与下方 !box return 对齐。
+        if(fs <= 11.01) { box = null; break; }
+        fs = Math.max(11, fs * 0.82);
+      }
+      if(!box) return;   // 实在放不下，丢弃该词
+      placed.push(box);
+      var span = document.createElement("span");
+      span.className = "wc-w";
+      // 下钻（2026-11-13）：词可点击，data-w/data-n 供两个视图的弹层取用
+      span.setAttribute("data-w", it.w);
+      span.setAttribute("data-n", it.n);
+      span.style.cssText = "position:absolute;left:" + box.x1.toFixed(1) +
+        "px;top:" + box.y1.toFixed(1) + "px;font-size:" + fs.toFixed(1) +
+        "px;color:" + palette[i % palette.length] +
+        ";opacity:" + (0.62 + 0.38 * t).toFixed(2);
+      span.title = it.n + " 条帖提到";
+      span.innerHTML = esc(it.w) +
+        (showCount ? '<span class="wc-cnt">' + it.n + "</span>" : "");
+      el.appendChild(span);
+    });
+    return placed.length > 0;
+  }
+  /* ================= 下钻弹层（2026-11-13）：词/区县/话题 → 代表帖（原帖/原稿） =================
+     数据源 web/data/drill.js（window.__DRILL__[日期]，近 20 期滚动，export_web 落盘）；
+     超过保留期的日期显式提示「明细未归档」，词频/热力统计本身不受影响。 */
+  function drillFor(day){
+    var D = window.__DRILL__ || {};
+    return D[day] || null;
+  }
+  /* 异步取当日下钻分片（2026-11-13 全量化后按期分片，点击时才加载）：
+     drill.js 只镜像最新一期；旧期动态注入 data/drill/<day>.js，失败=明细未归档。 */
+  function drillEnsure(day, cb){
+    var D = window.__DRILL__ || {};
+    if(D[day]){ cb(D[day]); return; }
+    var s = document.createElement("script");
+    s.src = "data/drill/" + day + ".js";
+    s.onload = function(){ cb((window.__DRILL__ || {})[day] || null); };
+    s.onerror = function(){ cb(null); };
+    document.head.appendChild(s);
+  }
+  function linkTag(p, linkWord){
+    if(!p.u) return '<span class="pr-nolink">无链接</span>';
+    // 平台名来自 report.PLATFORM_NAME，官媒的值是「官媒网站」。
+    // 2026-11-13 修正：原来判断「p.p === 官网」永不成立，官媒稿被错标成「原帖」。
+    var isSite = /官媒|官网|新闻|日报|晚报|广电|传媒|人民政府/.test(String(p.p || ""));
+    // linkWord：调用方可指定文案（评论弹层用「所在原帖」——评论本身无独立页）
+    var word = linkWord || (isSite ? "原稿" : "原帖");
+    return '<a class="pr-a" href="' + esc(p.u) + '" target="_blank" rel="noopener"' +
+      ' title="在新标签页打开原站页面看全文">' +
+      word + '<i class="pr-out">↗</i></a>';
+  }
+  function sentChip(s){
+    if(s === "neg") return '<i class="pr-s s-neg">负面</i>';
+    if(s === "pos") return '<i class="pr-s s-pos">正面</i>';
+    if(s === "neu") return '<i class="pr-s s-neu">中性</i>';
+    return "";
+  }
+  function postRows(refs, emptyMsg, linkWord){
+    if(!refs || !refs.length)
+      return '<div class="pr-empty">' + (emptyMsg || "无代表帖明细") + "</div>";
+    return '<div class="pr-list">' + refs.map(function(p){
+      return '<div class="pr"><div class="pr-m"><i class="pr-pf">' + esc(p.p || "-") + "</i>" +
+        '<span class="pr-t">' + esc(fmtTime(p.t)) + "</span>" + sentChip(p.s) +
+        (p.h ? '<span class="pr-h">热度 ' + num(p.h) + "</span>" : "") + linkTag(p, linkWord) + "</div>" +
+        '<div class="pr-c">' + esc(p.c || "") + "</div></div>";
+    }).join("") + "</div>";
+  }
+  /* ---- postBrowser（2026-11-13）：下钻列表通用组件 —— 序号 + 分页 + 检索 + 平台/情感筛选 + 排序 ----
+     ids：帖 id 数组（drill 分片里 words/geo/topics/sent/top 都是 id 引用）；
+     dict：drill.posts（id → 帖对象）；opts：{linkWord, pageSize, footnote} */
+  function postBrowser(host, ids, dict, opts){
+    opts = opts || {};
+    var pageSize = opts.pageSize || 8;
+    var st = { page: 1, q: "", pf: "", se: "", sort: "h" };
+    function all(){
+      var arr = [];
+      (ids || []).forEach(function(k){
+        var p = dict ? dict[k] : null;
+        if(p) arr.push({ k: k, p: p });
+      });
+      if(st.pf) arr = arr.filter(function(x){ return x.p.p === st.pf; });
+      if(st.se) arr = arr.filter(function(x){ return x.p.s === st.se; });
+      if(st.q)  arr = arr.filter(function(x){ return String(x.p.c || "").indexOf(st.q) >= 0; });
+      if(st.sort === "t")
+        arr.sort(function(a, b){ return String(b.p.t || "").localeCompare(String(a.p.t || "")); });
+      else
+        arr.sort(function(a, b){ return (b.p.h || 0) - (a.p.h || 0); });
+      return arr;
+    }
+    function chip(label, key, val, on){
+      return '<button class="pb-chip' + (on ? " on" : "") + '" data-k="' + key +
+        '" data-v="' + esc(val) + '" type="button">' + label + "</button>";
+    }
+    function facets(){
+      var pf = {}, se = { neg: 0, neu: 0, pos: 0 };
+      (ids || []).forEach(function(k){
+        var p = dict && dict[k];
+        if(!p) return;
+        pf[p.p || "-"] = (pf[p.p || "-"] || 0) + 1;
+        if(se[p.s] != null) se[p.s]++;
+      });
+      return { pf: pf, se: se };
+    }
+    function renderBar(){
+      var f = facets();
+      var pfs = Object.keys(f.pf).map(function(n){
+        return chip(n + " " + f.pf[n], "pf", n, st.pf === n);
+      }).join("");
+      var ses = [["neg", "负面"], ["neu", "中性"], ["pos", "正面"]].map(function(x){
+        return f.se[x[0]] ? chip(x[1] + " " + f.se[x[0]], "se", x[0], st.se === x[0]) : "";
+      }).join("");
+      host.querySelector(".pb-bar").innerHTML =
+        '<input class="pb-q" type="text" placeholder="在内容中检索…" value="' + esc(st.q) + '"/>' +
+        pfs + ses +
+        '<span class="pb-sort">排序 <b data-s="h" class="' + (st.sort === "h" ? "on" : "") + '">热度</b>' +
+        "·<b data-s=\"t\" class=\"" + (st.sort === "t" ? "on" : "") + '">时间</b></span>';
+    }
+    function renderList(){
+      var arr = all(), pages = Math.max(1, Math.ceil(arr.length / pageSize));
+      if(st.page > pages) st.page = pages;
+      var seg = arr.slice((st.page - 1) * pageSize, st.page * pageSize);
+      host.querySelector(".pb-list").innerHTML = seg.length
+        ? seg.map(function(x, i){
+            var p = x.p, no = (st.page - 1) * pageSize + i + 1;
+            return '<div class="pr"><div class="pr-m"><span class="pr-no">' + no + ".</span>" +
+              '<i class="pr-pf">' + esc(p.p || "-") + "</i>" +
+              '<span class="pr-t">' + esc(fmtTime(p.t)) + "</span>" + sentChip(p.s) +
+              (p.h ? '<span class="pr-h">热度 ' + num(p.h) + "</span>" : "") + linkTag(p, opts.linkWord) +
+              "</div>" + '<div class="pr-c">' + esc(p.c || "") + "</div></div>";
+          }).join("")
+        : '<div class="pr-empty">' + (opts.emptyMsg || "没有符合条件的帖子") + "</div>";
+      host.querySelector(".pb-pg").innerHTML = arr.length > pageSize || st.page > 1
+        ? '<button data-pg="-1" type="button"' + (st.page <= 1 ? " disabled" : "") + ">‹ 上一页</button>" +
+          "<span>第 " + st.page + " / " + pages + " 页 · 共 " + arr.length + " 条</span>" +
+          '<button data-pg="1" type="button"' + (st.page >= pages ? " disabled" : "") + ">下一页 ›</button>"
+        : "<span>共 " + arr.length + " 条</span>";
+    }
+    host.innerHTML = '<div class="pb-bar"></div><div class="pb-list"></div>' +
+      '<div class="pb-pg"></div>' + (opts.footnote ? '<div class="pr-empty" style="padding-top:2px">' + opts.footnote + "</div>" : "");
+    renderBar(); renderList();
+    host.querySelector(".pb-q").addEventListener("input", function(){
+      st.q = this.value.trim(); st.page = 1; renderList();
+    });
+    host.addEventListener("click", function(ev){
+      var c = ev.target.closest ? ev.target.closest(".pb-chip") : null;
+      if(c){
+        var k = c.getAttribute("data-k"), v = c.getAttribute("data-v");
+        st[k] = (st[k] === v ? "" : v); st.page = 1;
+        renderBar(); renderList(); return;
+      }
+      var sb = ev.target.closest ? ev.target.closest(".pb-sort b") : null;
+      if(sb){ st.sort = sb.getAttribute("data-s"); st.page = 1; renderBar(); renderList(); return; }
+      var pg = ev.target.closest ? ev.target.closest(".pb-pg button") : null;
+      if(pg && !pg.disabled){ st.page += Number(pg.getAttribute("data-pg")); renderList(); }
+    });
+  }
+  function drillMiss(){ return "本期的下钻明细未归档（明细仅保留近 20 期），统计数字本身仍有效。"; }
+  // ---- 日报视图弹层（浅色，独立于大屏的 #w-modal） ----
+  function dModalOpen(html){
+    $("#d-modal").innerHTML = '<div class="d-panel" role="dialog" aria-modal="true">' + html + "</div>";
+    $("#d-modal").hidden = false;
+    var x = $("#d-modal .d-x");
+    if(x) x.addEventListener("click", dModalClose);
+  }
+  function dModalClose(){ $("#d-modal").hidden = true; $("#d-modal").innerHTML = ""; }
+  $("#d-modal").addEventListener("click", function(ev){ if(ev.target === this) dModalClose(); });
+  function wcDrillModal(word, n){
+    var title = '<div class="d-h"><b>「' + esc(word) + "」</b>" +
+      '<span class="mute" style="font-weight:400;font-size:13px">' + (n || "?") +
+      ' 条属地帖提到</span><button class="d-x" type="button">✕ 关闭</button></div>';
+    dModalOpen(title + '<div class="pr-empty">明细加载中…</div>');
+    drillEnsure(cur, function(drill){
+      var panel = $("#d-modal .d-panel");
+      if(!panel || $("#d-modal").hidden) return;
+      panel.innerHTML = title;
+      var ids = drill && drill.words ? (drill.words[word] || []) : null;
+      if(ids == null){
+        panel.insertAdjacentHTML("beforeend", '<div class="pr-empty">' + drillMiss() + "</div>");
+      } else {
+        panel.insertAdjacentHTML("beforeend", '<div class="pb-host"></div>');
+        postBrowser(panel.querySelector(".pb-host"), ids, drill.posts || {},
+          { footnote: "全部 " + ids.length + " 条命中帖 · 摘要只截前 150 字，点「原帖/原稿」在新标签打开原站看全文" });
+      }
+      var x = panel.querySelector(".d-x");
+      if(x) x.addEventListener("click", dModalClose);
+    });
+  }
+
+  function renderWordcloud(wc){
+    var wrap = $("#wc-wrap");
+    if(!wc || !wc.words || !(wc.words.all || []).length){ wrap.hidden = true; return; }
+    wrap.hidden = false;
+    _wc = wc; _wcKey = "all";
+    Array.prototype.forEach.call(document.querySelectorAll(".wc-tab"), function(b){
+      b.classList.toggle("on", b.dataset.k === "all");
+    });
+    $("#wc-note").textContent = "属地帖 " + wc.posts + " 条 · 文档频率（提到该词的帖数）· 字号越大提及越多";
+    paintWordcloud();
+  }
+  function paintWordcloud(){
+    var items = (_wc.words[_wcKey] || []).slice();
+    var el = $("#wc-cloud");
+    if(!items.length){
+      el.innerHTML = '<span class="mute" style="font-size:12px">该情感桶暂无可统计词</span>';
+      return;
+    }
+    if(!layoutCloud(el, items, _wcPalette[_wcKey] || _wcPalette.all, true))
+      el.innerHTML = '<span class="mute" style="font-size:12px">词云容器尺寸异常</span>';
+  }
+  // 视口变化后重排（防抖 200ms）
+  var _wcRs = null;
+  window.addEventListener("resize", function(){
+    if(_wc === null || _wcRs) return;
+    _wcRs = setTimeout(function(){ _wcRs = null; paintWordcloud(); }, 200);
+  });
+  $("#wc-wrap").addEventListener("click", function(ev){
+    var w = ev.target.closest ? ev.target.closest(".wc-w") : null;
+    if(w){ wcDrillModal(w.getAttribute("data-w"), Number(w.getAttribute("data-n"))); return; }
+    var b = ev.target.closest(".wc-tab");
+    if(!b) return;
+    _wcKey = b.dataset.k;
+    Array.prototype.forEach.call(document.querySelectorAll(".wc-tab"), function(x){
+      x.classList.toggle("on", x === b);
+    });
+    paintWordcloud();
+  });
+
+  // ---- 区域热力图（2026-10-28）：太原 10 区县 SVG 分级填色 ----
+  // 边界：window.__GEO__（DataV 太原市 GeoJSON，web/data/geo.js）。
+  // 填色 = 近 7 天负面帖数（0 帖为底色）；悬停 tooltip，日报视图点击出事件明细。
+  var _geoRamp = ["#f6f3ec", "#f8ddd8", "#f3b3aa", "#ea867a", "#e05a4d", "#c93a2f"];
+  var _geoRampWall = ["#1e2a2e", "#33262b", "#4c2b31", "#6b333a", "#8d3f47", "#b84a55"];
+  function _geoColor(n, max, dark){
+    if(!n) return dark ? _geoRampWall[0] : _geoRamp[0];
+    var t = max ? Math.ceil(n / max * 5) : 5;
+    return (dark ? _geoRampWall : _geoRamp)[Math.min(5, t)];
+  }
+  function drawGeoMap(box, geo, dark, onPick){
+    var G = window.__GEO__;
+    if(!G || !G.features || !geo || !geo.districts){
+      box.innerHTML = '<div class="w-empty">地理边界数据缺失</div>';
+      return null;
+    }
+    var W = 560, H = 560, PAD = 14;
+    // 包络：等经纬投影 + 纬度中值 cos 校正（太原南北狭长）
+    var minLon = 1e9, maxLon = -1e9, minLat = 1e9, maxLat = -1e9;
+    G.features.forEach(function(f){
+      (function walk(g){
+        if(typeof g[0] === "number"){ minLon = Math.min(minLon, g[0]); maxLon = Math.max(maxLon, g[0]);
+          minLat = Math.min(minLat, g[1]); maxLat = Math.max(maxLat, g[1]); return; }
+        g.forEach(walk);
+      })(f.geometry.coordinates);
+    });
+    var latMid = (minLat + maxLat) / 2, kx = Math.cos(latMid * Math.PI / 180);
+    var dx = (maxLon - minLon) * kx, dy = (maxLat - minLat);
+    var k = Math.min((W - 2 * PAD) / dx, (H - 2 * PAD) / dy);
+    var ox = (W - dx * k) / 2, oy = (H - dy * k) / 2;
+    function proj(pt){
+      return [(ox + (pt[0] - minLon) * kx * k).toFixed(1), (oy + (maxLat - pt[1]) * k).toFixed(1)];
+    }
+    var maxNeg = 0;
+    Object.keys(geo.districts).forEach(function(n){ maxNeg = Math.max(maxNeg, geo.districts[n].neg); });
+    var paths = [], labels = [];
+    G.features.forEach(function(f){
+      var name = f.properties.name;
+      var c = geo.districts[name] || { posts: 0, neg: 0 };
+      var d = "";
+      var bigRing = null, bigN = 0;
+      (function walk(g){
+        if(typeof g[0] === "number") return;
+        if(typeof g[0][0] === "number"){
+          var pts = g.map(proj);
+          d += "M" + pts.map(function(p){ return p[0] + " " + p[1]; }).join("L") + "Z";
+          if(pts.length > bigN){ bigN = pts.length; bigRing = pts; }
+          return;
+        }
+        g.forEach(walk);
+      })(f.geometry.coordinates);
+      paths.push('<path class="geo-path" data-d="' + esc(name) + '" fill="' +
+        _geoColor(c.neg, maxNeg, dark) + '" d="' + d + '"/>');
+      if(bigRing){
+        var xs = bigRing.map(function(p){ return +p[0]; }), ys = bigRing.map(function(p){ return +p[1]; });
+        var x1 = Math.min.apply(null, xs), x2 = Math.max.apply(null, xs);
+        var cx = (x1 + x2) / 2;
+        var cy = (Math.min.apply(null, ys) + Math.max.apply(null, ys)) / 2;
+        // 中心城区（迎泽/杏花岭等）图面很小：只放区名、字号缩小，数值靠 tooltip
+        var small = (x2 - x1) < 52;
+        labels.push('<text class="geo-lbl' + (small ? " geo-lbl-s" : "") + '" x="' + cx + '" y="' + (cy - 2) + '">' +
+          esc(name) + "</text>");
+        if(!small)
+          labels.push('<text class="geo-lbl-n" x="' + cx + '" y="' + (cy + 11) + '">' +
+            (c.posts ? "帖" + c.posts + "·负" + c.neg : "—") + "</text>");
+        // 高风险事件落点（P1 2026-10-28）：红圈标在区县中心，与 echarts 涟漪点同语义
+        var hiN = (c.events || []).filter(function(e){
+          return String(e.risk || "").indexOf("高") === 0; }).length;
+        if(hiN)
+          labels.push('<circle class="geo-hi-ring" cx="' + cx + '" cy="' + cy + '" r="' +
+            (8 + 4 * Math.min(3, hiN)) + '"/>');
+      }
+    });
+    var legend = "";
+    (dark ? _geoRampWall : _geoRamp).forEach(function(clr, i){
+      legend += '<i style="background:' + clr + '"></i>';
+    });
+    box.innerHTML = '<svg viewBox="0 0 ' + W + " " + H + '" preserveAspectRatio="xMidYMid meet">' +
+        paths.join("") + labels.join("") + "</svg>" +
+      '<div class="geo-tip"></div>' +
+      '<div class="geo-legend">负面帖 ' + legend +
+        '<span style="margin-left:6px">0 → ' + maxNeg + "</span></div>";
+    // tooltip（悬停）；点击回调（日报=事件明细，大屏=联动高亮）
+    var tip = box.querySelector(".geo-tip");
+    box.querySelectorAll(".geo-path").forEach(function(p){
+      var name = p.getAttribute("data-d");
+      var c = geo.districts[name] || { posts: 0, neg: 0, singles: 0, events: [] };
+      p.addEventListener("mousemove", function(ev){
+        var rc = box.getBoundingClientRect();
+        var evs = (c.events || []).slice(0, 3).map(function(e){ return "· " + e.name; });
+        tip.innerHTML = "<b>" + esc(name) + "</b><br>帖 " + c.posts + " · 负面 " + c.neg +
+          (c.singles ? " · 单帖负 " + c.singles : "") +
+          (evs.length ? "<br>" + esc(evs.join("<br>")) : "<br>· 无事件归属");
+        tip.style.display = "block";
+        var tx = Math.min(ev.clientX - rc.left + 12, rc.width - 250);
+        tip.style.left = Math.max(0, tx) + "px";
+        tip.style.top = (ev.clientY - rc.top + 12) + "px";
+      });
+      p.addEventListener("mouseleave", function(){ tip.style.display = "none"; });
+      if(onPick) p.addEventListener("click", function(){ onPick(name, c); });
+    });
+    return { paths: box.querySelectorAll(".geo-path") };
+  }
+  /* 日报区域热力（2026-11-13 双口径）：_geoMode = w7(近7天) | d1(当日)，
+     解决「KPI 属地帖 89(当日) vs 热力图迎泽 638(7天)」的口径混淆 */
+  var _geoMode = "w7", _geoData = {};
+  function renderGeo(geo, geoToday){
+    _geoData = { w7: geo, d1: geoToday || null };
+    renderGeoMode();
+  }
+  function renderGeoMode(){
+    var geo = _geoData[_geoMode] || _geoData.w7;
+    var sec = $("#geo");
+    if(!geo || !geo.districts){ sec.hidden = true; return; }
+    sec.hidden = false;
+    var gm = $("#geo-mode");
+    if(gm){
+      gm.innerHTML = '<button data-m="w7" type="button" class="' + (_geoMode === "w7" ? "on" : "") +
+        '">近 7 天</button><button data-m="d1" type="button" class="' + (_geoMode === "d1" ? "on" : "") +
+        '" ' + (_geoData.d1 ? "" : "disabled title=无当日数据") + ">当日</button>";
+    }
+    var dlist = Object.keys(geo.districts).map(function(n){
+      return Object.assign({ name: n }, geo.districts[n]);
+    }).sort(function(a, b){ return (b.neg - a.neg) || (b.posts - a.posts); });
+    var totNeg = dlist.reduce(function(s, x){ return s + x.neg; }, 0);
+    var pct = Math.round(100 * geo.attributed / Math.max(geo.total_local, 1));
+    $("#geo-cnt").textContent = (_geoMode === "d1" ? "当日" : "近 " + geo.window.days + " 天") +
+      " · 归因 " + pct + "% · 负面 " + totNeg;
+    $("#geo-note").textContent = "统计窗口 " + geo.window.start + " ~ " + geo.window.end +
+      " · 属地帖 " + geo.total_local + " 条，区县词直接命中 + 地标折算归因 " + geo.attributed +
+      " 条（" + pct + "%），其余未定位（发帖人未提地名，不硬归）。颜色越深 = 负面帖越多。" +
+      (_geoMode === "w7" && _geoData.d1 ? "与顶部 KPI（当日）口径不同，看当日分布请点右上角「当日」。" : "");
+    var maxN = Math.max.apply(null, dlist.map(function(x){ return x.posts; }).concat([1]));
+    $("#geo-list").innerHTML = dlist.map(function(x, i){
+      return '<div class="geo-row" data-d="' + esc(x.name) + '">' +
+        '<span class="nm">' + esc(x.name) + "</span>" +
+        '<span class="bar"><i style="width:' + Math.round(100 * x.posts / maxN) + '%"></i></span>' +
+        '<span class="v">帖' + x.posts + " · 负" + x.neg + "</span></div>";
+    }).join("");
+    var picked = null;
+    var m = drawGeoMap($("#geo-map"), geo, false, function(name, c){
+      if(picked) picked.classList.remove("on");
+      picked = document.querySelector('.geo-row[data-d="' + name + '"]');
+      if(picked) picked.classList.add("on");
+      var det = $("#geo-detail");
+      det.hidden = false;
+      det.innerHTML = '<div class="d-h">' + esc(name) + " · 近 " + geo.window.days +
+        " 天事件" + ((c.events || []).length ? "（" + c.events.length + "）" : "：无") +
+        '<button class="d-x geo-x" type="button" style="margin-left:auto">✕ 收起</button></div>' +
+        ((c.events || []).map(function(e){
+          return '<div class="d-ev">' + sentBadge(e.sentiment) + riskBadge(e.risk) +
+            " " + esc(e.name) + ' <span class="geo-tip-x">' + e.posts + " 帖 · " +
+            esc(e.first_day || "") + " ~ " + esc(e.last_day || "") + "</span></div>";
+        }).join("") || "") +
+        (c.singles ? '<div class="d-ev">另有 ' + c.singles + " 条不构成事件的负面单帖</div>" : "") +
+        '<div class="d-h" style="margin-top:12px">该区县帖（按热度，可检索/分页）</div>' +
+        '<div class="pb-host"><div class="pr-empty">明细加载中…</div></div>';
+      var gx = det.querySelector(".geo-x");
+      if(gx) gx.addEventListener("click", function(){
+        det.hidden = true; det.innerHTML = "";
+        if(picked){ picked.classList.remove("on"); picked = null; }
+      });
+      // 帖级下钻（2026-11-13 全量化）：区县 → 全部归因帖，分页/检索；当日口径只看当天。
+      // gname 守卫：快速连点两个区县时，晚到的旧回调不得覆盖新选择
+      det.dataset.gname = name;
+      drillEnsure(cur, function(drill){
+        if(det.dataset.gname !== name || det.hidden) return;
+        var ids = drill && drill.geo ? (drill.geo[name] || []) : null;
+        var host = det.querySelector(".pb-host");
+        if(!host) return;
+        host.innerHTML = "";
+        if(ids == null){
+          host.innerHTML = '<div class="pr-empty">' + drillMiss() + "</div>";
+          return;
+        }
+        if(_geoMode === "d1")
+          ids = ids.filter(function(k){
+            var p = (drill.posts || {})[k];
+            return p && String(p.t || "").slice(0, 10) === cur;
+          });
+        postBrowser(host, ids, drill.posts || {},
+          { footnote: _geoMode === "d1"
+            ? "当日归因帖全部 " + ids.length + " 条"
+            : "近 7 天归因帖全部 " + ids.length + " 条（看当日切换右上角口径按钮）" });
+      });
+    });
+    // 列表行与地图联动（容器持久，只绑一次）
+    if(!$("#geo-list").dataset.bound){
+      $("#geo-list").dataset.bound = "1";
+      $("#geo-list").addEventListener("click", function(ev){
+        var row = ev.target.closest(".geo-row");
+        if(!row) return;
+        var p = $("#geo-map").querySelector('.geo-path[data-d="' + row.dataset.d + '"]');
+        if(p) p.dispatchEvent(new Event("click"));
+      });
+    }
+  }
+
+  function renderReport(day){
+    var d = DAYS[day];
+    var ov = d.overview || {}, ng = d.negative || {},
+        ht = d.hot || {}, wa = d.watch || {};
+    var sent = ov.sentiment || {};
+    var negN = ng.count || 0;
+
+    $("#doc-title").textContent = (d.date || day) + " 太原舆情日报";
+    var isBackfill = d.backfilled ||
+      ((d.window || {}).end || "").slice(11, 19) === "23:59:59";
+    $("#doc-sub").innerHTML = "统计窗口 <b>" + esc((d.window||{}).start || "") + " ~ " +
+      esc((d.window||{}).end || "") + "</b>　·　生成于 " + esc(d.generated_at || "") +
+      (d.events_source ? "　·　事件归组：<b>" + esc(d.events_source) + "</b>" : "") +
+      (isBackfill ? "　·　<b>回溯导出</b>" : "");
+    $("#foot-left").textContent = "共 " + DAYS_REPORT.length + " 期日报 · 本页生成于 " + (d.generated_at || "-");
+
+    var negPct = sent.neg && ov.analyzed
+      ? Math.round(100 * sent.neg / ov.analyzed) : 0;
+    var cmSent = ov.comments_sentiment || {}, cmJudged = ov.comments_judged || 0;
+    // 分析闸（2026-10-27）：分析链失效时负面数字一律不可信——
+    // KPI 显示「—/未判」而不是 0，页面顶部挂红色拦截条。gate.ok 缺失视为正常（旧数据）。
+    var gate = d.analysis_gate || {}, gateBad = gate.ok === false;
+    // 采集渠道分桶（2026-10-27）：「属地率」把本地定向词/媒体账号词/需伴随地标词/通用主题词
+    // 混在一个分母里，会随当天跑了哪批词在 6%~76% 之间跳（实测 13 倍），读不出趋势。
+    // 改为只报「定向命中率」（本地定向词桶内），四桶条数另列。
+    var ch = ov.channels || {}, chL = ch.local || {};
+    // 官媒/自媒体分栏（2026-11-06）：历史日期没有这个字段，整节隐藏而不是显示 0 条。
+    var om = d.official_media;
+    var hitRate = ov.local_hit_rate;
+    var hitTxt = (hitRate == null)
+      ? "本地定向词无采集"
+      : "定向命中 " + Math.round(100 * hitRate) + "%（属地 " + (chL.local || 0) + "/" + (chL.posts || 0) + "）";
+    var funnelTxt = Object.keys(ch).length
+      ? "本地定向 " + ((ch.local||{}).posts||0) + " · 伴随 " + ((ch.paired||{}).posts||0) +
+        " · 通用 " + ((ch.generic||{}).posts||0) + " · 媒体 " + ((ch.media||{}).posts||0)
+      : "含非属地 " + num(ov.non_local_posts);
+    var cmSample = ov.comment_sample || {};
+    var kpis = [
+      { k: "属地帖", v: num(ov.local_posts), n: hitTxt },
+      { k: "采集总量", v: num(ov.posts), n: funnelTxt },
+      { k: "相关评论", v: num(ov.comments), n: cmJudged
+          ? "已判情感 " + cmJudged + " 条（抽样，覆盖 " + Math.round(100 * (cmSample.cover || 0)) +
+            "%，非全量）· 负面 " + Math.round(100 * (cmSent.neg||0) / Math.max(cmJudged,1)) + "%"
+          : "仅属地帖 · 情感判别积累中" },
+      gateBad
+        ? { k: "负面事件", v: "—", n: "分析不可用 · 未判", cls: "is-na" }
+        : { k: "负面事件", v: num(negN), n: "多帖 " + (ng.multi||0) + " · 热搜 " + (ng.topic||0) + " · 单帖 " + (ng.single||0), cls: negN ? "is-neg" : "is-ok" },
+      gateBad
+        ? { k: "负面占比", v: "—", n: "仅 " + num(gate.analyzed) + " 条样本，不可外推", cls: "is-na" }
+        : { k: "负面占比", v: negPct + "%", n: (sent.neg||0) + " 负 / " + (sent.neu||0) + " 中 / " + (sent.pos||0) + " 正", cls: negPct >= 20 ? "is-neg" : "" }
+    ];
+    $("#kpis").innerHTML = kpis.map(function(x){
+      return '<div class="kpi ' + (x.cls||"") + '"><div class="k">' + x.k +
+        '</div><div class="v">' + x.v + '</div><div class="n">' + esc(x.n) + "</div></div>";
+    }).join("");
+
+    $("#c-neg").textContent = gateBad ? "未判" : negN;
+    var aggHot = (ht.multi || 0) + (ht.topic || 0);
+    $("#c-hot").textContent = aggHot;
+    $("#side-meta").innerHTML =
+      "帖子 " + num(ov.posts) + " 条<br>属地 " + num(ov.local_posts) + " 条<br>" +
+      (om ? "官媒 " + num(om.local_posts) + " · 自媒体 " + num(om.self_media_local) + "<br>" : "") +
+      (hitRate != null ? "定向命中 " + Math.round(100 * hitRate) + "%<br>" : "") +
+      (gateBad
+        ? "负面事件 <b style=\"color:var(--neg)\">未判</b><br>"
+        : "负面事件 " + negN + " 个<br>") +
+      "聚合热点 " + aggHot + " 个" +
+      ((ov.disabled_platforms||[]).length ? "<br>停采：" + esc(ov.disabled_platforms.join("、")) : "");
+
+    // 该日期库内没有帖子（早期剪枝/任务未运行）——明确说出来，别让 0 被当成「今天很太平」
+    var noData = !ov.posts;
+    $("#no-data").hidden = !noData;
+    if(noData){
+      $("#no-data").textContent = "⚠️ 该日期库内无采集帖子（数据可能已被采集窗口剪枝，或当天任务未运行）；"
+        + "下方仅保留热搜快照，事件与预警为空不代表舆情平静。";
+    }
+
+    // 分析闸红条：没帖子时上面那条已经说明问题，不再叠一条
+    var $gate = $("#ana-gate");
+    if(gateBad && !noData){
+      var cov = gate.coverage == null ? 0 : gate.coverage;
+      var mc = gate.min_cover == null ? 0.8 : gate.min_cover;
+      $gate.hidden = false;
+      $gate.innerHTML = "<span style=\"flex:none\">🔴</span><span>" +
+        "<b>本期分析链异常，负面研判不可用。</b>" +
+        "窗口内属地帖 <b>" + num(gate.local_posts) + "</b> 条，仅 <b>" + num(gate.analyzed) +
+        "</b> 条有分析结果（覆盖率 <b>" + Math.round(cov * 100) + "%</b>，下限 " +
+        Math.round(mc * 100) + "%）。<br>" +
+        "下方「负面事件 / 负面占比 / 风险等级」均为 <b>未判</b>——" +
+        "显示 0 个不代表没有负面，请先排查模型服务与 analyze 任务，再据此下结论。</span>";
+    } else {
+      $gate.hidden = true;
+      $gate.innerHTML = "";
+    }
+
+    var negItems = ng.items || [];
+    $("#neg-cnt").textContent = negN ? negN + " 个事件" : "";
+    if(gateBad) $("#neg-cnt").textContent = "未判 · 分析覆盖不足";
+    if(!negItems.length){
+      $("#neg-list").innerHTML = noData
+        ? '<div class="empty mute">该日期库内无采集数据，无法判断是否存在负面事件（不代表为零）。</div>'
+        : (gateBad
+            ? '<div class="empty gate"><span style="flex:none">🔴</span><span>' +
+              '无法判断：本期分析覆盖率 ' + Math.round((gate.coverage || 0) * 100) + '%，负面研判未完成。' +
+              '<b>这不是「无负面」。</b></span></div>'
+            : '<div class="empty">✅ 本窗口无太原属地负面事件（情感负面/争议 ∧ 事件主体在本地）。</div>');
+    } else {
+      $("#neg-list").innerHTML = (gateBad
+          ? '<div class="foot-note" style="color:var(--neg);font-weight:600">' +
+            "⚠️ 以下事件取自部分已分析的帖子，覆盖不全，仅供参考，不构成当期结论。</div>" : "") +
+        negItems.map(function(e,i){ return evCard(e, i+1); }).join("") +
+        (ng.low_heat_hidden ? '<div class="foot-note">另有 <b>' + ng.low_heat_hidden +
+          "</b> 条近零互动的负面单帖未展示。</div>" : "") +
+        (wa.count ? '<div class="foot-note">另有 <b>' + wa.count +
+          "</b> 条负面内容的事件主体经研判不在太原（本地媒体转发全国/外地新闻），不计入本地负面，见下方。</div>" : "") +
+        watchBlock(wa);
+    }
+
+    $("#hot-cnt").textContent = aggHot + " 个聚合事件 + " + (ht.single||0) + " 条单帖";
+    var hotItems = ht.items || [];
+    $("#hot-body").innerHTML = hotItems.length
+      ? hotItems.map(function(e,i){ return evCard(e, i+1); }).join("")
+      : '<div class="empty mute">本窗口无热点事件。</div>';
+
+    renderWordcloud(d.wordcloud);
+    renderGeo(d.geo, d.geo_today);
+
+    // 央媒看太原：有 official_media 字段才显示（历史日期无此字段 → 整节隐藏）
+    $("#central").hidden = !om;
+    if(om){
+      // 档位构成（2026-11-06 加省媒后）：央媒/省媒/市媒三段都列出来，
+      // 否则「官媒 53 条」看不出里面有多少是省级党报口径。
+      var bt = om.by_tier || {};
+      var parts = Object.keys(bt).sort(function(a,b){ return bt[b]-bt[a]; })
+        .map(function(k){ return k + " " + bt[k]; }).join(" · ");
+      $("#central-cnt").textContent = om.local_posts
+        ? "官媒 " + om.local_posts + " 条" + (parts ? "（" + parts + "）" : "") +
+          " · 央媒涉太原 " + (om.central || []).length + " 条" : "";
+      $("#central-body").innerHTML = centralTable(om);
+    }
+
+    $("#insight-body").innerHTML = d.insight ? mdLite(d.insight)
+      : '<p style="color:var(--ink-3)">本窗口无研判内容（模型未就绪或窗口内无属地帖）。</p>';
+
+    TRE_SEL = null;                 // 换日重置选中柱
+    renderTrend(day, TRE_N);
+    bindCards();
+  }
+
+  /* ================= 批次简报视图 ================= */
+  function renderBriefs(day, idx){
+    var d = DAYS[day] || {};
+    var briefs = d.briefs || [];
+    if(!briefs.length){
+      $("#b-title").textContent = day + " 无批次简报";
+      $("#b-sub").textContent = "";
+      $("#b-pills").innerHTML = "";
+      $("#b-body").innerHTML = '<p style="color:var(--ink-3)">该日期没有采集批次简报。</p>';
+      return;
+    }
+    idx = Math.max(0, Math.min(idx || 0, briefs.length - 1));
+    briefIdx = idx;
+    var b = briefs[idx];
+    $("#b-title").textContent = day + " 批次简报";
+    $("#b-sub").innerHTML = "共 <b>" + briefs.length + "</b> 份 · 采集批次的过程记录（每次采集一批生成一份）";
+    $("#b-pills").innerHTML = briefs.map(function(x, i){
+      return '<button data-i="' + i + '"' + (i === idx ? ' class="on"' : "") + ">" +
+        esc(x.label) + " · " + esc(x.mtime) + "</button>";
+    }).join("");
+    $("#b-body").innerHTML = mdLite(b.md);
+    $("#b-foot").textContent = "本份生成于 " + b.mtime + " · 完整文件：reports/" + day + "-" + b.label + "-简报.md";
+    Array.prototype.forEach.call($("#b-pills").querySelectorAll("button"), function(btn){
+      btn.addEventListener("click", function(){ renderBriefs(day, Number(btn.dataset.i)); });
+    });
+  }
+
+  function bindCards(){
+    Array.prototype.forEach.call(document.querySelectorAll(".ev-h"), function(h){
+      h.addEventListener("click", function(){ h.parentNode.classList.toggle("open"); });
+    });
+  }
+  // 「展开更多评论」用 document 级事件委托：卡片随日报重渲染，委托免重复绑定，
+  // 也让 toggleCms 不必暴露成全局函数（页面脚本整体在 IIFE 内）。
+  document.addEventListener("click", function(ev){
+    var btn = ev.target.closest ? ev.target.closest(".cm-more") : null;
+    if(!btn) return;
+    var rest = btn.nextElementSibling;
+    if(!rest || !rest.classList.contains("cm-rest")) return;
+    var open = !rest.hidden;
+    rest.hidden = open;
+    btn.textContent = open
+      ? "展开更多评论（" + rest.querySelectorAll(".cm").length + "）"
+      : "收起评论";
+  });
+
+  /* ================= 路由 / 导航 ================= */
+  var VIEW = "report";
+  var cur = null, briefIdx = 0;
+  var DAYS_REPORT = order.filter(function(d){ return DAYS[d] && DAYS[d].negative; });
+  var DAYS_BRIEFS = order.filter(function(d){ return DAYS[d] && (DAYS[d].briefs||[]).length; });
+
+  function listFor(v){ return v === "report" ? DAYS_REPORT : DAYS_BRIEFS; }
+
+  function fillSelect(){
+    var list = listFor(VIEW);
+    var sel = $("#day");
+    sel.innerHTML = list.length
+      ? list.map(function(d){ return '<option value="' + d + '">' + d + "</option>"; }).join("")
+      : "<option>无数据</option>";
+    if(cur) sel.value = cur;
+  }
+
+  function go(view, day, idx){
+    if(wallOn) wallOff();          // 从大屏点任何 tab 先退回普通视图
+    var list = listFor(view);
+    if(!list.length){
+      // 该视图没数据就自动落到另一视图，绝不清空 #main（否则容器被替换后切不回来）
+      var other = view === "report" ? "briefs" : "report";
+      if(listFor(other).length){ view = other; list = listFor(other); }
+      else {
+        $("#view-report").hidden = true;
+        $("#view-briefs").hidden = true;
+        return;
+      }
+    }
+    VIEW = view;
+    cur = day || list[0];
+    if(list.indexOf(cur) < 0) cur = list[0];
+    $("#view-report").hidden = view !== "report";
+    $("#view-briefs").hidden = view !== "briefs";
+    var side = document.querySelector(".side");
+    if(side) side.style.display = view === "report" ? "" : "none";
+    var wrap = document.querySelector(".wrap");
+    if(wrap) wrap.classList.toggle("no-side", view !== "report");
+    Array.prototype.forEach.call(document.querySelectorAll(".tabs button"), function(b){
+      b.classList.toggle("on", b.dataset.view === view);
+    });
+    fillSelect();
+    if(view === "report") renderReport(cur);
+    else renderBriefs(cur, idx || 0);
+    var i = list.indexOf(cur);
+    $("#prev").disabled = i >= list.length - 1;
+    $("#next").disabled = i <= 0;
+    $("#stamp").textContent = STORE && STORE.updated_at ? "更新 " + STORE.updated_at.slice(5,16) : "";
+  }
+
+  function step(delta){
+    var list = listFor(VIEW);
+    var i = list.indexOf(cur);
+    if(i < 0) return;
+    var j = i + delta;
+    if(j < 0 || j >= list.length) return;
+    go(VIEW, list[j], 0);
+  }
+
+  if(!order.length){
+    $("#day").innerHTML = "<option>无数据</option>";
+    $("#main").innerHTML = '<div class="empty warn">未找到 <code>web/data/reports.js</code>。<br>' +
+      "请在项目根目录运行：<code>python pipeline/export_web.py</code>" +
+      "（或加 <code>--days 7</code> 回填近一周）。</div>";
+    return;
+  }
+  if(!DAYS_REPORT.length && !DAYS_BRIEFS.length){
+    $("#main").innerHTML = '<div class="empty warn">数据文件为空，请重新运行导出脚本。</div>';
+    return;
+  }
+
+  Array.prototype.forEach.call(document.querySelectorAll(".tabs button"), function(b){
+    b.addEventListener("click", function(){ go(b.dataset.view, null, 0); });
+  });
+  $("#day").addEventListener("change", function(){ go(VIEW, $("#day").value, 0); });
+  Array.prototype.forEach.call(document.querySelectorAll("#trend-range button"), function(b){
+    b.addEventListener("click", function(){
+      TRE_N = Number(b.dataset.n) || 7;
+      TRE_SEL = null;
+      Array.prototype.forEach.call(document.querySelectorAll("#trend-range button"), function(x){
+        x.classList.toggle("on", x === b);
+      });
+      renderTrend(cur, TRE_N);
+    });
+  });
+  $("#prev").addEventListener("click", function(){ step(1); });
+  $("#next").addEventListener("click", function(){ step(-1); });
+
+  // 大屏模式：html.big 深蓝主题（普通视图下也可用，localStorage 记忆）
+  var bigOn = false;
+  try{ bigOn = localStorage.getItem("bigmode") === "1"; }catch(e){}
+  function applyBig(){
+    document.documentElement.classList.toggle("big", bigOn || wallOn);
+    $("#bigmode").classList.toggle("on", bigOn || wallOn);
+  }
+
+  /* ================= 大屏视图（值班态势屏 · 1920×1080 设计稿等比缩放） =================
+     图表双轨：真浏览器用 ECharts（web/vendor 本地文件，离线可用），jsdom 烟测与
+     echarts 加载失败走同口径手绘 SVG/CSS 兜底——断言与数据语义两条路径都不漂移。 */
+  var wallOn = false, clockTimer = null, reloadTimer = null, wallCharts = [];
+  var DESIGN_W = 1920, DESIGN_H = 1080;
+
+  function ec(){ return window.echarts || null; }
+  function wallReal(){   // 真浏览器且画布已布局；jsdom 恒 false → 走兜底渲染
+    var st = $("#w-stage");
+    return !!(ec() && st && st.clientWidth > 100);
+  }
+  var _ecLoading = false;
+  function ensureECharts(done){
+    if(window.echarts) return done(true);
+    if(_ecLoading) return;
+    _ecLoading = true;
+    var s = document.createElement("script");
+    s.src = "vendor/echarts.min.js";
+    s.onload = function(){ _ecLoading = false; done(!!window.echarts); };
+    s.onerror = function(){ _ecLoading = false; done(false); };
+    document.head.appendChild(s);
+  }
+  function wallChartsDispose(){
+    wallCharts.forEach(function(c){ try{ c.dispose(); }catch(e){} });
+    wallCharts = [];
+  }
+  function wallScale(){
+    var s = Math.min(window.innerWidth / DESIGN_W, window.innerHeight / DESIGN_H);
+    var st = $("#w-stage");
+    if(st) st.style.transform = "translate(-50%,-50%) scale(" + s.toFixed(4) + ")";
+  }
+  function wallMarquee(box, inner){
+    // 内容不超过一屏就不滚，避免两三条事件也来回空转；
+    // 不滚时隐藏复制的那一半（DOM 保留两份供无缝滚动/烟测断言，视觉上不重复）
+    inner.style.animation = "";
+    var can = inner.scrollHeight > box.clientHeight + 4;
+    if(!can) inner.style.animation = "none";
+    else inner.style.setProperty("--dur",
+      Math.max(20, Math.round(inner.scrollHeight / 2 / 30)) + "s");   // 约 30px/s
+    var half = inner.children.length / 2;
+    for(var i = 0; i < inner.children.length; i++)
+      inner.children[i].style.display = (!can && i >= half) ? "none" : "";
+  }
+  function sparkSVG(vals, color){
+    var W = 96, H = 34, P = 4, vs = vals.filter(function(v){ return v != null; });
+    if(vs.length < 2) return "";
+    var max = Math.max.apply(null, vs.concat([1]));
+    var pts = [], last = null;
+    vals.forEach(function(v, i){
+      if(v == null) return;
+      var x = P + (W - 2 * P) * i / (vals.length - 1);
+      var y = P + (H - 2 * P) * (1 - v / max);
+      pts.push(x.toFixed(1) + "," + y.toFixed(1));
+      last = [x, y];
+    });
+    if(pts.length < 2) return "";
+    return '<svg class="spark" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + " " + H + '">' +
+      '<polyline points="' + pts.join(" ") + '" fill="none" stroke="' + color +
+      '" stroke-width="1.6" opacity=".85" stroke-linejoin="round" stroke-linecap="round"/>' +
+      '<circle cx="' + last[0].toFixed(1) + '" cy="' + last[1].toFixed(1) + '" r="2.6" fill="' + color + '"/></svg>';
+  }
+  function wallSeries(day, n){
+    var list = DAYS_REPORT.filter(function(d){ return d <= day; }).sort().slice(-n);
+    return list.map(function(k){
+      var dd = DAYS[k], o = dd.overview || {}, g = dd.analysis_gate || {};
+      var gated = g.ok === false;
+      return { day: k, gate: gated,
+        posts: o.local_posts || 0, comments: o.comments || 0,
+        hot: ((dd.hot || {}).multi || 0) + ((dd.hot || {}).topic || 0),
+        evNeg: gated ? null : ((dd.negative || {}).count || 0) };
+    });
+  }
+  function countUp(el, target){
+    el.textContent = num(target);   // 先落终值（兜底），真浏览器再从 0 滚上来
+    var st = $("#w-stage");
+    if(!(window.requestAnimationFrame && st && st.clientWidth > 100)) return;
+    var t0 = null;
+    var step = function(ts){
+      if(t0 === null) t0 = ts;
+      var k = Math.min(1, (ts - t0) / 750), eased = 1 - Math.pow(1 - k, 3);
+      el.textContent = num(Math.round(target * eased));
+      if(k < 1) window.requestAnimationFrame(step);
+    };
+    window.requestAnimationFrame(step);
+  }
+  /* 评论区风向迷你条（2026-11-16）：负面/热点事件卡本体直接展示「评论量 + 负面占比 +
+     舆论风险信号」，不用点开弹层。数据 = event_comment_stats 事件累计口径；
+     total 为 0 或缺聚合数据都不渲染——绝不出现「评论 0 · 负面 -%」空壳 */
+  function wCmMini(ca){
+    if(!ca || !(ca.total > 0)) return "";
+    var ns = (ca.neg_share != null) ? Math.round(ca.neg_share * 100) : null;
+    var h = '<div class="w-ev-cm">' +
+      '<div class="bar"><i style="width:' + (ns == null ? 0 : ns) + '%"></i></div>' +
+      '<span class="t">💬' + num(ca.total) +
+        (ns == null ? "" : " · 负面 " + ns + "%") + "</span>";
+    if(ca.risk_signal === "高") h += '<b class="sig-t">评论风险高</b>';
+    else if(ca.risk_signal === "中") h += '<b class="sig-t mid">评论信号中</b>';
+    return h + "</div>";
+  }
+  function wallEvCard(e, i){
+    var r = e.risk || "";
+    var riskHigh = r.indexOf("高") === 0;
+    var riskMid = r.indexOf("中") === 0;
+    // 责任主体（P0 2026-10-28）：analyses 多数票实时票选；~47% 事件无主体（个人纠纷/
+    // 泛讨论），owner 为空就不渲染——绝不出现「主体：」空壳
+    var own = String(e.owner || "").trim();
+    // 生命周期（P0）：用与 markdown 同口径的 life 字段（新增/第N天/-）。
+    // 有台账且累计帖数大于本期帖数时补「累计 N 帖」，看得出事件在长
+    var life = String(e.life || "");
+    var lifeBadge = "";
+    if(life && life !== "-"){
+      var cum = Number(e.cum_posts || 0), pc = Number(e.post_count || 1);
+      lifeBadge = '<span class="badge life">' + esc(life) +
+        (cum > pc ? " · 累计" + cum + "帖" : "") + "</span>";
+    }
+    var sug = String(e.suggestion || "").trim();
+    // 增速（P0 2026-10-28）：今日新增帖 vs 昨日（台账 event_days.new_posts）。
+    // 无昨日记录只报今日数，绝不把「未知」当 0 算成 +100%
+    var vel = "";
+    if(e.new_posts != null){
+      vel = " · 今日 <b>" + Number(e.new_posts) + "</b> 帖";
+      if(e.prev_posts != null){
+        var dv = Number(e.new_posts) - Number(e.prev_posts);
+        vel += dv > 0 ? ' <b class="vel-up">↑' + dv + "</b>"
+             : dv < 0 ? ' <b class="vel-dn">↓' + Math.abs(dv) + "</b>"
+             : ' <b>→ 持平</b>';
+      }
+    }
+    return '<div class="w-ev' + (riskHigh ? " risk-high" : riskMid ? " mid" : " low") +
+      '" data-ix="' + i + '">' +
+      '<div class="w-ev-t">' + String(i).padStart(2, "0") + " · " + esc(e.name) + "</div>" +
+      '<div class="w-ev-b">' + sentBadge(e.sentiment) + riskBadge(e.risk) +
+        (own ? '<span class="badge own" title="责任主体：成员帖多数票">🏢 涉' + esc(own) + "</span>" : "") +
+        (e.hot ? '<span class="badge hot">热搜 #' + e.hot.rank + "</span>" : "") +
+        lifeBadge +
+        (e.source ? '<span class="badge src">' + esc(e.source) + "</span>" : "") +
+      "</div>" +
+      (e.summary ? '<div class="w-ev-s">' + esc(e.summary) + "</div>" : "") +
+      (sug ? '<div class="w-ev-sug"><b>建议</b><span>' + esc(sug.slice(0, 72)) +
+        (sug.length > 72 ? "…" : "") + "</span></div>" : "") +
+      wCmMini(e.cm_analysis) +
+      '<div class="w-ev-m">' + esc(e.platforms || "-") + " · 综合热度 " + num(e.score) +
+        vel + " · 首发 " + fmtTime(e.first_ts) + "</div>" +
+    "</div>";
+  }
+  /* ---- 下钻弹层（二轮 2026-10-28）：预警带标签 / 负面事件卡点击 → 事件详情。
+     _wallNeg 由 renderWall 每次刷新（列表复制两份，用取模映射回真数据）。
+     2026-11-13 扩容：热点榜 / KPI / 词云 / 热搜条也走本弹层（wModalEvent / wModalRawHTML）。---- */
+  var _wallNeg = [], _wallHot = [];
+  function wModalClose(){ $("#w-modal").hidden = true; }
+  function wModalOpen(ix){ wModalEvent(_wallNeg[ix]); }
+  // 弹层通用入口：给定事件对象渲染（热点榜与负面事件同为 _ev_json 结构）
+  // 事件评论区聚合分析块（2026-11-16）：event_comments.py 产出，digest/viewpoints/demands
+  // 是 LLM 聚合观点；neg_share 是已判样本的实算负面占比。无数据不渲染。
+  function wCmBlock(ca){
+    if(!ca || (!ca.digest && !(ca.viewpoints || []).length)) return "";
+    var ns = (ca.neg_share != null) ? Math.round(ca.neg_share * 100) : null;
+    var h = '<div class="w-md-sec"><i>评论区聚合分析（事件累计评论 ' + num(ca.total || 0) +
+      " 条 · 已判样本 " + num(ca.judged || 0) +
+      (ca.day ? " · 截至 " + esc(ca.day) : "") + "）</i>";
+    h += '<div class="cm-nsrow">' +
+      '<div class="cm-bar"><i style="width:' + (ns == null ? 0 : ns) + '%"></i></div>' +
+      '<span class="cm-nsv">负面 ' + (ns == null ? "样本不足" : "约 " + ns + "%") + "</span>" +
+      (ca.risk_signal ? '<span class="cm-sig cm-sig-' + esc(ca.risk_signal) +
+        '">舆论风险信号：' + esc(ca.risk_signal) + "</span>" : "") +
+      "</div>";
+    if(ca.digest) h += '<p class="cm-digest">' + esc(ca.digest) + "</p>";
+    if((ca.viewpoints || []).length){
+      h += '<div class="cm-vps">' + ca.viewpoints.map(function(v, i){
+        return '<div class="cm-vp"><span class="cm-vp-n">' + (i + 1) + "</span>" +
+          '<span class="cm-vp-t">' + esc(v.point) + "</span>" +
+          '<span class="cm-vp-tone">' + esc(v.tone || "-") + "</span>" +
+          (v.share ? '<span class="cm-vp-sh">约 ' + v.share + "%</span>" : "") +
+          "</div>";
+      }).join("") + "</div>";
+    }
+    if((ca.demands || []).length){
+      // demands 归一成 {text, target}（2026-11-17，诉求带主体指向）；老字符串数据兼容
+      h += '<div class="cm-dms"><b>公众诉求</b>' + ca.demands.map(function(d){
+        var txt = (d && typeof d === "object") ? d.text : d;
+        var tgt = (d && typeof d === "object" && d.target) ? d.target : "";
+        return "<span>" + (tgt ? "<u>" + esc(tgt) + "</u>" + esc(txt) : esc(txt)) + "</span>";
+      }).join("") + "</div>";
+    }
+    if((ca.leads || []).length){
+      // 评论区事实线索（2026-11-17）：只收「正文没有、评论才有」的第一手信息。
+      // 铁律：一律标注「未经核实」，只作待核实线索呈现，绝不进事件事实链
+      h += '<div class="cm-leads"><b>评论区线索 · 均未经核实</b>' +
+        ca.leads.map(function(l){
+          return '<div class="cm-lead">' +
+            '<span class="cm-lead-k">' + esc(l.kind || "线索") + "</span>" +
+            '<span class="cm-lead-t">' + esc(l.lead) + "</span>" +
+            (l.quote ? '<span class="cm-lead-q">“' + esc(l.quote) + "”</span>" : "") +
+            '<span class="cm-lead-c cm-lead-c-' + esc(l.cred || "低") + '">' + esc(l.cred || "低") + '可信</span>' +
+            "</div>";
+        }).join("") + "</div>";
+    }
+    return h + "</div>";
+  }
+  function wModalEvent(e){
+    if(!e){ return; }
+    var life = String(e.life || "");
+    var posts = (e.posts || []).map(function(p){
+      var link = p.url
+        ? '<a href="' + esc(p.url) + '" target="_blank" rel="noopener">原帖</a>'
+        : '<span style="color:#5C6B6E">无链接</span>';
+      return "<tr><td>" + esc(p.platform) + '</td><td class="n">' + fmtTime(p.published_at) +
+        '</td><td class="n">' + num(p.heat) + "</td><td>" + link + "</td></tr>";
+    }).join("");
+    var cms = (e.comments || []).map(function(c){
+      return '<div class="w-md-cm">' + (c.sentiment ? sentBadge(c.sentiment) : "") +
+        "<span>" + esc(c.content) + "</span><em>赞 " + (c.liked_count || 0) + "</em></div>";
+    }).join("");
+    $("#w-modal").innerHTML =
+      '<div class="w-md-panel" role="dialog" aria-modal="true">' +
+        '<div class="w-md-h"><b>' + esc(e.name) + '</b><button class="w-md-x" id="w-md-x" type="button">✕ 关闭</button></div>' +
+        '<div class="w-md-badges">' + sentBadge(e.sentiment) + riskBadge(e.risk) +
+          (e.owner ? '<span class="badge own" title="责任主体：成员帖多数票">🏢 涉' + esc(e.owner) + "</span>" : "") +
+          (life && life !== "-" ? '<span class="badge life">' + esc(life) +
+            (Number(e.cum_posts || 0) > Number(e.post_count || 1) ? " · 累计" + e.cum_posts + "帖" : "") + "</span>" : "") +
+          (e.hot ? '<span class="badge hot">热搜 #' + e.hot.rank + "</span>" : "") +
+        "</div>" +
+        (e.summary ? '<div class="w-md-sec"><i>事件摘要</i><p>' + esc(e.summary) + "</p></div>" : "") +
+        wCmBlock(e.cm_analysis) +
+        (e.suggestion ? '<div class="w-md-sec"><i>处置建议</i><p class="sug">' + esc(e.suggestion) + "</p></div>" : "") +
+        (e.eid ? '<div class="w-md-sec"><i>帖量进度（台账口径）</i><p>' +
+          "今日 <b>" + (e.new_posts == null ? "-" : e.new_posts) + "</b> 帖 · 昨日 <b>" +
+          (e.prev_posts == null ? "-" : e.prev_posts) + "</b> 帖 · 累计 <b>" + num(e.cum_posts) +
+          "</b> 帖 · 首现 " + esc(e.first_day || "-") + "</p></div>" : "") +
+        '<div class="w-md-sec"><i>源帖（按热度，至多 8 条）</i>' +
+          (posts
+            ? '<table><thead><tr><th>平台</th><th style="text-align:right">发布时间</th>' +
+              '<th style="text-align:right">热度</th><th>链接</th></tr></thead><tbody>' + posts + "</tbody></table>"
+            : '<div class="w-empty">本事件无源帖明细</div>') +
+        "</div>" +
+        (cms ? '<div class="w-md-sec"><i>评论摘录（抽样估计，非全量）</i>' + cms + "</div>" : "") +
+        '<div class="w-md-act">' +
+          '<button id="w-md-copy" type="button">复制摘要（发群用）</button>' +
+          '<button id="w-md-dl" type="button">下载事件 md</button>' +
+        "</div>" +
+        '<div class="w-md-f">综合热度 ' + num(e.score) + " · 首发 " + fmtTime(e.first_ts) +
+          " · 平台 " + esc(e.platforms || "-") + " · 点遮罩或 Esc 关闭</div>" +
+      "</div>";
+    $("#w-modal").hidden = false;
+    $("#w-md-x").addEventListener("click", wModalClose);
+    $("#w-md-copy").addEventListener("click", function(){ wCopyText(wEvSummary(e), this); });
+    $("#w-md-dl").addEventListener("click", function(){ wDownload(wEvSummary(e), "事件-" + wSafeName(e.name) + ".md"); });
+  }
+  // 事件纯文本摘要（复制/下载共用；无渲染 DOM，纯文本便于直接发群）
+  function wEvSummary(e){
+    var L = [];
+    L.push("【" + (e.sentiment || "未判") + " · 风险" + (e.risk || "-") + "】" + (e.name || ""));
+    if(e.owner) L.push("责任主体：" + e.owner);
+    if(e.eid) L.push("帖量：今日 " + (e.new_posts == null ? "-" : e.new_posts) + " 帖 / 昨日 " +
+      (e.prev_posts == null ? "-" : e.prev_posts) + " 帖 / 累计 " + (e.cum_posts || "-") + " 帖" +
+      (e.first_day ? "（首现 " + e.first_day + "）" : ""));
+    if(e.summary) L.push("摘要：" + e.summary);
+    if(e.suggestion) L.push("建议：" + e.suggestion);
+    var ca = e.cm_analysis;
+    if(ca && ca.digest) L.push("评论聚合（" + num(ca.total || 0) + " 条 · 负面约 " +
+      (ca.neg_share != null ? Math.round(ca.neg_share * 100) + "%" : "-") + "）：" + ca.digest);
+    if(ca && (ca.leads || []).length){
+      L.push("评论区线索（均未经核实）：");
+      ca.leads.forEach(function(l, i){
+        L.push("  " + (i + 1) + ". [" + (l.kind || "线索") + "/" + (l.cred || "低") + "可信] " +
+          l.lead + (l.quote ? "（原文：" + l.quote + "）" : ""));
+      });
+    }
+    if(e.platforms) L.push("平台：" + e.platforms + " · 综合热度 " + num(e.score));
+    var ps = (e.posts || []).slice(0, 5);
+    if(ps.length){
+      L.push("代表帖：");
+      ps.forEach(function(p, i){
+        L.push("  " + (i + 1) + ". [" + (p.platform || "-") + " " + fmtTime(p.published_at) + "] " +
+          (p.content || "").slice(0, 60) + (p.url ? "\n     " + p.url : ""));
+      });
+    }
+    return L.join("\n");
+  }
+  function wSafeName(s){
+    return String(s || "事件").replace(/[\\/:*?"<>|\s]+/g, "_").slice(0, 40);
+  }
+  function wCopyText(txt, btn){
+    var done = function(){
+      if(!btn) return;
+      var old = btn.textContent, ok = btn.getAttribute("data-old") || old;
+      btn.textContent = "已复制"; btn.disabled = true;
+      setTimeout(function(){ btn.textContent = ok; btn.disabled = false; }, 1600);
+    };
+    try{
+      if(navigator.clipboard && navigator.clipboard.writeText){
+        navigator.clipboard.writeText(txt).then(done, function(){ wCopyFallback(txt, done); });
+        return;
+      }
+    }catch(err){}
+    wCopyFallback(txt, done);
+  }
+  // file:// 下 clipboard API 常被禁用 → textarea + execCommand 兜底
+  function wCopyFallback(txt, done){
+    try{
+      var ta = document.createElement("textarea");
+      ta.value = txt; ta.style.position = "fixed"; ta.style.left = "-9999px";
+      document.body.appendChild(ta); ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+      done();
+    }catch(err){ console.warn("复制失败：", err); }
+  }
+  function wDownload(txt, filename){
+    try{
+      var blob = new Blob([txt], { type: "text/markdown;charset=utf-8" });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement("a");
+      a.href = url; a.download = filename;
+      document.body.appendChild(a); a.click();
+      document.body.removeChild(a);
+      setTimeout(function(){ URL.revokeObjectURL(url); }, 4000);
+    }catch(err){ console.warn("下载失败：", err); }
+  }
+  /* ---- 下钻弹层扩展（2026-11-13）：词 / 热搜话题 / KPI。都复用 #w-modal（Esc/遮罩/✕ 关闭）---- */
+  function wModalRawHTML(inner){
+    $("#w-modal").innerHTML =
+      '<div class="w-md-panel" role="dialog" aria-modal="true">' + inner + "</div>";
+    $("#w-modal").hidden = false;
+    var x = $("#w-md-x");
+    if(x) x.addEventListener("click", wModalClose);
+  }
+  function wWordModal(word, n){
+    var title = '<div class="w-md-h"><b>「' + esc(word) + "」· " + (n || "?") + ' 条属地帖提到</b>' +
+      '<button class="w-md-x" id="w-md-x" type="button">✕ 关闭</button></div>';
+    wModalRawHTML(title + '<div class="w-empty">明细加载中…</div>');
+    drillEnsure(_wallDay || cur, function(drill){
+      var panel = $("#w-modal .w-md-panel");
+      if(!panel || $("#w-modal").hidden) return;
+      panel.innerHTML = title;
+      var ids = drill && drill.words ? (drill.words[word] || []) : null;
+      if(ids == null){
+        panel.insertAdjacentHTML("beforeend", '<div class="w-empty">' + drillMiss() + "</div>");
+      } else {
+        panel.insertAdjacentHTML("beforeend", '<div class="pb-host"></div>');
+        postBrowser(panel.querySelector(".pb-host"), ids, drill.posts || {},
+          { footnote: "全部 " + ids.length + " 条命中帖 · 摘要只截前 150 字，点「原帖/原稿」在新标签打开原站看全文" });
+      }
+      var x = panel.querySelector("#w-md-x");
+      if(x) x.addEventListener("click", wModalClose);
+    });
+  }
+  function wKpiModal(kind){
+    var day = _wallDay || cur;
+    kind = String(kind || "").split("·")[0];   // data-k 现为「属地帖·当日」口径标注，归一回功能名
+    if(kind === "属地帖"){
+      var title = '<div class="w-md-h"><b>本期属地帖（按互动热度，可检索/筛选）</b>' +
+        '<button class="w-md-x" id="w-md-x" type="button">✕ 关闭</button></div>';
+      wModalRawHTML(title + '<div class="w-empty">明细加载中…</div>');
+      drillEnsure(day, function(drill){
+        var panel = $("#w-modal .w-md-panel");
+        if(!panel || $("#w-modal").hidden) return;
+        panel.innerHTML = title;
+        var ids = drill ? (drill.top || null) : null;
+        if(ids == null){
+          panel.insertAdjacentHTML("beforeend", '<div class="w-empty">' + drillMiss() + "</div>");
+        } else {
+          panel.insertAdjacentHTML("beforeend", '<div class="pb-host"></div>');
+          postBrowser(panel.querySelector(".pb-host"), ids, drill.posts || {},
+            { footnote: "当日属地帖至多 200 条（按热度）· 完整清单见当日晚报" });
+        }
+        var x = panel.querySelector("#w-md-x");
+        if(x) x.addEventListener("click", wModalClose);
+      });
+    } else if(kind === "负面事件"){
+      var gateBad = ((DAYS[day] || {}).analysis_gate || {}).ok === false;
+      if(gateBad || !_wallNeg.length){
+        wModalRawHTML(
+          '<div class="w-md-h"><b>负面事件</b><button class="w-md-x" id="w-md-x" type="button">✕ 关闭</button></div>' +
+          '<div class="w-empty">' + (gateBad
+            ? "分析链异常 · 本期负面事件未判，0 不代表无负面"
+            : "本窗口无属地负面事件") + "</div>");
+        return;
+      }
+      // 打开最高风险的那起（高 → 中 → 首条），其余在左侧列表里逐卡点击
+      var pick = _wallNeg.find(function(e){ return String(e.risk || "").indexOf("高") === 0; }) ||
+                 _wallNeg.find(function(e){ return String(e.risk || "").indexOf("中") === 0; }) ||
+                 _wallNeg[0];
+      wModalEvent(pick);
+    } else if(kind === "负面帖评论"){
+      // 2026-11-16：独立的全量热评榜没有展示意义（用户拍板），评论的价值在负面语境里
+      // ——KPI 改为「负面帖评论」= 负面情感属地帖的评论，弹层列这些评论（跳所属原帖）
+      var title = '<div class="w-md-h"><b>负面帖评论（按点赞，可检索/筛选）</b>' +
+        '<button class="w-md-x" id="w-md-x" type="button">✕ 关闭</button></div>';
+      wModalRawHTML(title + '<div class="w-empty">明细加载中…</div>');
+      drillEnsure(day, function(drill){
+        var panel = $("#w-modal .w-md-panel");
+        if(!panel || $("#w-modal").hidden) return;
+        panel.innerHTML = title;
+        var cms = drill ? (drill.neg_comments || null) : null;
+        if(cms == null){
+          panel.insertAdjacentHTML("beforeend", '<div class="w-empty">' + drillMiss() + "</div>");
+        } else if(!cms.length){
+          panel.insertAdjacentHTML("beforeend", '<div class="w-empty">窗口内负面帖暂无评论（评论夜间补齐，次日更全）</div>');
+        } else {
+          var dict0 = {}, ids0 = [];
+          cms.forEach(function(c, i){ dict0["c" + i] = c; ids0.push("c" + i); });
+          panel.insertAdjacentHTML("beforeend", '<div class="pb-host"></div>');
+          postBrowser(panel.querySelector(".pb-host"), ids0, dict0,
+            { linkWord: "所在原帖",
+              footnote: "负面帖评论全部 " + cms.length + " 条（按点赞，至多 80）· 评论无独立页面，「所在原帖」跳所属帖" });
+        }
+        var x = panel.querySelector("#w-md-x");
+        if(x) x.addEventListener("click", wModalClose);
+      });
+    } else if(kind === "聚合热点"){
+      var rows = _wallHot.map(function(e, i){
+        return '<div class="w-md-ev" data-ix="' + i + '">' + sentBadge(e.sentiment) + riskBadge(e.risk) +
+          " " + esc(e.name) + ' <span class="w-md-ev-n">' + (e.post_count || 1) + " 帖 · 热度 " +
+          num(e.score) + " · 点击查看源帖</span></div>";
+      }).join("");
+      wModalRawHTML(
+        '<div class="w-md-h"><b>聚合热点 TOP（点击任一条看源帖）</b>' +
+          '<button class="w-md-x" id="w-md-x" type="button">✕ 关闭</button></div>' +
+        (rows || '<div class="w-empty">本窗口无热点事件</div>'));
+    }
+  }
+  // 本期简报 markdown（P2 2026-10-28）：值班员从大屏直接落地一份可转发的文字稿，
+  // 口径与晚报同源（同一份 payload），但不是正式晚报——标题写「大屏导出」避免混淆
+  function wBriefMD(day, d){
+    var ov = d.overview || {}, ng = d.negative || {}, g = d.analysis_gate || {}, ht = d.hot || {};
+    var L = ["# " + (d.date || day) + " 属地舆情简报（大屏导出）", ""];
+    L.push("- 时间窗：" + (((d.window || {}).start) || "-") + " ~ " + (((d.window || {}).end) || "-"));
+    L.push("- 属地帖 " + (ov.local_posts || 0) + " · 负面事件 " +
+      (g.ok === false ? "未判（分析链异常）" : (ng.count || 0)) +
+      " · 聚合热点 " + ((ht.multi || 0) + (ht.topic || 0)));
+    if(g.ok === false)
+      L.push("- ⚠️ 分析覆盖 " + Math.round((g.coverage || 0) * 100) + "%，负面事件未判，以下结论不完整");
+    L.push("");
+    (_wallNeg || []).forEach(function(e, i){
+      L.push("## " + (i + 1) + ". " + (e.name || ""));
+      L.push("- 情感/风险：" + (e.sentiment || "未判") + " / " + (e.risk || "-") +
+        (e.owner ? " ｜ 责任主体：" + e.owner : ""));
+      L.push("- 帖量：本期 " + (e.post_count || "-") + " 帖 · 综合热度 " + (e.score || 0) +
+        (e.eid ? " · 今日 " + (e.new_posts == null ? "-" : e.new_posts) +
+          " / 昨日 " + (e.prev_posts == null ? "-" : e.prev_posts) +
+          " / 累计 " + (e.cum_posts || "-") : ""));
+      if(e.summary) L.push("- 摘要：" + e.summary);
+      if(e.suggestion) L.push("- 建议：" + e.suggestion);
+      var ps = (e.posts || []).slice(0, 3);
+      if(ps.length){
+        L.push("- 代表帖：");
+        ps.forEach(function(p){
+          L.push("  - [" + (p.platform || "-") + " " + fmtTime(p.published_at) + "] " +
+            (p.content || "").slice(0, 50) + (p.url ? " " + p.url : ""));
+        });
+      }
+      L.push("");
+    });
+    L.push("---");
+    L.push("*由太原舆情态势大屏导出 · " + new Date().toLocaleString("zh-CN") + " · 正式版见当日晚报*");
+    return L.join("\n");
+  }
+  /* 区县筛选（P1 2026-10-28）：点区县 → 左侧负面列表只看该区县事件；再点同区县或点面板头
+     「仅看：X ✕」恢复。匹配优先 eid（台账主键最可靠），名称兜底（geo 与报告同源但措辞可能不同）。*/
+  var _wallGeoFilter = null, _wallDay = null;
+  /* ---- 时间筛选（2026-11-16）：当日 / 近7天 / 近30天 / 近60天。
+     数据源 window.__AGG__（export_web.write_agg 出报时预聚合，事件跨期去重）；
+     热力图/情感环形是单期口径，不随筛选变化（面板头有标注）。记忆到 localStorage。---- */
+  var RANGES = [["d1", "当日"], ["d7", "近7天"], ["d30", "近30天"], ["d60", "近60天"]];
+  var RANGE_LABEL = { d1: "当日", d7: "近7天", d30: "近30天", d60: "近60天" };
+  var TREND_N = { d1: 7, d7: 7, d30: 30, d60: 60 };
+  var _wallRange = "d1";
+  try{ _wallRange = localStorage.getItem("wallrange") || "d1"; }catch(e){}
+  if(!RANGE_LABEL[_wallRange]) _wallRange = "d1";
+  function wallRangeBtns(){
+    $("#w-range").innerHTML = RANGES.map(function(r){
+      return '<button class="w-rg' + (r[0] === _wallRange ? " on" : "") +
+        '" data-r="' + r[0] + '" type="button">' + r[1] + "</button>";
+    }).join("");
+  }
+  function wallRangeToggle(r){
+    if(!RANGE_LABEL[r] || r === _wallRange) return;
+    _wallRange = r;
+    try{ localStorage.setItem("wallrange", r); }catch(e){}
+    wallRangeBtns();
+    if(_wallDay) renderWall(_wallDay);
+  }
+  function wallGeoFilterToggle(name){
+    _wallGeoFilter = (_wallGeoFilter === name) ? null : name;
+    if(_wallDay) renderWall(_wallDay);
+  }
+  function wallGeoFilterPairs(list){
+    if(!_wallGeoFilter) return null;
+    var gc = ((DAYS[_wallDay] || {}).geo || {}).districts || {};
+    var c = gc[_wallGeoFilter];
+    if(!c) return null;
+    var feid = {}, fnm = {};
+    (c.events || []).forEach(function(x){
+      if(x.eid != null) feid[String(x.eid)] = 1;
+      if(x.name) fnm[x.name] = 1;
+    });
+    return list.map(function(e, ix){ return { e: e, ix: ix }; }).filter(function(o){
+      return (o.e.eid != null && feid[String(o.e.eid)]) || (o.e.name && fnm[o.e.name]);
+    });
+  }
+  /* ---- 区域热力：左图（echarts 伪立体 / SVG 兜底）+ 右排行侧栏 ---- */
+  var _tyMapReg = false;
+  function _wallRegionColor(n, max){
+    if(!n) return "#11262B";
+    var t = max ? Math.ceil(n / max * 5) : 5;
+    return ["#113036","#243B3C","#4A3438","#6E3640","#953E4B","#C24858"][Math.min(5, t)];
+  }
+  /* 大屏区域热力（2026-11-13 双口径）：_wallGeoMode = w7 | d1；KPI 是当日数，热力默认 7 天 */
+  var _wallGeoMode = "w7", _wallGeoPayload = null;
+  function renderWallGeo(d, negItems){
+    _wallGeoPayload = d;
+    var $wgm = $("#w-geo-map"), $rk = $("#w-geo-rank");
+    var geo = (_wallGeoMode === "d1" && d.geo_today) ? d.geo_today : d.geo;
+    var gm = $("#w-geo-mode");
+    if(gm){
+      gm.innerHTML = '<button data-m="w7" type="button" class="' + (_wallGeoMode === "w7" ? "on" : "") +
+        '">近 7 天</button><button data-m="d1" type="button" class="' + (_wallGeoMode === "d1" ? "on" : "") +
+        '" ' + (d.geo_today ? "" : "disabled") + ">当日</button>";
+      var tip = $("#w-geo-tip");
+      if(tip) tip.textContent = (_wallGeoMode === "d1" ? "当日 · 与顶部 KPI 同口径" : "近 7 天累计 · 顶部 KPI 是当日数") +
+        " · 色深 = 负面帖数 · 点击区县筛选事件";
+    }
+    // 点区县 = 切换左侧负面列表的属地筛选（P1 2026-10-28，替代原来 4 秒高亮）
+    var onPick = function(name){ wallGeoFilterToggle(name); };
+    // 区县高风险事件数：驱动地图红点与排行角标
+    function hiOf(c){
+      return ((c || {}).events || []).filter(function(e){
+        return String(e.risk || "").indexOf("高") === 0; }).length;
+    }
+    if(!(geo && geo.districts)){
+      $wgm.innerHTML = '<div class="w-empty">本窗口无区域数据</div>';
+      $rk.innerHTML = "";
+      return;
+    }
+    var rows = Object.keys(geo.districts).map(function(n){
+        return Object.assign({ name: n }, geo.districts[n]);
+      }).sort(function(a, b){ return (b.neg - a.neg) || (b.posts - a.posts); });
+    var maxPosts = Math.max.apply(null, rows.map(function(r){ return r.posts; }).concat([1]));
+    $rk.innerHTML = '<div class="w-rank-h">区县排行 · 帖数 / 负面' +
+      (_wallGeoFilter ? " · 已筛选" : "") + "</div>" + rows.map(function(x){
+      var hi = hiOf(x);
+      return '<div class="geo-row' + (x.name === _wallGeoFilter ? " on" : "") +
+        '" data-d="' + esc(x.name) + '" title="点击只看该区县事件">' +
+        '<span class="nm">' + esc(x.name) + "</span>" +
+        '<span class="bar"><i style="width:' + Math.round(100 * x.posts / maxPosts) + '%"></i></span>' +
+        '<span class="v">' + x.posts + " · " + x.neg + "</span>" +
+        (hi ? '<span class="geo-hi" title="高风险事件 ' + hi + ' 起">' + hi + "</span>" : "") +
+        "</div>";
+    }).join("");
+    Array.prototype.forEach.call($rk.querySelectorAll(".geo-row"), function(row){
+      var nm = row.getAttribute("data-d");
+      row.addEventListener("click", function(){ onPick(nm); });
+    });
+    if(!wallReal()){ drawGeoMap($wgm, geo, true, onPick); return; }
+    // ---- echarts：底层投影 + 主层 + 涟漪散点（指挥屏伪立体风格） ----
+    var ech = ec(), G = window.__GEO__;
+    if(!ech || !G){ drawGeoMap($wgm, geo, true, onPick); return; }
+    try{
+      if(!_tyMapReg){ ech.registerMap("ty", G); _tyMapReg = true; }
+      var districts = geo.districts, maxNeg = 0;
+      Object.keys(districts).forEach(function(n){ maxNeg = Math.max(maxNeg, districts[n].neg); });
+      var regions = Object.keys(districts).map(function(n){
+        return { name: n, itemStyle: { areaColor: _wallRegionColor(districts[n].neg, maxNeg) },
+          emphasis: { itemStyle: { areaColor: "#2A5B52" }, label: { color: "#E8F0EF", fontWeight: 600 } } };
+      });
+      var scatter = Object.keys(districts).filter(function(n){ return districts[n].neg > 0; })
+        .map(function(n){
+          var f = null;
+          (G.features || []).forEach(function(x){ if(x.properties && x.properties.name === n) f = x; });
+          var ctr = f && (f.properties.centroid || f.properties.center);
+          if(!ctr) return null;
+          return { name: n, value: [ctr[0], ctr[1], districts[n].neg, districts[n].posts, hiOf(districts[n])] };
+        }).filter(Boolean);
+      $wgm.innerHTML = "";
+      // 口径切换会重入：旧实例必须 dispose，否则 echarts 实例随切换累积（内存泄漏）
+      var _oldChart = ech.getInstanceByDom && ech.getInstanceByDom($wgm);
+      if(_oldChart){ try{ _oldChart.dispose(); }catch(e){} }
+      var chart = ech.init($wgm, null, { renderer: "svg" });
+      wallCharts.push(chart);
+      chart.setOption({
+        tooltip: { backgroundColor: "rgba(10,18,20,.94)", borderColor: "#2A4A50", borderWidth: 1,
+          textStyle: { color: "#DCE9E7", fontSize: 12 },
+          formatter: function(p){
+            var c = districts[p.name] || { posts: 0, neg: 0, events: [] };
+            var hN = hiOf(c);
+            var evs = (c.events || []).slice(0, 3).map(function(e){ return "· " + esc(e.name); }).join("<br>");
+            return "<b>" + esc(p.name) + "</b><br>帖 " + c.posts + " · 负面 " + c.neg +
+              (hN ? ' · <span style="color:#FF7A84">高风险 ' + hN + " 起</span>" : "") +
+              (evs ? "<br>" + evs : "<br>· 无事件归属") +
+              '<br><span style="color:#5C6B6E">点击只看该区县事件</span>';
+          } },
+        geo: [
+          { map: "ty", layoutCenter: ["50%", "56%"], layoutSize: "94%", silent: true, zlevel: 0, roam: false,
+            itemStyle: { areaColor: "rgba(10,22,25,.95)", borderColor: "rgba(6,12,13,.9)", borderWidth: 1,
+              shadowColor: "rgba(0,0,0,.6)", shadowBlur: 12, shadowOffsetY: 12 } },
+          { map: "ty", layoutCenter: ["50%", "52%"], layoutSize: "94%", zlevel: 1, roam: false,
+            regions: regions,
+            itemStyle: { areaColor: "#12262B", borderColor: "rgba(52,211,153,.4)", borderWidth: 1 },
+            label: { show: true, color: "#9FB3B6", fontSize: 11 },
+            emphasis: { label: { show: true, color: "#E8F0EF", fontWeight: 600 } } }
+        ],
+        series: [{
+          type: "effectScatter", coordinateSystem: "geo", geoIndex: 1, zlevel: 2,
+          rippleEffect: { brushType: "stroke", scale: 3.4, period: 4.2 },
+          // 高风险区县（P1）：点位更大、纯红高亮；无高风险事件用琥珀色，一眼区分「有事」与「只是帖多」
+          symbolSize: function(v){
+            var base = 7 + 24 * Math.sqrt((v[2] || 0) / (maxNeg || 1));
+            return base * ((v[4] || 0) > 0 ? 1.28 : 1);
+          },
+          itemStyle: {
+            color: function(p){ return ((p.value || [])[4] || 0) > 0 ? "#FF4D5A" : "#F0A64B"; },
+            shadowBlur: 12, shadowColor: "rgba(240,97,109,.9)"
+          },
+          label: { show: true, formatter: function(p){ return String(p.value[2]); },
+            position: "right", distance: 4, color: "#FFB4BA", fontSize: 10.5,
+            fontFamily: "Consolas, monospace" },
+          labelLayout: { hideOverlap: true },   // 中心城区密集，重叠标签自动让位（细节看 tooltip/排行）
+          data: scatter
+        }]
+      });
+      chart.on("click", function(p){ if(p && p.name && districts[p.name]) onPick(p.name); });
+    }catch(err){
+      drawGeoMap($wgm, geo, true, onPick);   // echarts 异常 → 兜底，绝不空面板
+    }
+  }
+  /* ---- 情感结构：HTML 环形（conic-gradient），零依赖、渲染确定 ---- */
+  function renderWallSent(ov, gateBad){
+    var el = $("#w-sent"), tip = $("#w-sent-tip");
+    var s = ov.sentiment || {};
+    var total = (s.pos || 0) + (s.neu || 0) + (s.neg || 0);
+    if(gateBad || !total){
+      el.innerHTML = '<div class="w-empty">' + (gateBad ? "分析链异常 · 情感结构未判" : "本窗口无已判属地帖") + "</div>";
+      tip.textContent = "";
+      return;
+    }
+    var neg = s.neg || 0, neu = s.neu || 0, pos = s.pos || 0;
+    var pNeg = Math.round(100 * neg / total), pNeu = Math.round(100 * neu / total);
+    var deg = "conic-gradient(#F0616D 0 " + pNeg + "%, #7FA8CC " + pNeg + "% " + (pNeg + pNeu) +
+      "%, #34D399 " + (pNeg + pNeu) + "% 100%)";
+    // 下钻（2026-11-13）：环形与图例均可点 → 该情感桶代表帖（drill.sent，见 wSentModal）
+    var sl = function(clr, name, v, sk){
+      return '<div class="sl sl-click" data-s="' + sk + '" title="点击查看该情感代表帖">' +
+        '<i style="background:' + clr + '"></i>' + name + " <b>" + v + "</b></div>";
+    };
+    el.innerHTML = '<div class="w-sent-flex">' +
+      '<div class="w-donut sl-click" data-s="neg" style="background:' + deg + '"' +
+        ' title="点击查看负面代表帖">' +
+        '<div class="w-donut-c"><b>' + pNeg + '%</b><span>负面占比</span></div></div>' +
+      '<div class="w-sent-lg">' + sl("#F0616D", "负面", neg, "neg") + sl("#7FA8CC", "中性", neu, "neu") +
+        sl("#34D399", "正面", pos, "pos") +
+        '<div class="sl t">已判属地帖 ' + total + " 条 · 占比 = 负面/已判（非全量口径）· 点图例看代表帖</div></div></div>";
+    tip.textContent = "口径 = 已分析属地帖";
+  }
+  /* 情感结构下钻（2026-11-13）：点环形/图例 → 该桶全部帖（分页/检索，按热度） */
+  function wSentModal(sk){
+    var names = { neg: "负面", neu: "中性", pos: "正面" };
+    var title = '<div class="w-md-h"><b>' + names[sk] + '属地帖（按互动热度，可检索/筛选）</b>' +
+      '<button class="w-md-x" id="w-md-x" type="button">✕ 关闭</button></div>';
+    wModalRawHTML(title + '<div class="w-empty">明细加载中…</div>');
+    drillEnsure(_wallDay || cur, function(drill){
+      var panel = $("#w-modal .w-md-panel");
+      if(!panel || $("#w-modal").hidden) return;
+      panel.innerHTML = title;
+      var ids = drill && drill.sent ? (drill.sent[sk] || []) : null;
+      if(ids == null){
+        panel.insertAdjacentHTML("beforeend", '<div class="w-empty">' + drillMiss() + "</div>");
+      } else {
+        panel.insertAdjacentHTML("beforeend", '<div class="pb-host"></div>');
+        postBrowser(panel.querySelector(".pb-host"), ids, drill.posts || {},
+          { footnote: "全部 " + ids.length + " 条" + names[sk] + "帖 · 点「原帖/原稿」在新标签打开原站看全文" });
+      }
+      var x = panel.querySelector("#w-md-x");
+      if(x) x.addEventListener("click", wModalClose);
+    });
+  }
+  /* ---- 近 7 期走势：echarts 渐变面积图 + 兜底 SVG（保留 gate 断线语义） ---- */
+  function wallTrendSVG(rows){
+    var W = 1000, H = 170, PL = 36, PR = 40, PT = 12, PB = 24;
+    var pw = W - PL - PR, ph = H - PT - PB;
+    var maxP = Math.max.apply(null, rows.map(function(r){ return r.posts; }).concat([1]));
+    var maxE = Math.max.apply(null, rows.map(function(r){ return r.evNeg; }).concat([1]));
+    var bw = pw / rows.length;
+    var xc = function(i){ return PL + bw * (i + 0.5); };
+    var g = [];
+    for(var t = 0; t <= 4; t++){
+      var y = PT + ph * t / 4;
+      g.push('<line class="tgrid" x1="' + PL + '" y1="' + y + '" x2="' + (W - PR) + '" y2="' + y + '"/>');
+      g.push('<text class="taxis" x="' + (PL - 6) + '" y="' + (y + 3.5) + '" text-anchor="end">' +
+        Math.round(maxP * (1 - t / 4)) + "</text>");
+      g.push('<text class="taxis" x="' + (W - PR + 6) + '" y="' + (y + 3.5) + '">' +
+        Math.round(maxE * (1 - t / 4)) + "</text>");
+    }
+    rows.forEach(function(r, i){
+      var h = Math.max(2, ph * (r.posts / maxP));
+      g.push('<rect class="tbar" x="' + (xc(i) - bw * 0.22) + '" y="' + (PT + ph - h) +
+        '" width="' + bw * 0.44 + '" height="' + h + '" rx="2"/>');
+      if(r.gate)  // 该日分析异常：竖虚线与日报趋势一致，避免凹点被读成回落
+        g.push('<line class="tna-line" x1="' + xc(i) + '" y1="' + PT + '" x2="' + xc(i) +
+          '" y2="' + (PT + ph) + '"/>');
+    });
+    var wsegs = [], wcur = [];
+    rows.forEach(function(r, i){
+      if(r.gate){ if(wcur.length){ wsegs.push(wcur); wcur = []; } return; }
+      wcur.push(xc(i) + "," + (PT + ph * (1 - r.evNeg / maxE)));
+    });
+    if(wcur.length) wsegs.push(wcur);
+    wsegs.forEach(function(s){
+      if(s.length > 1) g.push('<polyline class="tline" points="' + s.join(" ") + '"/>');
+    });
+    rows.forEach(function(r, i){
+      if(!r.gate)
+        g.push('<circle class="tdot" cx="' + xc(i) + '" cy="' + (PT + ph * (1 - r.evNeg / maxE)) + '" r="3.5"/>');
+      g.push('<text class="taxis" x="' + xc(i) + '" y="' + (H - 6) + '" text-anchor="middle">' +
+        r.day.slice(5) + "</text>");
+    });
+    return '<svg viewBox="0 0 ' + W + " " + H +
+      '" preserveAspectRatio="xMidYMid meet" role="img" aria-label="近7期走势">' + g.join("") + "</svg>";
+  }
+  function renderWallTrend(rows){
+    var box = $("#w-trend");
+    if(rows.length < 2){
+      box.innerHTML = '<div class="w-empty">日报数据不足，暂无走势</div>';
+      return;
+    }
+    if(!wallReal()){ box.innerHTML = wallTrendSVG(rows); return; }
+    var ech = ec();
+    try{
+      box.innerHTML = "";
+      var chart = ech.init(box, null, { renderer: "svg" });
+      wallCharts.push(chart);
+      var markLineData = [];
+      rows.forEach(function(r, i){ if(r.gate) markLineData.push({ xAxis: i }); });
+      chart.setOption({
+        grid: { left: 52, right: 46, top: 30, bottom: 30 },
+        tooltip: { trigger: "axis", backgroundColor: "rgba(10,18,20,.94)", borderColor: "#2A4A50",
+          borderWidth: 1, textStyle: { color: "#DCE9E7", fontSize: 12 },
+          formatter: function(ps){
+            var r = rows[ps[0].dataIndex];
+            var evTxt = r.gate ? "未判（分析链异常）" : r.evNeg + " 个";
+            return "<b>" + r.day + "</b><br>属地帖 " + r.posts + " · 评论 " + r.comments +
+              "<br>负面事件 " + evTxt;
+          } },
+        xAxis: { type: "category", boundaryGap: true,
+          data: rows.map(function(r){ return r.day.slice(5); }),
+          axisLine: { lineStyle: { color: "#2A4A50" } }, axisTick: { show: false },
+          axisLabel: { color: "#7C8C8F", fontSize: 11, fontFamily: "Consolas, monospace" } },
+        yAxis: [
+          { type: "value", name: "属地帖", nameTextStyle: { color: "#5C6B6E", fontSize: 10.5 },
+            splitLine: { lineStyle: { color: "rgba(42,74,80,.35)" } },
+            axisLabel: { color: "#7C8C8F", fontSize: 11 } },
+          { type: "value", name: "负面事件", minInterval: 1,
+            nameTextStyle: { color: "#5C6B6E", fontSize: 10.5 },
+            splitLine: { show: false }, axisLabel: { color: "#7C8C8F", fontSize: 11 } }
+        ],
+        series: [
+          { name: "属地帖", type: "bar", data: rows.map(function(r){ return r.posts; }),
+            barWidth: "42%", z: 1,
+            itemStyle: { borderRadius: [3, 3, 0, 0],
+              color: new ech.graphic.LinearGradient(0, 0, 0, 1, [
+                { offset: 0, color: "rgba(52,211,153,.8)" },
+                { offset: 1, color: "rgba(52,211,153,.06)" }]) } },
+          { name: "负面事件", type: "line", yAxisIndex: 1, smooth: true, symbol: "circle",
+            symbolSize: 7, connectNulls: false, z: 3,
+            data: rows.map(function(r){ return r.gate ? null : r.evNeg; }),
+            lineStyle: { color: "#F0616D", width: 2.5, shadowBlur: 10, shadowColor: "rgba(240,97,109,.5)" },
+            itemStyle: { color: "#F0616D", borderColor: "#0C1214", borderWidth: 1.5 },
+            areaStyle: { color: new ech.graphic.LinearGradient(0, 0, 0, 1, [
+                { offset: 0, color: "rgba(240,97,109,.28)" },
+                { offset: 1, color: "rgba(240,97,109,0)" }]) },
+            markLine: { silent: true, symbol: "none",
+              lineStyle: { type: "dashed", color: "#F0A64B", opacity: .7 },
+              label: { formatter: "未判", color: "#F0A64B", fontSize: 10, position: "insideEndTop" },
+              data: markLineData } }
+        ]
+      });
+    }catch(err){
+      box.innerHTML = wallTrendSVG(rows);   // 兜底不空面板
+    }
+  }
+  function renderWall(day){
+    var d = DAYS[day] || {};
+    var ov = d.overview || {}, ng = d.negative || {}, ht = d.hot || {};
+    // 时间筛选（2026-11-16）：d1=当日（原有口径），d7/d30/d60 读 export_web 预聚合的
+    // window.__AGG__（事件跨期按 eid/名称去重）。热力图/情感环形仍是单期口径，不随筛选变。
+    var AGG = window.__AGG__ || {};
+    var win = _wallRange !== "d1" ? (AGG[_wallRange] || null) : null;
+    var suf = win ? (RANGE_LABEL[_wallRange] || _wallRange) : "当日";
+    $("#w-date").textContent = (d.date || day) +
+      (win ? "　" + RANGE_LABEL[_wallRange] + "（" + win.start.slice(5) + " ~ " + win.end.slice(5) +
+        " · 实际 " + win.days + " 期）"
+           : "　" + ((d.window||{}).start || "").slice(5, 16) +
+             " ~ " + ((d.window||{}).end || "").slice(11, 16));
+    // 分析闸先行：横幅显隐改变画布可用高度，图表必须等它落定后再初始化
+    var gate = d.analysis_gate || {}, gateBad = gate.ok === false;
+    var $wg = $("#w-gate");
+    if(gateBad && ov.posts){
+      $wg.hidden = false;
+      $wg.innerHTML = '<i class="dot"></i><span>分析链异常 · 属地帖 <b>' + num(gate.local_posts) +
+        "</b> 条仅 <b>" + num(gate.analyzed) + "</b> 条已分析（覆盖率 <b>" +
+        Math.round((gate.coverage || 0) * 100) + "%</b>）· 负面事件<b>未判</b>，0 不代表无负面</span>";
+    } else {
+      $wg.hidden = true; $wg.innerHTML = "";
+    }
+    // 环比：与上一期日报对比。alertUp=true 的指标上升显示红色（预警语义），其余上升显示青绿
+    var idx = order.indexOf(day);
+    var prevD = (idx >= 0 && idx + 1 < order.length) ? DAYS[order[idx + 1]] : null;
+    var prevOv = prevD ? (prevD.overview || {}) : {};
+    var prevNg = prevD ? (prevD.negative || {}) : {};
+    var prevHt = prevD ? (prevD.hot || {}) : {};
+    var I = {
+      posts: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M3 13c3-1 5-8 9-8s6 7 9 8" stroke="#34D399" stroke-width="2" stroke-linecap="round"/><path d="M3 18h18" stroke="#34D399" stroke-width="2" stroke-linecap="round" opacity=".4"/></svg>',
+      warn: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M12 3l9.5 16.5h-19L12 3z" stroke="#F0616D" stroke-width="2" stroke-linejoin="round"/><path d="M12 10v4" stroke="#F0616D" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="17" r="1.1" fill="#F0616D"/></svg>',
+      cmt: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M4 5h16v11H9l-5 4V5z" stroke="#34D399" stroke-width="2" stroke-linejoin="round"/></svg>',
+      fire: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M12 3c1 3-2 4.5-2 7a4.5 4.5 0 0 0 9 0c0-1-.4-2-.9-3-.6 1.2-1.6 1.8-2.4 1.8C17 6.5 14.5 4 12 3z" stroke="#F0A64B" stroke-width="1.8" stroke-linejoin="round"/><path d="M8.5 13.5a3.8 3.8 0 1 0 7 1.5c0-1-.5-2-1.2-2.8" stroke="#F0A64B" stroke-width="1.8" stroke-linecap="round"/></svg>'
+    };
+    function delta(cur, pv, alertUp){
+      var arrow = cur > pv ? "↑" : cur < pv ? "↓" : "→";
+      // 语义色：预警指标（负面事件）升=红降=青绿；声量类升=青绿降=灰（不制造紧张感）
+      var cls;
+      if(cur === pv) cls = "dn-ok";
+      else if(alertUp) cls = (cur > pv) ? "up" : "dn";
+      else cls = (cur > pv) ? "up-ok" : "dn-ok";
+      return prevD ? "较上期 <b class=\"" + cls + "\">" + arrow + Math.abs(cur - pv) + "</b>" : "暂无上期对比";
+    }
+    var hotCnt = (ht.multi || 0) + (ht.topic || 0);
+    // 环比只在当日口径下有意义；窗口口径显示累计说明
+    var cmp = function(cur, pv, alertUp){
+      return win ? "窗口累计（" + esc(win.start.slice(5)) + " ~ " + esc(win.end.slice(5)) + "）"
+                 : delta(cur, pv, alertUp);
+    };
+    var hotPrev = (prevHt.multi || 0) + (prevHt.topic || 0);
+    var series = wallSeries(day, 8);
+    var spark = function(key, color){ return sparkSVG(series.map(function(r){ return r[key]; }), color); };
+    // 分析闸：大屏上「负面 0」最容易被当成风平浪静，失效时必须写成「未判」
+    // 负面事件·窗口 = 跨期去重后的事件数（win.events 已按 eid/名称去重）
+    var kpis = [
+      { t: "属地帖·" + suf, ic: I.posts, v: win ? win.local_posts : (ov.local_posts || 0),
+        p: prevOv.local_posts || 0, alert: false, sp: spark("posts", "#34D399") },
+      gateBad && !win
+        ? { t: "负面事件·" + suf, ic: I.warn, na: true, d: "分析链异常 · 未判" }
+        : { t: "负面事件·" + suf, ic: I.warn,
+            v: win ? win.events.length : (ng.count || 0),
+            p: prevNg.count || 0, alert: true,
+            warn: win ? win.events.some(function(e){ return e.risk && e.risk !== "低"; })
+                      : !!(ng.count),
+            sp: spark("evNeg", "#F0616D") },
+      { t: "负面帖评论·" + suf, ic: I.cmt,
+        v: win ? win.neg_comments : (ov.neg_comments || 0),
+        p: prevOv.neg_comments || 0, alert: false, sp: spark("comments", "#6EA8FE") },
+      { t: "聚合热点·" + suf, ic: I.fire,
+        v: win ? win.hot.length : hotCnt, p: hotPrev, alert: false, sp: spark("hot", "#F0A64B") }
+    ];
+    $("#w-kpis").innerHTML = kpis.map(function(k){
+      var cls = k.na ? " na" : (k.warn ? " warn" : "");
+      var body = k.na
+        ? '<div class="row"><div class="n">未判</div></div><div class="d">' + esc(k.d) + "</div>"
+        : '<div class="row"><div class="n" data-v="' + k.v + '">' + num(k.v) + "</div>" +
+          '<div class="d">' + cmp(k.v, k.p, k.alert) + "</div>" + (k.sp || "") + "</div>";
+      // data-k：KPI 卡可点（2026-11-13）→ 下钻弹层（属地帖Top/负面事件/热评Top/热点TOP）
+      return '<div class="w-kpi' + cls + '" data-k="' + k.t + '" title="点击查看明细">' +
+        '<div class="h">' + k.ic + k.t + "</div>" + body +
+      "</div>";
+    }).join("");
+    Array.prototype.forEach.call(document.querySelectorAll("#w-kpis .n[data-v]"), function(el){
+      countUp(el, Number(el.getAttribute("data-v")));
+    });
+
+    // ---- 分级预警带（P0 2026-10-28）：置顶一行回答「有没有事 / 多严重 / 找谁 / 怎么办」----
+    // 分级计数优先读后端全量口径（negative.risk_high/risk_mid，不受 items[:10] 截断影响），
+    // 旧数据无这两个字段时退回按 items 现算。gate 失效时整条隐藏（gate 红条已在说话）。
+    // negItems 原本声明在下方热力图段，这里提前取一次（var 重复声明无害，值相同）
+    // 时间筛选：窗口口径下事件列表 = __AGG__ 跨期去重结果（高/中风险优先，帖数降序）
+    var negItems = win ? win.events : (ng.items || []);
+    _wallNeg = negItems;   // 下钻弹层用（预警带标签 / 事件卡点击按 data-ix 映射）
+    _wallDay = day;        // 区县筛选重渲染、导出简报用
+    var $wa = $("#w-alert");
+    if(gateBad){
+      $wa.hidden = true; $wa.innerHTML = "";
+    } else {
+      // 窗口口径下 risk_high/risk_mid 是单期数，不能用；从去重事件列表现算
+      var nHigh = (!win && ng.risk_high != null) ? ng.risk_high
+        : negItems.filter(function(e){ return String(e.risk || "").indexOf("高") === 0; }).length;
+      var nMid = (!win && ng.risk_mid != null) ? ng.risk_mid
+        : negItems.filter(function(e){ return String(e.risk || "").indexOf("中") === 0; }).length;
+      var lv, cls;
+      if(nHigh){
+        lv = "红色预警"; cls = "lv-red";
+      } else if(nMid){
+        lv = "橙色预警"; cls = "lv-orange";
+      } else {
+        lv = "平稳"; cls = "lv-green";
+      }
+      var aBody = "";
+      if(nHigh || nMid){
+        // 二轮 2026-10-28：高风险（无高则中风险）逐条渲染成可点击标签，不再只显示 1 条。
+        // 计数用后端全量口径，标签数据来自 items[:10]（超过 10 条时尾部折叠为「另有 X 起」）。
+        var grade = nHigh ? "高" : "中";
+        var gradeIx = [];
+        negItems.forEach(function(e, ix){
+          if(String(e.risk || "").indexOf(grade) === 0) gradeIx.push(ix);
+        });
+        if(!gradeIx.length){   // 全量计数 > items 数：高危事件不在 items 里，至少给首条兜底
+          gradeIx = [0];
+        }
+        var MAXC = 4;
+        // 评论区风险信号（2026-11-16）：事件风险等级之外的第二维度（event_comment_stats
+        // 的 risk_signal，由已判评论实算）。信号高的事件在标签上加 💬 前缀，计数进 ttl。
+        var cmHigh = 0;
+        var chips = gradeIx.slice(0, MAXC).map(function(ix){
+          var e2 = negItems[ix], o2 = String(e2.owner || "").trim();
+          var sig = (e2.cm_analysis || {}).risk_signal;
+          if(sig === "高") cmHigh++;
+          return '<span class="w-al-chip" data-ix="' + ix + '" title="点击查看详情">' +
+            (sig === "高" ? "💬 " : "") + esc(e2.name) + (o2 ? " · 涉" + esc(o2) : "") + "</span>";
+        }).join("");
+        var moreN = Math.max(0, (nHigh || nMid) - Math.min(MAXC, gradeIx.length));
+        var sug = "";
+        for(var si = 0; si < gradeIx.length; si++){
+          var s2 = String(negItems[gradeIx[si]].suggestion || "").trim();
+          if(s2){ sug = s2; break; }
+        }
+        aBody = '<span class="ttl">' + (nHigh ? "高风险事件 " + nHigh + " 起" : "中风险事件 " + nMid + " 起") +
+          (cmHigh ? " · 其中 <b>" + cmHigh + " 起评论区风险信号偏高</b>" : "") + "</span>" +
+          chips + (moreN > 0 ? '<span class="w-al-more">另有 ' + moreN + " 起</span>" : "") +
+          (sug ? '<span class="sug">建议：' + esc(sug.slice(0, 72)) + (sug.length > 72 ? "…" : "") + "</span>" : "");
+      } else if(ng.count){
+        aBody = '<span class="ttl">负面事件 ' + ng.count + " 起，均为低风险</span>" +
+          '<span class="sug">持续观察，无需升级</span>';
+      } else {
+        aBody = '<span class="ttl">本期属地负面事件 0 起</span>' +
+          '<span class="sug">数据窗口 ' + esc(((d.window||{}).start || "").slice(5, 16)) + " ~ " +
+          esc(((d.window||{}).end || "").slice(11, 16)) + "</span>";
+      }
+      $wa.hidden = false;
+      $wa.className = "w-alert " + cls;
+      $wa.innerHTML = '<span class="lv">' + lv + "</span>" + aBody;
+    }
+
+    // 区域热力（图 + 排行）；点击区县 → 联动高亮负面事件卡（热力图是单期口径，不随筛选变）
+    var negItems = ng.items || [];
+    renderWallGeo(d, negItems);
+    renderWallSent(ov, gateBad);
+    $("#w-geo-tip").textContent = win
+      ? "单期口径 · 不随顶部时间筛选变化 · 点击区县下钻"
+      : "色深 = 负面帖数 · 点击区县下钻";
+
+    // 今日热词：竖版词云，全部桶，亮色多彩配色（enterWall 先解除 hidden 再调
+    // renderWall，容器尺寸可测；空数据/尺寸异常都给兜底文案）
+    var $wwc = $("#w-wc-cloud");
+    var wallWc = win ? (win.words || []) : (((d.wordcloud || {}).words || {}).all || []);
+    if(wallWc.length){
+      if(!layoutCloud($wwc, wallWc.slice(0, 36), _wcPalette.wall, false))
+        $wwc.innerHTML = '<div class="w-empty">词云容器尺寸异常</div>';
+    } else {
+      $wwc.innerHTML = '<div class="w-empty">本窗口无词云数据</div>';
+    }
+
+    $("#w-neg-n").textContent = negItems.length ? " " + negItems.length + " 个" : "";
+    if(gateBad) $("#w-neg-n").textContent = " 未判";
+    // 区县筛选（P1）：pairs 保留原始下标，卡片序号不重排、弹层映射不漂移
+    var pairs = wallGeoFilterPairs(negItems) ||
+      negItems.map(function(e, ix){ return { e: e, ix: ix }; });
+    if(_wallGeoFilter && !gateBad)
+      $("#w-neg-n").textContent = " " + pairs.length + " / " + negItems.length + " 个";
+    var negHtml = pairs.length
+      ? pairs.map(function(o){ return wallEvCard(o.e, o.ix); }).join("")
+      : (gateBad
+          ? '<div class="w-empty" style="color:#FF9AA2">🔴 分析链异常，负面事件<b>未判</b>（不是 0）</div>'
+          : '<div class="w-empty">' + (_wallGeoFilter
+              ? "「" + esc(_wallGeoFilter) + "」本期无属地负面事件"
+              : "本窗口无属地负面事件") + "</div>");
+    $("#w-neg-list").innerHTML = negHtml + negHtml;   // 复制一份配合 translateY(-50%) 无缝循环
+    // 面板头筛选状态（P1）：有筛选才显示「仅看：X ✕」，点它恢复全量
+    var $fc = $("#w-flt-clear");
+    if($fc){
+      $fc.hidden = !_wallGeoFilter;
+      $fc.textContent = _wallGeoFilter ? "仅看：" + _wallGeoFilter + " ✕" : "";
+    }
+
+    var hotItems = win ? (win.hot || []).slice(0, 14) : (ht.items || []).slice(0, 14);
+    _wallHot = hotItems;
+    var hotHtml = hotItems.length ? hotItems.map(function(e, i){
+      return '<div class="w-hot-it" data-ix="' + i + '" title="点击查看源帖明细">' +
+        '<span class="rk">' + String(i+1).padStart(2, "0") + "</span>" +
+        '<span class="nm">' + esc(e.name) + "</span>" +
+        ((e.cm_analysis || {}).risk_signal === "高"
+          ? '<span class="cm-sigchip" title="评论区风险信号：高">💬</span>' : "") +
+        '<span class="sc">' + num(e.score) + "</span></div>";
+    }).join("") : '<div class="w-empty">本窗口无热点事件</div>';
+    $("#w-hot-list").innerHTML = hotHtml + hotHtml;
+
+    renderWallTrend(trendRows(day, TREND_N[_wallRange] || 7));
+
+    // 内容是否够滚，等布局完成后再判
+    setTimeout(function(){
+      [["#w-neg-scroll", "#w-neg-list"], ["#w-hot-scroll", "#w-hot-list"]].forEach(function(p){
+        wallMarquee($(p[0]), $(p[1]));
+      });
+    }, 60);
+  }
+
+  function wallClock(){
+    var n = new Date(), p = function(x){ return (x < 10 ? "0" : "") + x; };
+    var wd = "日一二三四五六".charAt(n.getDay());
+    $("#w-clock").textContent = n.getFullYear() + "-" + p(n.getMonth()+1) + "-" + p(n.getDate()) +
+      " 星期" + wd + " " + p(n.getHours()) + ":" + p(n.getMinutes()) + ":" + p(n.getSeconds());
+  }
+  function wallOff(){
+    wallOn = false;
+    wModalClose();        // 退出大屏时弹层不能残留（2026-10-28 下钻二轮）
+    _wallGeoFilter = null; // 区县筛选不跨次保留（下次进大屏看全量）
+    try{ localStorage.setItem("wallmode", "0"); }catch(e){}
+    document.body.classList.remove("wall");
+    $("#view-wall").hidden = true;
+    wallChartsDispose();
+    if(clockTimer){ clearInterval(clockTimer); clockTimer = null; }
+    if(reloadTimer){ clearInterval(reloadTimer); reloadTimer = null; }
+    applyBig();
+  }
+  function enterWall(){
+    if(wallOn) return;
+    wallOn = true;
+    try{ localStorage.setItem("wallmode", "1"); }catch(e){}
+    document.body.classList.add("wall");
+    $("#view-wall").hidden = false;
+    $("#view-report").hidden = true;
+    $("#view-briefs").hidden = true;
+    var side = document.querySelector(".side");
+    if(side) side.style.display = "none";
+    var wrap = document.querySelector(".wrap");
+    if(wrap) wrap.classList.add("no-side");
+    applyBig();
+    wallScale();
+    wallRangeBtns();
+    renderWall(cur);
+    // echarts 首次异步加载，成功后整屏重渲染升级为 ECharts 图表；
+    // 加载失败维持 SVG 兜底，面板不空、语义不丢
+    if(!window.echarts){
+      ensureECharts(function(ok){ if(ok && wallOn) renderWall(cur); });
+    }
+    wallClock();
+    clockTimer = setInterval(wallClock, 1000);
+    // 大屏无人值守：每 30 分钟整页刷新拉最新数据（数据文件每天只更 1~2 次，足够）
+    reloadTimer = setInterval(function(){ location.reload(); }, 30 * 60 * 1000);
+  }
+  function exitWall(){
+    wallOff();
+    go(VIEW, cur, 0);
+  }
+  $("#bigmode").addEventListener("click", function(){ wallOn ? exitWall() : enterWall(); });
+  $("#w-exit").addEventListener("click", exitWall);
+  $("#w-range").addEventListener("click", function(ev){
+    if(!wallOn) return;
+    var b = ev.target.closest ? ev.target.closest(".w-rg") : null;
+    if(b) wallRangeToggle(b.getAttribute("data-r"));
+  });
+  // 下钻弹层（二轮 2026-10-28）：预警带标签、负面事件卡都点开同一弹层（委托绑定，
+  // renderWall 重建内不影响）；点遮罩空白处关闭，Esc 优先关弹层、再退大屏
+  $("#w-modal").addEventListener("click", function(ev){ if(ev.target === this) wModalClose(); });
+  $("#w-alert").addEventListener("click", function(ev){
+    var chip = ev.target.closest ? ev.target.closest(".w-al-chip") : null;
+    if(chip && _wallNeg.length) wModalOpen(Number(chip.getAttribute("data-ix")) % _wallNeg.length);
+  });
+  $("#w-neg-list").addEventListener("click", function(ev){
+    if(!wallOn) return;
+    var card = ev.target.closest ? ev.target.closest(".w-ev") : null;
+    if(!card || !_wallNeg.length) return;
+    var ix = Number(card.getAttribute("data-ix"));   // 原始下标（复制列表 / 区县筛选都不漂移）
+    if(!isNaN(ix)) wModalOpen(ix % _wallNeg.length);
+  });
+  // 下钻扩展（2026-11-13）：KPI 卡 / 热点榜 / 词云 / 热搜条（播报条复制两份 → 取模映射）
+  $("#w-kpis").addEventListener("click", function(ev){
+    if(!wallOn) return;
+    var k = ev.target.closest ? ev.target.closest(".w-kpi") : null;
+    if(k) wKpiModal(k.getAttribute("data-k"));
+  });
+  // 情感结构下钻（2026-11-13）：环形/图例 → 该情感桶代表帖
+  $("#w-sent").addEventListener("click", function(ev){
+    if(!wallOn) return;
+    var el = ev.target.closest ? ev.target.closest(".sl-click") : null;
+    if(el && el.getAttribute("data-s")) wSentModal(el.getAttribute("data-s"));
+  });
+  // 热力口径切换（2026-11-13）：日报 + 大屏。默认近 7 天；当日与顶部 KPI 同口径
+  $("#geo-mode").addEventListener("click", function(ev){
+    var b = ev.target.closest("button[data-m]");
+    if(!b || b.disabled) return;
+    if(_geoMode !== b.getAttribute("data-m")){
+      _geoMode = b.getAttribute("data-m");
+      var det = $("#geo-detail");
+      det.hidden = true; det.innerHTML = ""; delete det.dataset.gname;
+      renderGeoMode();
+    }
+  });
+  $("#w-geo-mode").addEventListener("click", function(ev){
+    var b = ev.target.closest("button[data-m]");
+    if(!b || b.disabled) return;
+    if(_wallGeoMode !== b.getAttribute("data-m")){
+      _wallGeoMode = b.getAttribute("data-m");
+      if(_wallGeoPayload) renderWallGeo(_wallGeoPayload, _wallNeg);
+    }
+  });
+  $("#w-hot-list").addEventListener("click", function(ev){
+    if(!wallOn) return;
+    var it = ev.target.closest ? ev.target.closest(".w-hot-it") : null;
+    if(!it || !_wallHot.length) return;
+    var ix = Number(it.getAttribute("data-ix"));
+    if(!isNaN(ix)) wModalEvent(_wallHot[ix % _wallHot.length]);
+  });
+  $("#w-wc-cloud").addEventListener("click", function(ev){
+    if(!wallOn) return;
+    var w = ev.target.closest ? ev.target.closest(".wc-w") : null;
+    if(w) wWordModal(w.getAttribute("data-w"), Number(w.getAttribute("data-n")));
+  });
+  // KPI「聚合热点」弹层内的条目 → 事件详情（委托绑定，弹层重建不影响）
+  $("#w-modal").addEventListener("click", function(ev){
+    var r = ev.target.closest ? ev.target.closest(".w-md-ev") : null;
+    if(!r || !_wallHot.length) return;
+    var ix = Number(r.getAttribute("data-ix"));
+    if(!isNaN(ix)) wModalEvent(_wallHot[ix % _wallHot.length]);
+  });
+  // 区县筛选清除 + 本期简报导出（P1/P2 2026-10-28）
+  $("#w-flt-clear").addEventListener("click", function(){
+    _wallGeoFilter = null;
+    if(_wallDay) renderWall(_wallDay);
+  });
+  $("#w-exp").addEventListener("click", function(){
+    if(!_wallDay) return;
+    wDownload(wBriefMD(_wallDay, DAYS[_wallDay] || {}), "舆情简报-" + _wallDay + ".md");
+  });
+  applyBig();
+
+  document.addEventListener("keydown", function(ev){
+    if(ev.target.tagName === "SELECT" || ev.target.tagName === "INPUT") return;
+    if(ev.key === "Escape"){
+      if(wallOn){
+        if(!$("#w-modal").hidden){ wModalClose(); return; }   // 先关弹层，不退大屏
+        exitWall();
+        return;
+      }
+      if(!$("#d-modal").hidden){ dModalClose(); return; }     // 日报弹层：Esc = 关闭
+      return;
+    }
+    if(ev.key === "ArrowLeft") step(1);
+    if(ev.key === "ArrowRight") step(-1);
+  });
+
+  // 目录高亮
+  var secIds = ["trend","neg","hot","insight"], links = {};
+  secIds.forEach(function(id){
+    links[id] = document.querySelector('.side a[href="#' + id + '"]');
+  });
+  var io = new IntersectionObserver(function(entries){
+    entries.forEach(function(en){
+      var a = links[en.target.id];
+      if(!a) return;
+      if(en.isIntersecting){
+        secIds.forEach(function(id){ if(links[id]) links[id].classList.remove("on"); });
+        a.classList.add("on");
+      }
+    });
+  }, { rootMargin: "-70px 0px -70% 0px" });
+  secIds.forEach(function(id){
+    var el = document.getElementById(id);
+    if(el) io.observe(el);
+  });
+
+  // 支持 #briefs 直达批次简报、#2026-10-19 直达某天、#wall 直达大屏（值班机 kiosk 链接）
+  var hash = (location.hash || "").replace("#", "");
+  var initView = hash === "briefs" ? "briefs" : "report";
+  var initDay = /^\d{4}-\d{2}-\d{2}$/.test(hash) ? hash : null;
+  if(initView === "report" && !DAYS_REPORT.length) initView = "briefs";
+  go(initView, initDay, 0);
+  // 值班机记得勾过大屏 → 重开页面直接进大屏（无人值守场景）
+  var wallPref = false;
+  try{ wallPref = localStorage.getItem("wallmode") === "1"; }catch(e){}
+  if(wallPref || hash === "wall") enterWall();
+  window.addEventListener("resize", wallScale);
+
+  // 测试钩子（烟测用）：全局评论抽样卡已移除，改暴露 evCard——事件级评论聚合
+  // 分析块（wCmBlock）当天常常没有真实数据，用合成事件对象验渲染分支。
+  window.__evCard = evCard;
+})();
+</script>
+</body>
+</html>

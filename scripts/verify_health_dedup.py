@@ -62,7 +62,83 @@ def check_window() -> None:
     assert hc._dedup_window_for("xhs 会话已过期（最近扫码 {AGE}h 前，寿命 ~23h）：需人工扫码重登") == 12.0
     assert hc._dedup_window_for("xhs 登录已过期（需人工扫码重登，会话寿命 ~24-25h）") == 12.0
     assert hc._dedup_window_for("分析积压 {N} 帖（阈值 1000），覆盖不足，报告情感口径失真") == 3.0
+    # 风控熔断：窗口对齐 trip 展示窗口（risk.yaml observe.breaker_alert_hours，默认 12h）
+    assert hc._dedup_window_for(
+        "风控熔断：dy/detail 于 TRIP-20261022T011258 因标记 `blocked`（soft）"
+        "放弃 {N} 片——该平台本批剩余词/评论未采（冷却后自动恢复），"
+        f"如需补齐待冷却结束手动跑 crawl_full --platforms dy") == 12.0, \
+        "风控熔断窗口应与 breaker_alert_hours 对齐"
     print("[PASS] _dedup_window_for")
+
+
+def check_breaker_fingerprint() -> None:
+    """2026-10-22 降噪：同一 trip 指纹稳定（片数/文案数值变化不影响），
+    不同批次的两次熔断（trip 时刻不同）指纹必须不同（新事件不被长窗口吞掉）。"""
+    trip1_a = ("风控熔断：dy/detail 于 2026-10-22 01:12:58 因标记 `blocked`（soft）放弃 0 片"
+               "——该平台本批剩余词/评论未采（冷却后自动恢复），"
+               "如需补齐待冷却结束手动跑 crawl_full --platforms dy")
+    trip1_b = trip1_a.replace("放弃 0 片", "放弃 3 片").replace("01:12:58", "01:12:59")
+    assert hc._fingerprint(trip1_a) == hc._fingerprint(trip1_b), "同一 trip 指纹应稳定（重试更新时刻）"
+    trip2 = ("风控熔断：dy/detail 于 2026-10-23 02:30:11 因标记 `blocked`（soft）放弃 0 片"
+             "——该平台本批剩余词/评论未采（冷却后自动恢复），"
+             "如需补齐待冷却结束手动跑 crawl_full --platforms dy")
+    assert hc._fingerprint(trip1_a) != hc._fingerprint(trip2), "不同批次的熔断指纹必须区分"
+    # trip 时刻以紧凑 TRIP- 形式（精确到分钟）保留在指纹里
+    assert "TRIP-20261022T0112" in hc._fingerprint(trip1_a), "指纹应保留 trip 身份"
+    print("[PASS] _fingerprint 熔断 trip 身份")
+
+
+def check_breaker_dedup_flow() -> None:
+    """同一 trip 12h 内只发一封（旧实现 3h 一封，一晚 4~5 封）；新 trip 即时发送。"""
+    now = datetime(2026, 10, 22, 1, 30, 0)
+    fp1 = hc._fingerprint("风控熔断：dy/detail 于 2026-10-22 01:12:58 因标记 `blocked`（soft）"
+                          "放弃 0 片——该平台本批剩余词/评论未采（冷却后自动恢复），"
+                          "如需补齐待冷却结束手动跑 crawl_full --platforms dy")
+    conn = make_conn()
+    st = hc._load_alert_state(conn)
+    got = hc._dedup(True, st, [fp1], now, conn)
+    assert got == [fp1], f"trip 首发应发送，实际 {got}"
+    st = hc._load_alert_state(conn)
+    # 3h 后：旧实现此处重发（指纹 3h 过期），现在窗口 12h 应去重
+    got = hc._dedup(True, st, [fp1], now + timedelta(hours=3), conn)
+    assert got == [], f"3h 后同一 trip 应去重（窗口 12h），实际 {got}"
+    st = hc._load_alert_state(conn)
+    # 6h 后：依然去重
+    got = hc._dedup(True, st, [fp1], now + timedelta(hours=6), conn)
+    assert got == [], f"6h 后同一 trip 应去重，实际 {got}"
+    st = hc._load_alert_state(conn)
+    # 8h 后：新批次又熔断一次（新 trip 时刻 → 新指纹）→ 应即时发送
+    fp2 = hc._fingerprint("风控熔断：dy/detail 于 2026-10-22 09:40:00 因标记 `blocked`（soft）"
+                          "放弃 2 片——该平台本批剩余词/评论未采（冷却后自动恢复），"
+                          "如需补齐待冷却结束手动跑 crawl_full --platforms dy")
+    got = hc._dedup(True, st, [fp1, fp2], now + timedelta(hours=8), conn)
+    assert got == [fp2], f"新 trip 应即时发送，实际 {got}"
+    st = hc._load_alert_state(conn)
+    # 13h 后：全部 trip 展示窗口过期，告警消失 → 恢复通知（此前发过告警，门槛已解锁）
+    got = hc._dedup(True, st, [], now + timedelta(hours=13), conn)
+    assert got == ["__RECOVERY__"], f"trip 过期后应发恢复，实际 {got}"
+    st = hc._load_alert_state(conn)
+    # 恢复后 trip 复发但本轮 --send 前被外部吞掉（模拟：直接清空再恢复）→ 无告警邮件发出
+    # 就不应再发恢复：先制造一次「有指纹但从未发信」的状态
+    got = hc._dedup(True, st, [], now + timedelta(hours=14), conn)
+    assert got == [], "无告警期间不应重复恢复"
+    print("[PASS] _dedup 熔断全流程（单封/新 trip 即时/过期恢复）")
+
+
+def check_recovery_gate() -> None:
+    """2026-10-22 门槛：没真正发过告警邮件（指纹被吞/未发），恢复不发。"""
+    now = datetime(2026, 10, 22, 9, 0, 0)
+    fp = hc._fingerprint("xhs 会话已过期（最近扫码 26h 前，寿命 ~23h）：需人工扫码重登")
+    conn = make_conn()
+    st = hc._load_alert_state(conn)
+    # 模拟历史脏状态：有指纹但 last_sent 缺失（旧版状态）
+    hc._save_alert_state(conn, {fp: (now - timedelta(hours=1)).isoformat()}, None)
+    st = hc._load_alert_state(conn)
+    got = hc._dedup(True, st, [], now, conn)
+    assert got == [], f"从未发过告警邮件不应发恢复，实际 {got}"
+    st = hc._load_alert_state(conn)
+    assert st["alerts"] == {}, "恢复路径应清空指纹"
+    print("[PASS] 恢复通知门槛（无发信历史不发恢复）")
 
 
 def check_dedup_flow() -> None:
@@ -95,6 +171,9 @@ def check_dedup_flow() -> None:
 
 if __name__ == "__main__":
     check_fingerprint_stability()
+    check_breaker_fingerprint()
     check_window()
     check_dedup_flow()
+    check_breaker_dedup_flow()
+    check_recovery_gate()
     print("ALL PASS")

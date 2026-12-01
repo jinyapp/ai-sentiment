@@ -59,11 +59,15 @@ def main() -> int:
             return 1
 
     text = LOG.read_text(encoding="utf-8", errors="replace")
-    tail = text[-120_000:]
+    # 只看本次运行段（从最后一个 ===== 头开始），避免长评论行把搜索标记挤出固定窗口
+    # （2026-10-20 教训：评论行带大量图片 URL，120KB 尾窗看不到搜索标记 → 误报 FAIL）
+    hdr = text.rfind("===== ")
+    tail = text[hdr:] if hdr >= 0 else text[-120_000:]
     fail_markers = ["登录已过期", "CAPTCHA", "DataFetchError", "datafetcherror",
                     "Login xiaohongshu failed", "login failed", "sys.exit"]
     hard_fail = [m for m in fail_markers if m in tail]
     search_ran = ("Search notes response" in tail) or ("Current search keyword" in tail)
+    search_ok = search_ran and ("Xhs Crawler finished" in tail)
     pong_true = "Login state result: True" in tail
 
     if args.show_log:
@@ -75,7 +79,7 @@ def main() -> int:
         print("            请重新从自己浏览器复制 web_session 更新 config/xhs_cookies.txt 后重试；"
               "若连续失败，考虑换号（运维笔记 #39/#42）")
         return 1
-    if search_ran:
+    if search_ok:
         print("[xhs-cookie] PASS：cookie 有效，搜索「太原」正常返回，定时任务将用它免扫码")
         return 0
     if pong_true:

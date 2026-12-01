@@ -1,14 +1,23 @@
 ﻿# ai-sentiment 晚间舆情晚报入口（Windows 计划任务 20:30 调用）
-# 2026-08-27 修订：移除社媒采集步骤（旧 pipeline\collect_social.py 全量爬取）——
-#   采集已统一由新双层架构承担：03:00 全量 + 10/16/22 增量（顶层 crawl_full.py /
-#   crawl_incremental.py，带 logs\.crawl.lock 互斥锁）。旧任务爬取无时间窗、无锁，
-#   会与 22:00 批次撞车（双 MediaCrawler 实例互抢同一浏览器 profile 锁），内容重复。
-# 流程: vLLM 情感分析(补齐未分析) -> 事件聚类(对齐晚报窗口) -> 舆情晚报推送(邮件+飞书)
-# 晚报汇总当日各批次数据（数据截至 16:00 批次）；16:00~22:00 部分由 22:00 批次简报覆盖。
-# 晨报(热榜关键词)由 TrendRadar 容器在 07:00 自动推送，本脚本不涉及。
+# 纯报告不采集：采集由 00:00 全量批（crawl_full.py）与 18:00 增量批（crawl_incremental.py --batch 18）
+# 承担，两者持 logs\.crawl.lock 互斥；本脚本若再采集会与批次抢同一浏览器 profile。
+# 流程: 窗口内未分析帖补分析 -> 重点帖评论定向补采 -> 评论情绪判定 -> 事件归并
+#       -> 事件二次检索扩展(回搜挂回) -> 补分析 -> 事件评论聚合 -> 晚报推送
+# 晚报窗口 = 前一日 20:00 ~ 当日 20:00（滚动 24h）；窗口内发布但晚报生成后才入库的帖，
+# 由 report.py 的「补采回补」并回下一期（state 表 report_last_generated 判重）。
+# 晨报（热榜关键词）由 TrendRadar 容器在 07:00 自动推送，本脚本不涉及。
 
 $ErrorActionPreference = "Continue"
+$env:PYTHONUNBUFFERED = "1"   # PS5.1 管道下 python stdout 块缓冲 ~4KB：不加这行，批次跑完前日志像空的（09-02 复盘补）
 $root   = "E:\workspace\ai-sentiment"
+
+# 2026-11-13：计划任务会话里 python tempfile 找不到可用临时目录（同 run_full_crawl.ps1
+# 10-21 的坑，晚报从 10-28 起每晚 jieba 初始化即崩、晚报/事件归组全挂）。
+# 整棵进程树钉到项目 .tmp（E: 盘可写、与 logs 同卷），不再依赖用户/系统 TEMP。
+$env:TEMP = Join-Path $root ".tmp"
+$env:TMP  = $env:TEMP
+New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
+
 $py     = Join-Path $root ".venv\Scripts\python.exe"
 $logDir = Join-Path $root "logs"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
@@ -17,14 +26,35 @@ $logFile = Join-Path $logDir "daily_$stamp.log"
 
 "=== ai-sentiment 晚间晚报开始 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Out-File -FilePath $logFile -Encoding utf8
 
-# 晚报窗口 [前一日 00:00, now]（本地时间字符串，与 posts.published_at 直接比较）
-# 注意：必须 .Date 归零到 00:00，不能用 AddDays(-1)（那是"昨日同一时刻"，会把
-# 昨日 00:00~同一时刻 的帖子排除在事件聚类外，导致它们只能降级成单帖事件）。
-$ws = (Get-Date).Date.AddDays(-1).ToString("yyyy-MM-dd HH:mm:ss")
+# 晚报窗口 [前一日 20:00, 当日 20:00)（2026-11-06 口径修订，用户拍板）：
+# 滚动 24 小时、与前后各期首尾相接、互不重叠。旧口径（自然日 [当日 00:00, now]）
+# 会永久漏掉两类帖：① 20:30 后发布、次日窗口从 00:00 起接不住的；② 晚间发布、
+# 跨零点才入库的（2026-11-05「太原学校招聘薪酬为0」17:59 发布 / 次日 00:05 采集）。
+# 第②类由 report.py 的「补采回补」并回下一期（state 表 report_last_generated 判重）。
+$ws = (Get-Date).Date.AddDays(-1).AddHours(20).ToString("yyyy-MM-dd HH:mm:ss")
+$we = (Get-Date).Date.AddHours(20).ToString("yyyy-MM-dd HH:mm:ss")
 # 2026-08-28 建议②：晚报 analyze 只做"安全网"——只补分析晚报窗口内（published_at >= $ws）
 # 的未分析帖；积压消化交给独立计划任务 ai-sentiment-backlog（*/30，--mode backlog，运维笔记 #36）
 & $py (Join-Path $root "pipeline\analyze.py") --mode window --window-start $ws --limit 0 --max-run 500 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
-& $py (Join-Path $root "pipeline\events.py") --limit 300 --window-start $ws 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
+# 2026-11-09 P2-4：晚报前定向补一轮「本期重点帖」评论（高风险 或 互动≥1000）。
+# 背景：评论补齐批挂在采集批（00:00/18:00）上，晚报 20:30 生成时当天帖子的评论还没到 →
+# 报头「相关评论」恒为个位数（11-07 晚报 16 条 vs 次日后重算 322 条）。本步单帖上限
+# premium_max_comments_per_post（默认 50，不足则抓全），预算 10 分钟，失败只丢评论不丢报告。
+& $py (Join-Path $root "pipeline\comment_premium.py") --window-start $ws --window-end $we --budget-min 10 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
+# 新补进来的评论要判情绪，否则报告里全是「未判」。预算 400 条 ≈ 2 分钟，只判未判过的样本。
+& $py (Join-Path $root "pipeline\comment_analyze.py") --budget 400 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
+& $py (Join-Path $root "pipeline\events.py") --limit 300 --window-start $ws --window-end $we 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
+# 2026-11-16 二次检索扩展：事件确定后拿事件名回搜各平台（real_time 实时流、只采帖
+# 不采评论），相关新帖经规则+LLM 匹配挂回 event_posts 台账；评论由下一步 event_comments
+# 统一补采聚合。锁被占用/平台熔断只丢扩展结果，绝不阻断晚报。
+& $py (Join-Path $root "pipeline\event_search.py") --window-start $ws --window-end $we 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
+# 二次检索新挂回的帖补一次分析安全网（与上面第 37 行同口径：只补窗口内未分析帖，
+# 防止新增属地帖拉低分析覆盖率、误触闸门红条）
+& $py (Join-Path $root "pipeline\analyze.py") --mode window --window-start $ws --limit 0 --max-run 500 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
+# 2026-11-16 评论驱动：热点事件评论聚合分析。事件成员帖定向补评论（尽量全）→ 补判情感
+# → LLM 观点聚合（digest/观点/诉求/风险信号）落 event_comment_stats，report.py 按 eid 挂进
+# 事件 JSON 供页面事件弹层渲染。失败只丢聚合结果，绝不阻断晚报。
+& $py (Join-Path $root "pipeline\event_comments.py") --window-start $ws --window-end $we 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
 & $py (Join-Path $root "pipeline\report.py") 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
 
 "=== 结束 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Out-File -Append -FilePath $logFile -Encoding utf8

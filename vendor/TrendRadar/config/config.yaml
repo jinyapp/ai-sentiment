@@ -93,9 +93,26 @@ platforms:
     - id: "weibo"
       name: "微博"
       expected_domain: "weibo.com"
+    - id: "weibo-taiyuan"
+      name: "微博太原同城热搜"
+      expected_domain: "weibo.cn"
+      local_file: "/app/data_hot/weibo_taiyuan_newsnow.json"
+      # ai-sentiment 定制（2026-xx）：本地 JSON 数据源，宿主机 pipeline/weibo_city_hot.py
+      # 经 CDP 登录态抓取微博太原同城热搜后落盘 data/hot/weibo_taiyuan_newsnow.json，
+      # 容器经 docker-compose 挂载 data/hot → /app/data_hot 读取。命中率远高于全国热榜。
+      # 注：链接为 m.weibo.cn（.weibo.cn 后缀），expected_domain 用 weibo.cn 而非 weibo.com。
     - id: "douyin"
       name: "抖音"
       expected_domain: "douyin.com"
+    - id: "douyin-taiyuan"
+      name: "抖音·太原热点"
+      expected_domain: "douyin.com"
+      local_file: "/app/data_hot/douyin_taiyuan_newsnow.json"
+      # ai-sentiment 定制（2026-xx）：本地 JSON 数据源，宿主机 pipeline/douyin_city_hot.py
+      # 抓抖音全国热搜（免签名）后按 山西/太原 关键词过滤，落盘 data/hot/
+      # douyin_taiyuan_newsnow.json。抖音无城市参数热搜接口（城市按 IP/GPS 判定），
+      # 此源为「补充榜单」：山西/太原进入全国热榜时捕获抖音原生热点，平时多为空。
+      # 主力太原内容仍靠 weibo-taiyuan + 采集层 T3 桥接（运维笔记 #xx）。
     - id: "zhihu"
       name: "知乎"
       expected_domain: "zhihu.com"
@@ -240,15 +257,15 @@ display:
                                       # 注：热点词汇统计中的新增标记🆕不受此配置影响
 
     rss: false                        # RSS 订阅区域（已禁用：太原舆情暂不用 RSS）
-    standalone: false                 # 独立展示区：完整热榜/RSS，不受关键词过滤（true=显示, false=隐藏）
+    standalone: true                  # 独立展示区：完整热榜/RSS，不受关键词过滤
     ai_analysis: false                # AI 分析区域（P1 暂关；待本地 vLLM 自动唤醒链路就绪后开启）
 
   # 独立展示区：将指定平台/RSS 完整展示，不受关键词过滤
   # 推送展示由 regions.standalone 控制，AI 分析由 ai_analysis.include_standalone 控制
   standalone:
-    platforms: ["zhihu", "wallstreetcn-hot"]     # 热榜平台 ID 列表（如 ["zhihu", "weibo"]）
-    rss_feeds: []                                # RSS 源 ID 列表（如 ["hacker-news"]）
-    max_items: 20                                # 每个源最多展示条数（0=不限制）
+    platforms: ["weibo-taiyuan", "douyin-taiyuan"]  # 太原同城热搜完整榜单（本地热榜，不受关键词过滤）
+    rss_feeds: []                             # RSS 源 ID 列表（如 ["hacker-news"]）
+    max_items: 25                             # 每个源最多展示条数（0=不限制）
 
 
 # ===============================================================

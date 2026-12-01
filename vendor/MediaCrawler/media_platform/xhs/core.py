@@ -39,6 +39,8 @@ from proxy.proxy_ip_pool import IpInfoModel, create_ip_pool
 from store import xhs as xhs_store
 from tools import utils
 from tools.cdp_browser import CDPBrowserManager
+from tools.detail_gate import DetailGate  # ai-sentiment 补丁（2026-10-23 详情闸门）
+from tools.risk_guard import KeywordBreaker  # ai-sentiment 补丁（2026-09-02 B.1 关键词熔断）
 from var import crawler_type_var, source_keyword_var
 
 from .client import XiaoHongShuClient
@@ -51,6 +53,20 @@ from .exception import (
 from .field import SearchSortType
 from .help import parse_note_info_from_note_url, parse_creator_info_from_url, get_search_id
 from .login import XiaoHongShuLogin
+
+
+def _err_brief(ex: BaseException) -> str:
+    """异常摘要：RetryError 默认 str 只有 'RetryError[<Future ... DataFetchError>]'，
+    丢掉内层真实原因（服务端 msg / 461 / 登录过期），导致风控排查只能靠猜。
+    2026-11-16：xhs 连续多日 datafetcherror 却拿不到原因，补此函数展开内层异常。"""
+    if isinstance(ex, RetryError):
+        try:
+            inner = ex.last_attempt.exception() if ex.last_attempt else None
+        except Exception:  # noqa: BLE001
+            inner = None
+        if inner is not None:
+            return f"{type(inner).__name__}: {inner}"
+    return f"{type(ex).__name__}: {ex}"
 
 
 class XiaoHongShuCrawler(AbstractCrawler):
@@ -98,7 +114,15 @@ class XiaoHongShuCrawler(AbstractCrawler):
                 await self.browser_context.add_init_script(path="libs/stealth.min.js")
 
             self.context_page = await self.browser_context.new_page()
-            await self.context_page.goto(self.index_url)
+            # ai-sentiment 2026-10-22：拦掉首页图片/视频/字体/样式，只放行 API（省手机流量）
+            from tools.net_filter import block_heavy_assets, light_entry
+            await block_heavy_assets(self.context_page, "xhs")
+            # ai-sentiment 2026-10-22：CDP 复用已登录 Chrome 时，首页导航只为建 cookie，
+            # 而 cookie 已在 context 里；导航却要拉整页资源（抖音 20~25MB/次）。
+            # SKIP_INDEX_GOTO=1 时跳过（默认 0，实测通过后再切）。
+            # CDP 复用已登录 Chrome：导航改为轻量同源页（robots.txt），
+            # 首页正文要拉几十 MB 媒体且抖音会留后台播放标签（2026-10-22）。
+            await self.context_page.goto(light_entry("xhs", self.index_url))
 
             # Create a client to interact with the Xiaohongshu website.
             self.xhs_client = await self.create_xhs_client(httpx_proxy_format)
@@ -138,11 +162,26 @@ class XiaoHongShuCrawler(AbstractCrawler):
         if config.CRAWLER_MAX_NOTES_COUNT < xhs_limit_count:
             config.CRAWLER_MAX_NOTES_COUNT = xhs_limit_count
         start_page = config.START_PAGE
+        # ai-sentiment 补丁（2026-09-02 B.1）：原实现单词失败即 `break` 出页循环且无连击
+        # 统计，非 DataFetchError（RetryError / 网络 / JSON）更会直接冒泡终止整轮关键词。
+        # 改为：单词失败只跳过该词剩余页；连续 MC_RISK_BREAK_LIMIT 词失败 → 熔断收尾。
+        kw_breaker = KeywordBreaker("xhs")
+        # ai-sentiment 补丁（2026-10-23）：搜索便宜、详情贵（1 词 1 页 = 1 次 vs 20 次），
+        # 实测 180 次详情后会话被作废。闸门决定哪些搜索结果值得花详情额度。
+        detail_gate = DetailGate(getattr(config, "SAVE_DATA_PATH", ""), "xhs")
+        budget_hit = False
         for keyword in config.KEYWORDS.split(","):
+            # ai-sentiment 补丁（2026-11-16）：词间停顿（值来自 risk.yaml
+            # throttle.keyword_gap_sec，经 MC_KEYWORD_GAP_SEC 注入）。
+            if getattr(config, "CRAWLER_KEYWORD_GAP_SEC", 0) > 0:
+                _kw_gap = config.CRAWLER_KEYWORD_GAP_SEC * (1 + random.random() * 0.6)
+                utils.logger.info(f"[keyword-gap] 词间停顿 {_kw_gap:.0f}s，下一个词: {keyword}")
+                await asyncio.sleep(_kw_gap)
             source_keyword_var.set(keyword)
             utils.logger.info(f"[XiaoHongShuCrawler.search] Current search keyword: {keyword}")
             page = 1
             search_id = get_search_id()
+            kw_failed = False
             while (page - start_page + 1) * xhs_limit_count <= config.CRAWLER_MAX_NOTES_COUNT:
                 if page < start_page:
                     utils.logger.info(f"[XiaoHongShuCrawler.search] Skip page {page}")
@@ -164,13 +203,26 @@ class XiaoHongShuCrawler(AbstractCrawler):
                         utils.logger.info("[XiaoHongShuCrawler.search] No more content!")
                         break
                     semaphore = asyncio.Semaphore(config.MAX_CONCURRENCY_NUM)
+                    items = [it for it in (notes_res.get("items") or [])
+                             if it.get("model_type") not in ("rec_query", "hot_query")]
+                    # 详情闸门：去重 / 标题相关性 / 本轮预算，任一不过就不发详情请求
+                    cand = []
+                    for it in items:
+                        card = it.get("note_card") or {}
+                        if detail_gate.accept(it.get("id"), card.get("display_title") or ""):
+                            cand.append(it)
+                    allowed = detail_gate.reserve(len(cand))
+                    if allowed < len(cand):
+                        budget_hit = True
+                        cand = cand[:allowed]
+                    utils.logger.info(detail_gate.summary(len(items), len(cand)))
                     task_list = [
                         self.get_note_detail_async_task(
                             note_id=post_item.get("id"),
                             xsec_source=post_item.get("xsec_source"),
                             xsec_token=post_item.get("xsec_token"),
                             semaphore=semaphore,
-                        ) for post_item in notes_res.get("items", {}) if post_item.get("model_type") not in ("rec_query", "hot_query")
+                        ) for post_item in cand
                     ]
                     note_details = await asyncio.gather(*task_list)
                     for note_detail in note_details:
@@ -183,12 +235,33 @@ class XiaoHongShuCrawler(AbstractCrawler):
                     utils.logger.info(f"[XiaoHongShuCrawler.search] Note details: {note_details}")
                     await self.batch_get_note_comments(note_ids, xsec_tokens)
 
+                    if budget_hit:
+                        # 预算用尽：本页已入盘，直接收尾。不抛异常、不计关键词失败，
+                        # 避免触发 KeywordBreaker 连击把整轮标成风控失败。
+                        utils.logger.warning(
+                            f"[xhs-gate] 本轮详情预算用尽（{detail_gate.used}），收尾退出关键词循环")
+                        return
+
                     # Sleep after each page navigation
                     await asyncio.sleep(config.CRAWLER_MAX_SLEEP_SEC)
                     utils.logger.info(f"[XiaoHongShuCrawler.search] Sleeping for {config.CRAWLER_MAX_SLEEP_SEC} seconds after page {page-1}")
-                except DataFetchError:
-                    utils.logger.error("[XiaoHongShuCrawler.search] Get note detail error")
+                except DataFetchError as ex:
+                    kw_failed = True
+                    utils.logger.error(
+                        f"[XiaoHongShuCrawler.search] keyword={keyword} 详情/搜索 DataFetchError："
+                        f"{_err_brief(ex)}")
                     break
+                except Exception as ex:  # noqa: BLE001 - RetryError/网络/解析异常按该词失败处理
+                    kw_failed = True
+                    utils.logger.error(
+                        f"[XiaoHongShuCrawler.search] keyword={keyword} 搜索异常，跳过该词剩余页："
+                        f"{_err_brief(ex)}")
+                    break
+            if kw_failed:
+                if kw_breaker.fail(keyword, "xhs search page error"):
+                    return
+            else:
+                kw_breaker.ok()
 
     async def get_creators_and_notes(self) -> None:
         """Get creator's notes and retrieve their comment information."""
@@ -367,22 +440,33 @@ class XiaoHongShuCrawler(AbstractCrawler):
         await asyncio.gather(*task_list)
 
     async def get_comments(self, note_id: str, xsec_token: str, semaphore: asyncio.Semaphore):
-        """Get note comments with keyword filtering and quantity limitation"""
+        """Get note comments with keyword filtering and quantity limitation
+
+        ai-sentiment 补丁（2026-09-02 B.1 评论/搜索解耦）：原实现**没有任何异常处理**，
+        评论端点 461/RetryError 会经 asyncio.gather 冒泡到 search() 的页级
+        `except DataFetchError: break`，把「该词剩余页」甚至整轮搜索一起带走——
+        即评论失败丢帖子。改为逐帖兜底（与 weibo/dy 同口径）：评论失败只丢这一帖的评论。
+        """
         async with semaphore:
             utils.logger.info(f"[XiaoHongShuCrawler.get_comments] Begin get note id comments {note_id}")
             # Use fixed crawling interval
             crawl_interval = config.CRAWLER_MAX_SLEEP_SEC
-            await self.xhs_client.get_note_all_comments(
-                note_id=note_id,
-                xsec_token=xsec_token,
-                crawl_interval=crawl_interval,
-                callback=xhs_store.batch_update_xhs_note_comments,
-                max_count=config.CRAWLER_MAX_COMMENTS_COUNT_SINGLENOTES,
-            )
+            try:
+                await self.xhs_client.get_note_all_comments(
+                    note_id=note_id,
+                    xsec_token=xsec_token,
+                    crawl_interval=crawl_interval,
+                    callback=xhs_store.batch_update_xhs_note_comments,
+                    max_count=config.CRAWLER_MAX_COMMENTS_COUNT_SINGLENOTES,
+                )
 
-            # Sleep after fetching comments
-            await asyncio.sleep(crawl_interval)
-            utils.logger.info(f"[XiaoHongShuCrawler.get_comments] Sleeping for {crawl_interval} seconds after fetching comments for note {note_id}")
+                # Sleep after fetching comments
+                await asyncio.sleep(crawl_interval)
+                utils.logger.info(f"[XiaoHongShuCrawler.get_comments] Sleeping for {crawl_interval} seconds after fetching comments for note {note_id}")
+            except DataFetchError as ex:
+                utils.logger.error(f"[XiaoHongShuCrawler.get_comments] get note_id: {note_id} comment error: {ex}")
+            except Exception as ex:  # noqa: BLE001 - RetryError/网络/解析异常一律按单帖跳过
+                utils.logger.error(f"[XiaoHongShuCrawler.get_comments] note_id: {note_id} 评论异常（可能被封禁），跳过该帖评论: {ex}")
 
     async def create_xhs_client(self, httpx_proxy: Optional[str]) -> XiaoHongShuClient:
         """Create Xiaohongshu client"""

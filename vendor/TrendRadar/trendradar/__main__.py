@@ -949,7 +949,11 @@ class NewsAnalyzer:
         ids = []
         domain_rules = {}
         for platform in self.ctx.platforms:
-            if "name" in platform:
+            local_file = platform.get("local_file", "")
+            if local_file:
+                # 本地 JSON 数据源（ai-sentiment 定制：微博太原同城热搜）
+                ids.append((platform["id"], platform.get("name", platform["id"]), local_file))
+            elif "name" in platform:
                 ids.append((platform["id"], platform["name"]))
             else:
                 ids.append(platform["id"])

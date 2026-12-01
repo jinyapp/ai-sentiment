@@ -1,7 +1,334 @@
-xhs 会话 24–25h 过期（**08-31 方案 A cookie 登录已落地，见运维笔记#47**：`config/xhs_cookies.txt` 填 `web_session` 即用 cookie 登录替代扫码，`python scripts\xhs_check_cookie.py` 验证；08-31 已重登 pong=True，见#45）。**08-31 方案 B CDP 连真实 Chrome 已落地（运维笔记#48）**：`config/cdp.yaml` enabled + `ensure_chrome_cdp.ps1` + 计划任务 `ai-sentiment-chrome-cdp`（登录时+每15分钟保活）→ Chrome 常开带 `--remote-debugging-port=9222`；MediaCrawler CDP env 化 + cleanup patch 不关用户 Chrome；`scripts/cdp_check.py` 验证 PASS。仍待办：①首次在专用 Chrome 窗口登录三平台（小号）一次（启动即开三平台首页）；②观察 CDP 态 xhs 会话实际寿命（是否真比 Playwright ~24h 长）；③IP 代理落地（等用户提供代理）；④xhs 失败不影响 wb/dy 已做到（简报带风控标记）
-2. 风控统一退避与熔断（**08-29 #41 已部分落地**：请求间距 2→5s、评论量 30→10、属地词隔天半量轮换、`risk_cooldown.json` 自适应冷却 461→4h / 216→当日停 / blocked→2h）。仍剩：平台级请求节流统一 + 失败熔断（连续 N 次 461/blocked 即跳过该平台剩余词）+ 把「评论抓取」与「搜索/详情」彻底解耦（评论失败不丢帖子）
-3.计划任务 GBK 控制台编码守卫未全覆盖。events.py 已加 reconfigure(errors="replace")，但 analyze/report/application_layer/crawl_common 等计划路径脚本未统一加。建议：统一在计划路径脚本模块头部加 stdout/stderr.reconfigure(errors="replace") 守卫，固化为模板
-4.~~无自动健康监控/告警~~ **✅ 已完成（2026-08-28 上线，运维笔记#40；08-31 去重 A+B 优化 #45）**：`pipeline/health_check.py` 每 30 分钟（计划任务 `ai-sentiment-health`，**已注册并运行**）；检项：积压/锁残留/vLLM 探活/三平台采集新鲜度/xhs 会话过期/run_log 尾部（批次失败 `failures=wb,xhs` + 近 14h 无 push/brief → 邮件推送停摆）；**去重 = 稳定指纹 `_fingerprint()` + 按类别窗口（xhs 会话/登录 12h、常规 3h）**（state 表 `health_last_alerts` 指纹→首次发现 ts，窗口内不重发）+ 恢复通知（`__RECOVERY__`）；告警/恢复邮件走 `notify.py` 163 SMTP；详见运维笔记#40/#45
+> **【2026-11-06 11:40 · ✅ 已落地】官媒直采：太原新闻网 + 太原广电网，渠道大类拆官媒/自媒体**
+> **起因**：采集全在社媒（wb/dy/tt），而官媒首发常在自家网站；且「官媒没报、自媒体在炒」这个交叉维度做不了。
+> **落地**：① schema：新增 `sources` 信源表 + `posts.source_id/source_class`（存量社媒回填 `自媒体`）；
+> ② `pipeline/site_collect.py`：tynews 走滚动列表 + 首页版块补全（详情页一次取「时间+来源+正文」），
+> sxtygdy 走华云 CMS JSON 接口（catalogId 1230 新闻 / 1231 民生）；
+> ③ 主键 `site:<source>:<url_md5>`，INSERT OR IGNORE 幂等，不取 `logs\.crawl.lock`、不占出口；
+> ④ 属地一律走 `is_shudi_text`（太原新闻网会转载全国稿，整站标属地会把「学习新语」灌进分析链）。
+> **实测**：首轮入库 50 条（tynews 25/属地 19，sxtygdy 25/属地 9）；二轮 tynews 新增 8（首页剩余链接）、
+> sxtygdy 0，幂等成立；`window_stats` 已计入 platform='site'，status 的 run_log 可见。
+> **待办**：① 计划任务 `ai-sentiment-site`（每 2 小时）——本机 schtasks 被安全策略拦，注册命令见 README「官媒直采」；
+> ② 报告侧「官媒/自媒体分栏」；③「央媒看太原」模块（`source_class='官媒' ∧ tier='央媒'`，待接入央广网山西/新华社山西）。
+
+> **【2026-11-06 13:10 · ✅ 已落地】央媒补源 + 省媒补档：人民网山西、中新网山西入央媒档；山西日报/山西晚报经山西新闻网入省媒档**
+> **落地**：① 信源 `rmx`（人民网·山西，频道页 GB/189130 要闻 / 189132 原创 / 189133 地市 / 189134 看山西，
+> 列表只有日期、详情 `newstime` 补到分钟）、`zwsx`（中新网·山西，`/list/jishi.html` 整页铺约 2000 条
+> 历史按窗口筛、GB18030、列表自带来源）、`sxrb`（山西新闻网=山西日报社官网，col45/46/47/48/537
+> 五频道各翻 3 页，`n-time` 自带「首发媒体+日期」）；
+> ② **稿件级档位 `posts.source_tier`**（新列+迁移）：山西新闻网一站聚合《山西日报》《山西晚报》
+> 与各市党报，`tier_by_media` 按来源分档——山西日报/山西晚报/山西经济日报→省媒，
+> 太原日报/长治日报等市报→市媒，人民日报/中央纪委网站→央媒，实测 64 条里省媒 42/市媒 20/央媒 2；
+> ③ 报告 `_tier_of()` 优先读稿件级档位（回退信源档），
+> 渠道构成自动出现省媒段；央媒口径行列出全部已配置央媒源（不再只列当天有稿的）；
+> ④ **假转载修复**：`_same_outlet()` 把「中新网山西=中国新闻网、人民网山西=人民网－山西频道」
+> 这类别名判为同一家，不再标「（转中国新闻网）」；payload central 加 `reprint` 字段，页面直接用；
+> ⑤ **日期级窗口兜底**：仅日期的列表按 00:00 入库，窗口判定「同日全收」防漏稿，
+> 详情抓到后修正到分钟，`raw_json.time_est` 标记。
+> **实测**：rmx 新增 17（属地 4）、zwsx 16（属地 3）、sxrb 64（属地 18），共 97 条、属地 25 条；
+> 11-06 晚报渠道构成 = 官媒 53（市媒 37 · 省媒 11 · 央媒 5），页面 headless dump-dom 验证通过。
+> **注意**：人民网山西更新慢（当天常只有昨日稿），央媒看太原按日窗口可能隔日才见到人民网；
+> 中新网山西即时新闻列表混全国稿，属地词过滤兜住；sxrb 未抓详情的条目只有标题+摘要判属地，
+> `max_detail_per_run: 60` 已覆盖 48h 全量。
+> **待办**：① 计划任务 `ai-sentiment-site`（每 2 小时）仍待手动注册（README 有命令）；
+> ② 可选：太原发布微信公众号、山西广播电视台（sxrtv）等后续源；黄河新闻网（sxgov.cn）省媒档。
+
+> **【2026-11-06 13:00 · ✅ 已落地】央媒看太原：央广网山西 + 新华网山西接入，报告/页面单列**
+> **落地**：① 信源：`cnrsx`（央广网·山西，GB18030 静态频道页 yw/dslb/ztgz 三频道 + `article-content` 详情）、
+> `xhsx`（新华网·山西，`data-pubtime` 列表 gdlb/xhwx + 首页 h3 补全抓详情），均 `tier: 央媒`；
+> ② **电头剥离 `strip_dateline`**：央媒省级页面电头统一是「新华网太原X月X日电」（只是发稿地），
+> 不剥离会把晋城/运城稿误判成太原属地——实测 3 条误判被该规则纠正；详情页「来源」写入 nickname，
+> 「央广网·山西（转太原日报）」即可看出谁在首发；
+> ③ 报告：概览加「渠道构成（属地）：官媒 X 条（市媒 a · 央媒 b）｜ 自媒体 Y 条」；
+> 新增「## 四、央媒看太原」表（时间/媒体/标题），原「网友观点与风险研判」顺延为第五节；
+> ④ 页面：新增第 04 节「央媒看太原」表格（历史日期无 official_media 字段自动隐藏），
+> payload 顶层 `official_media` 与 markdown 同源同口径。
+> **实测**：cnrsx 入库 6（属地 1）、xhsx 入库 12（属地 0，省会电头稿件全部正确剔除）；
+> 央媒属地 1 条 = 央广网《山西太原开启秋季落叶专项清扫保洁行动》（转太原日报）；
+> 11-06 晚报已生成验证，页面 headless 渲染检查通过。
+> **注意**：新华网山西更新稀疏（2~5 条/周），`window_hours: 72` 放宽防漏；央媒看太原多数日子
+> 会是 0~2 条，这是正常口径（不拿「涉晋条数」充数）。
+> **待办**：① 计划任务 `ai-sentiment-site`（每 2 小时）仍待手动注册（README 有命令）；
+> ② 可选：人民网山西（sx.people.com.cn）、中新网山西补入 `tier: 央媒`；山西日报/山西晚报补 `tier: 省媒`。
+
+> **【2026-10-27 15:30 · ✅ 已落地】P2-2 评论抽样分析：独立抽样批 + 诉求抽取 + 偏倚审计档**
+> **起因**：评论情感覆盖 727/53726≈1.35%，报告「评论区情绪」长期挂着「已判 X/Y」等于没有。
+> **开工前的判断被实测推翻（记录在案防重走）**：原以为「按赞取前 8 会系统性偏正面」，实测
+> 53 帖配对比较高赞 20% vs 随机 19%（差 −0.8pp，方向 12/16/25 噪声）——当初 60% 正面是
+> **跨全部帖的分布**被误读成帖内偏倚。随机档因此降为审计档（每帖 2 条，长期监控偏倚，
+> 差 ≥15pp 报告才拆开告警）。
+> **① 独立批**（`pipeline/comment_analyze.py` + 计划任务 `ai-sentiment-comment`，每 2h，
+> 00~03 点 QUIET_HOURS 让路给全量批）：属地帖 ∧ 有未判评论；负面/高风险帖预算翻倍
+> （高赞 8+审计 3，普通 5+2），排序「风险优先→未判多优先」。一次调用打包 12 条
+> （TTFT 2.5~9s 才是大头），显式序号对齐防模型重排。实测 40 调用 0 失败、469 条 4.5 分钟。
+> **② 诉求抽取**：每条评论附 `points`（≤14 字，如「指责物业不作为」「质疑收费依据」）——
+> 报告新增「评论区集中诉求」Top3，原系统完全没有的维度。
+> **③ 落库**：`comment_sentiments` 加 points/sample_kind/source 三列，存量回填 ride；
+> analyze 搭车路改 ON CONFLICT 保留 sample_kind（不把 rand 条改写成 hot）。
+> **④ 消费**：报告「抽样估计，非全量」+ 合并报（差 ≥15pp 才拆）；页面 KPI 副注 +
+> 「评论区情绪」卡（情绪条 + 诉求 chips + 偏倚告警）；体检「评论抽样」行 + 24h 停摆告警。
+> 烟测 58 项（真实 + 合成数据双路，`window.__cmRender` 钩子——当天无样本时渲染逻辑也能被验证）。
+> **顺手修**：P3 事件延续追踪表把循环变量命名成 `cov`，字符串泄漏到 payload 的
+> `round(cov,3)` → 生成 10-27 报告直接 TypeError（本次踩到，已改名 recent_txt）。
+
+> **【2026-10-27 15:10 · ✅ 已落地】P3 事件生命周期：跨天延续 + 事件延续追踪 + 榜单保位**
+> **起因**（用户两问）：① 为什么没有词云；② 为什么热点事件每天都不一样，前天的事昨天就没了
+> ——「个人理解是前天的舆情事件可能持续好几天」。②的诊断成立且有实证：晋祠银杏 10-20~10-27
+> 每日帖数 34/18/44/16/28/4/44/1（连续 8 天），报告里却是 10-24「#太原发布特色赏秋点位#」(5 帖)
+> → 10-25 **整条消失**（当天仅 4 帖）→ 10-26「晋祠连理银杏观赏热潮」(19 帖)。同一件事三个名字，
+> 中间断一天。根因是「事件」在系统里不是对象，而是每期在当期帖子上重算的一次性结果。
+> **① 事件台账（新表 events / event_posts / event_days + `pipeline/event_lifecycle.py`）**：
+> 事件有稳定 id、首次定名（`name` 不随日期变，模型新表述存 `name_latest`）、first_day/last_day/
+> active_days/累计热度/状态。归属三级：**帖子重叠 > 名称相似(≥0.55) > LLM 语义判定**，判不上才新建；
+> 原则「宁可不合并，也不错合并」。`event_days` 是逐日快照，回溯生成历史报告时取 as-of 状态。
+> **② 榜单保位（report.py）**：多帖事件 + 热搜话题优先占 TOP20 名额，单帖最多补位 10 条
+> （旧写法单帖 150+ 条靠数量把多帖事件挤出榜，榜单退化成「今天最碎的一批小事」）。
+> 事件块标题加「首现 10-24（第3天，累计 37 帖）」，表格加「持续」列（新增/第N天）。
+> **③ 事件延续追踪（第三节省末）**：近 7 天出现过、本期无新帖、未 closed 的事件单列一表
+> （首现/已持续/累计帖/最近活跃/近三日新帖走势/代表帖），提示「降温≠了结」。
+> **④ 窗口一致性硬校验**：`report._load_events` 校验 events.json 的 window_start 必须等于报告
+> 窗口起点，不一致判不可用并退回实时归组。事故：手工按 10-26 窗口重跑 events.py 覆盖产物后
+> 生成 10-27 晚报，成员全在窗口外被过滤光 → 多帖归组静默归零（这就是 10-27 那期「0 个多帖事件」的真因）。
+> `events.py` 同步改名/加 `--window-end`（回填历史日期不给上界会串期，as-of 全错）。
+> **⑤ 台账维护**：`--reconcile` 对账合并（LLM 判定「应属同一件事却各占一行」的历史条目，
+> 本次合并 2 条：银杏 → 10-24 那条、高速管制 → 10-25 那条）；`--merge KEEP:DROP` 人工合并；
+> `--rebuild` 重算聚合；`--show/--tracking` 查看。
+> **实测效果**：火箭 10-24(40 帖)→10-25(2)→10-26 空档→10-27(4)，10-27 报「第4天」；
+> 银杏 10-24(15)→10-25 空档→10-26(22)，10-25 期从「消失」变为延续追踪里的一行（2 天/15 帖）。
+> **坑①**：15 条新事件 × 21 候选一次性丢给 27B、max_tokens=800 → 输出被截断、解析失败静默返回 {}
+> → 全部当新事件（银杏就是这么拆成两条的）。改 8 条/批 + 1200 token + 打印命中数后正常。
+> **坑②**：`_recompute` 只算本期被触碰的事件，没触碰的 status 会一直停在旧值（10-24 的事件到
+> 10-27 还标 active）→ 末尾统一 `refresh_all_status` 一条 SQL 刷全表。
+> **坑③**：`report._load_events` 传进来的 posts 是 sqlite3.Row，没有 `.get()`，annotation 全部
+> 静默跳过（「持续」列全 '-'）→ 统一按下标取。
+> **词云（问题①）**：确认是**功能从未实现，不是采集问题**——全项目 grep 词云/词频/wordcloud 零命中，
+> 而数据侧完全够（posts 16649、正文非空 16515、均长 235 字、analyses 100% 带 topic）。障碍是
+> 依赖与词源：本机 jieba/wordcloud/PIL/matplotlib/sklearn 全缺；`analyses.topic` 是粗类目、
+> `points` 是整句观点，都不是词。方案：jieba（纯 py 无编译）+ 自建停用词/属地词表 + 前端 SVG
+> 排布（不用 wordcloud 库，与现有趋势图同栈）；必须做属地词/机构词过滤并按情感分三张，
+> 否则出来全是「太原/山西/视频/转发」。**待做**。
+
+> **【2026-10-27 13:20 · ✅ 已落地】P2-1 热榜转采集：白天增量转采 + 实时流兜底 + 脚注分档**
+> **起因**：10-26 同城热搜 16 条中 15 条本地零帖覆盖。归因实测（全天 35 个去重话题）：
+> **16 条 = 白天新上榜从未被采集**（热榜 2h 一刷，但话题词只在 00:00 全量批被 T3 消费一次）、
+> **5 条 = 采了但热门流 0 结果**（popular 对 #晋祠博物馆# 类长尾词没内容）。
+> **① 增量转采集（新 `pipeline/hot_crawl.py` + 计划任务 `ai-sentiment-hot-crawl`）**：
+> 每 2h（与抓榜错开 30 分钟）把近 3h 快照里的新话题投 wb 搜索：分档过滤域外 → 台账
+> `hot_crawl_log`（新表）去重（同话题最多搜 2 次、8h 内不重搜）→ 限额 6/轮、仅 07~23 点、
+> 风控冷却/采集锁保护 → 采完自动回填属地标记。搜索量与旧 T3 同量级但**不再重复搜同一批词**。
+> **② 实时流兜底**：T3 采完 0 命中的词转 real_time 补搜（weibo_city_hot.py）；
+> hot_crawl 主搜用 real_time、命中 <3 条换流补搜。
+> **③ 口径自证**：报告脚注拆「未转采集（缺口）/已转采集本期无属地帖（正常）」两档；
+> payload `hotboard.items[].crawled`；页面热搜表加「采集」列（未采=黄）；烟测 44→48 项。
+> **④ ingest 加 `files_since`**：增量批不再全量重读 145MB 历史 jsonl（分钟级→秒级）。
+> **两个实测坑**（详见 docs §10.4）：窗口必须卡当日 00:00（首测 72h 宽窗灌回 82 条已删
+> 历史帖，备份 `sentiment.db.bak-prep2`）；增量批必须 real_time（popular 采回 1152 条全出窗）。
+> **预期管理**：单话题当天常常本来就只有 0~2 帖，「已采无属地帖」是常态；要看的是
+> 「未转采集」条数趋近 0，不是脚注清零。
+
+> **【2026-10-27 12:40 · ✅ 已落地】P1-3 属地口径：拆桶算定向命中率 + 汾河降档 + 区县名补后缀**
+> **起因**：属地率在 10-20~26 报出 5.7%~75.7%（13 倍），曾怀疑「判定规则太松」并计划收紧到 ≥2 信号。
+> 实测否决：改 ≥2 信号会砍掉 678 条（35%）真属地帖（多数本地帖正文只提一次「太原」）。
+> **真因是分母混算**——把一个「属地率」横跨四类采集输入：本地定向词 78~96% / 官方媒体账号词 24~69% /
+> 需伴随地标词 0~7% / 通用主题词·热榜 1~64%，于是「当天跑了哪批词」直接决定这个数。
+> **① 采集渠道分桶（crawl_common.py / report.py / health_check.py / web/index.html）**：
+> 新增 `keyword_channel()` + `channel_stats()`（分类依据取属地词库档位，与 `is_shudi_text` 同源，改词库自动跟随）。
+> 报告概览新增「采集渠道」行与尾注口径说明，只报**定向命中率**（本地定向词桶内），其余三桶只报条数；
+> payload 加 `overview.channels` / `local_hit_rate`，页面 KPI「属地帖」副注改定向命中率、「采集总量」副注给四桶条数；
+> 体检新增「采集质量」行 + 跌破 60%（样本 ≥30 帖）告警。
+> **② 汾河降档**：`汾河` 由「专属」降「需伴随」（须同帖另有城市锚点），补 `汾河景区`/`汾河晚渡` 为「专属」。
+> **③ 区县名**：补 `万柏林`/`尖草坪`/`杏花岭`/`迎泽` 省略「区」后缀的强档词（`小店` 不补——裸词是通用词）。
+> 改词走真源 `config/word_sources.yaml` → `scripts/sync_word_sources.py apply`。
+> **实测**：全量重扫 16588 帖 → 改写 63 条（+8 属地 / −55 非属地，55 条抽样全部为临汾/汾河源头/古诗文误判）；
+> 定向命中率 10-24 **96%** / 10-25 **77%**（本地定向词仅 26 帖）/ 10-26 **92%**。三期晚报已按新口径重生成。
+
+> **【2026-10-27 10:45 · ✅ 已落地】P0 三件：报告分析闸 + 分析断供告警 + 晚报窗口改自然日**
+> **起因**：全系统缺陷审计（用户要求「还有哪些缺点」）发现——10-24~10-26 分析链 100% 404 断供三天
+> （`llm.py` 写死模型名 + `analyze.py:_record_failure` 占位符参数错），`analyses` 三天为 0，
+> 而 10-25、10-26 两期晚报仍输出「窗口内无太原属地负面事件 ✅」、每个事件风险列一律「低」。
+> 同时发现晚报窗口是 `[前一日 00:00, now]`，20:30 生成时覆盖 44 小时、与前一期重叠 20 小时。
+> **① 报告分析闸（report.py）**：新增 `ANALYSIS_MIN_COVER = 0.80`。窗口内属地帖分析覆盖率低于该值 →
+> 概览打红色「分析链异常」、第二节改为「🔴 本期未做负面研判……**这不等于「无负面」**」**不再输出 ✅**、
+> 研判段加覆盖不全提示；若仍有已分析部分检出的负面事件，按「覆盖不全，仅供参考」小字附后。
+> `_risk_of()` 新增：无分析的事件风险列显示**「未判」**（旧实现 `_risk_label(0)` 把未知渲染成「低」）；
+> 话题事件的情感票数不再把「未分析」算成「中性」。`payload.analysis_gate` 供页面消费。
+> **② 分析断供告警（health_check.py）**：新增 `_analysis_stall_state()` + 阈值
+> `ANALYSIS_STALL_HOURS=6 / ANALYSIS_STALL_MIN_QUEUE=30`。判定按「产出连续性」而非绝对积压
+> （旧口径阈值 1000，三天只涨 ~450，永远够不着；vLLM 检查只看端口，模型名失配它看不出来）。
+> 体检摘要新增常显行「分析产出：近 6h 新增 N 条（最近 …，待分析属地帖 N 条，失败台账 N 条）」。
+> **踩坑**：`analyses.analyzed_at` 存 ISO 带 `T`（`2026-10-27T09:52:30`），与 `'YYYY-MM-DD HH:MM:SS'`
+> 直接字符串比较时 `'T'(0x54) > ' '(0x20)`，当天全部记录会被判成「晚于窗口」→ SQL 必须
+> `replace(analyzed_at,'T',' ')`（周报预警质量长期为 0 是同一个坑，见运维笔记）。
+> **③ 晚报窗口改自然日（report.py + run_daily.ps1）**：`[当日 00:00, 当日 24:00)`，历史日期固定到
+> 23:59:59；当天生成截止到执行时刻，报告头写「当日累计口径，采集截至 HH:MM；此后内容由次日 00:00
+> 批次入库」。`run_daily.ps1` 的 analyze/events 安全网 `$ws` 同步从「昨日 00:00」改为「当日 00:00」，
+> 否则安全网与报告窗口错开一天。
+> **回填**：10-24/10-25/10-26 三期晚报按新口径重生成（旧版备份在 `.tmp/*.old.md`）。效果：
+> 10-26 从「无负面 ✅」变为 **6 个负面事件**（多帖归组 1 + 单帖 5）、10-25 → 2 个、10-24 → 3 个，
+> 三期窗口 00:00~23:59 互不重叠，终于可以做日环比。`web/data/reports.js` 同步刷新（60 期）。
+> **验证**：`py_compile` 通过；强制阈值 101% 跑出降级分支（红色提示 + 「>未判」+ 覆盖不全小字）；
+> `_risk_of(None)`=未判 / `_risk_of(0.0)`=低；模拟断供（窗口缩到 0.0001h）健康检查正确告警；
+> `run_daily.ps1` BOM `EF BB BF` 保留、PSParser 语法通过。
+> **未做（P1/P2）**：预警改 risk 驱动（近 7 天 risk≥0.6 有 82 条 vs 预警 18 条）、事件归组失败降级、
+> 属地判定收紧到 ≥2 信号、评论抽样分析、热榜转采集、责任主体字段、页面「分析异常」红条。
+
+> **【2026-10-22 17:20 · ✅ 已落地】负面前置 + 全部报告页面化（固定模板 + 每日数据）**
+> **① 晚报结构改为「负面优先」**：一、概览 → **二、负面舆情事件** → 三、热点事件 → 四、网友观点与风险研判。
+> 实现是把这两段渲染块在 `report.py` 里对调（负面段先算先渲染），编号与「并入第三节」的交叉引用同步改。
+> 顺手删掉概览前的一整段重复代码（`by_pf/pf_txt/_off` 原来算了两遍）。
+> **② 页面化架构选定：模板固定 + 数据文件每日覆盖**（不是每天生成 HTML）。
+> 理由：样式改一次全历史生效、旧期不会样式割裂、页面可双击离线打开、数据与 markdown 同源。
+> 关键取舍：`file://` 下 `fetch` JSON 会被 CORS 拦，所以数据写成 `web/data/reports.js`
+> （`window.__REPORTS__ = {...}`）用 script 标签加载；同时导出 `reports.json` 供 http 部署。
+> **③ 新增 `web/index.html`（36KB 单文件，零依赖）**：日报/批次简报双视图、日期切换（←/→ 快捷键）、
+> 侧栏目录滚动高亮、事件卡展开源帖、深浅色自适应、打印样式（@media print 展开全部详情）。
+> 支持 `#2026-10-19` 直链某天、`#briefs` 直链简报视图。
+> **④ 新增 `pipeline/export_web.py`**：`--date/--days/--force/--write-md/--briefs-only/--prune-days`；
+> 历史日期自动用「当天 23:59:59」作窗口终点（否则各期互相包含）；`--briefs-only` 只归集 92 份批次简报不调 LLM。
+> **⑤ 每日自动更新**：`report.py` 生成晚报后直接调 `export_web.save_day()`，同一次计算既写 md 又写页面数据，
+> 不重复调模型；加 `--no-web` 可关闭。`run_daily.ps1` 无需改动。
+> **⑥ 数据回填**：10-18~10-22 五期日报（10-18/10-19 库内 0 帖，页面显示「该日期无采集数据」黄色提示而非绿色 ✅）。
+> **踩坑记录**：① 隐藏侧栏后 `.wrap` 仍是两列 grid，内容被挤进 170px 第一列 → 加 `.no-side` 单列类；
+> ② `.empty{display:flex}` 会覆盖 `hidden` 属性 → 补 `[hidden]{display:none!important}`；
+> ③ `export_web` 判断「已存在则跳过」时把「只有简报没有日报」的日期也跳过了 → 改为看 `negative` 字段。
+> **待做**：页面发布为在线链接（`workbuddy_sites` 或 `python -m http.server`）尚未做；页面暂未加近 7 期趋势图。
+
+> **【2026-10-22 16:45 · ✅ 已落地】晚报结构重构：热搜并入热点事件，报告收敛为「热点 / 负面 / 研判」三段**
+> **背景**：用户提出「同城热搜对照为什么单列、报告应只有热点事件 + 负面舆情事件 + 网友观点研判」。
+> 原结构问题：热搜是概览里一张孤立对照表，与事件不相干；而「热点事件 TOP20」把每一条帖都当事件
+> （20 条全是「1 帖」），真正的多帖热点（寒潮预警 11 帖、赏秋 14 帖）反而判不出来。
+> **新结构**：一、概览（帖子/属地/评论/情感/热搜各一行）→ 二、热点事件 TOP20（含同城热搜话题）→
+> 三、负面舆情事件（太原属地，含子节「关注事件」）→ 四、网友观点与风险研判。
+> **统一事件池**（三类，去重优先级 ①>②>③）：① 多帖归组（LLM）；② 热搜话题（话题 + 命中该话题的属地帖，
+> 名称取话题原文，来源列标「热搜话题」，榜位进「同城热搜」列）；③ 其余单帖。同一帖只归属一条事件。
+> **重复消除**：话题与多帖事件同名（difflib≥0.5，实测真重复 0.57~0.72、不同事件 0.09~0.44）时，
+> 余帖**并入**该事件（`_absorb` 重算帖数/热度/平台/首发），不再另起一行。
+> **榜上话题兜底**：无属地帖覆盖的话题折叠为脚注「榜上热议·本地暂无帖覆盖」；域外话题单独折叠、
+> 不计加权、不作采集词。概览只留一句统计，不再占一整张表。
+> **顺手修掉一个真问题**：`data/events.json` 由批次生成，晚报常在 8 小时后（`EVENTS_FRESH_HOURS`）才跑，
+> 于是每天上午起「热点事件」退化成帖子排行榜。现在过期就**实时归组**一次（`crawl_common.window_events`，
+> 单次 LLM 调用，失败/无服务自动退化为「热搜话题 + 单帖」并在文首注明来源）。
+> 实测 10-22：events.json 为 10-21 20:31 产物 → 实时归组 10 个多帖事件，TOP3 变成
+> 「太原十五五规划落地（2 帖）」「太原赏秋打卡热（14 帖）」「女子 16 年工龄辞退案（3 帖·争议·热搜#1）」。
+> 负面段同步改为从同一事件池筛（多帖 + 热搜话题 + 单帖），热搜上的负面话题不再漏进负面章节。
+> **验证**：py_compile 通过；10-22 晚报 209 行（原 320+）、10-20 晚报 241 行重生成正常；
+> 概览/热点表/脚注/负面表/研判四段齐全；`_sum_cell` 让单帖摘要不再与名称重复。
+
+> **【2026-10-22 16:30 · ✅ 已落地】P3：三处遗留口径缺口（评论/二道闸/热搜域外）**
+> **① 简报评论双口径**：`window_stats` 新增 `comments_local`（属地帖的评论）；属地判定优先用物化列
+> `posts.is_local`，NULL 回落实时 `is_shudi_text`。简报行改为「窗口内相关评论 47 条（其中属地帖评论 4 条，
+> 其余 43 条属外地/全国帖，不计入后续章节）」——此前帖数已双口径、评论仍全量，自相矛盾。
+> **② 预警/事件接二道闸**：`top_warnings` 与 `window_events` 的 SQL 带出 `analyses.is_local_issue`，
+> 显式 0（分析层判事件主体不在太原）→ 剔除；NULL（未分析/模型拿不准）保守保留，与晚报 `_post_nonlocal` 同口径。
+> 预警侧折叠进脚注（`fold_kind='nonlocal'`，与 LLM 复核折叠分两条脚注分别列示，`warnings` 行永不删）；
+> 事件侧直接不进归组样本。实测 7 天窗口：预警 2 条被二道闸折叠（山西补偿协议/污水治理宣传稿）、
+> 事件 24h 剔 10 帖（953 → 属地 50）。
+> **③ 同城热搜域外分档**：新增 `crawl_common.classify_hot_topic()` → `ty`（话题含太原地名/地标，
+> 或该话题下有属地帖命中）/ `prov`（含「山西」或省内地市名）/ `out`（域外流量池）。
+> 消费三处：报告对照表拆「相关」与「域外折叠」两段并加「相关性」列；`apply_hot` 只给 ty/prov 加权
+> （域外话题不再给本地事件虚增热度）；`weibo_city_hot.t3_keywords` 过滤 out 话题不作 T3 搜索词（省配额）。
+> 实测当前榜单 12 条 → 太原 1 / 山西省内 8 / 域外 3（宝宝主唱、女子被辞退案、幼儿园厨房）；
+> 90 分钟窗口 41 个话题里 6 个域外。修法在展示层，`hot_topics` 原始快照一条未删。
+> **验证**：py_compile 全通过；晚报重生成正常（热榜表 12 条 → 相关 11 + 域外 1 折叠）；简报渲染正常；
+> health_check backlog=0 / warnings=265。备份 `data/sentiment.db.bak-20261022-p3`（76MB）。
+> **至此属地口径链路闭合**：采集（search_qualifier/裸词）→ 入库剪枝 → `posts.is_local` 物化 →
+> analyze 前置 + prompt null → 应用层预警前置 → 简报/晚报双闸 → 周报 TEMP 表 → 热帖候选/热榜加权/T3 词。
+
+> **【2026-10-22 16:20 · ✅ 已落地】P1 + P2：属地前置、热帖配额、周报口径、存量折叠、孤儿清理**
+> **P1-1 analyze 前置**：`fetch_unanalyzed` 加 `COALESCE(posts.is_local,1)=1`，非属地帖不进分析队列。
+> 依据是新列 `posts.is_local`（is_shudi_text 物化，`pipeline/local_flag.py`）；NULL 仍纳入，新帖不丢分析。
+> 隔离库实测：删掉属地/非属地各 1 条分析后，队列只召回属地那条。`remain`/`health_check`/`status` 的积压口径同步改为属地，否则会长期虚报一万条。
+> **P1-2 prompt 改 null**：「无法从原文判断时给 true」→「给 null，不要猜」。实测：甲状腺癌帖 → `is_local_issue=null`；太原拆迁款帖 → `1`。报告层不动（`_post_nonlocal` 只在显式 0 时降级，NULL 按属地保留＝不劣于修复前）。
+> **P1-3 热帖配额**：`get_hot_articles` 带出 content，`hot_items_by_platform` 先属地过滤再占每平台名额。
+> 候选 **314 → 48**（dy 38 / wb 7 / xhs 3），省掉 266 条非属地 detail 直采；`negative_refresh_ids` 同步加 `is_local` 条件。
+> **P2-1 周报属地口径**：`weekly_review` 用 TEMP 表 `_local_ids` 装载窗口内属地帖，稿件/评论/平台/关键词/情感/预警/漏抓/词库建议全部 JOIN。
+> 概览新增「其中属地 551 篇（13.9%）｜非属地 3418 篇」。
+> **顺手修掉一个真 bug**：`warnings.created_at` 存的是 ISO 带 `T`（`2026-10-22T15:39:33`），周报用带空格窗口串比较时 `'T' > ' '`，当天预警全被判到窗口外——**周报预警质量长期为 0 的根因**。改 `replace(created_at,'T',' ')` 后：57 条预警 / 噪音率 14% / 命中率 86% / 漏抓率 48%。
+> **P2-2 存量折叠**：`posts.is_local` 全量回扫 14102 条 → 100% 已标记，属地 4013（28%）、非属地 10089（折叠不删除，帖/评论全留）。
+> **P2-3 孤儿清理**：`prune_posts` 增加级联删 `analyses`/`analyze_failures`（根因）；新增 `scripts/cleanup_orphans.py`（默认 dry-run）。
+> 已执行 `--apply --vacuum`：删 comments 孤儿 12503 + analyses 孤儿 1711 = **14214 条**，库 **207MB → 76MB**，`integrity_check=ok`，posts 14102 不变。
+> 备份：`data/sentiment.db.bak-20261022-preorphan`（SQLite backup API 一致性快照）。
+> **验证**：py_compile 全通过；晚报重生成正常（窗口 2409 帖 / 属地 138 / 已分析 138/138）；简报渲染正常；health_check/status 正常。
+> **仍待观察**：① 18:00 批的 analyze 日志应出现 `skipped_nonlocal=`；② 热帖刷新日志应出现「属地过滤：N 条非属地热帖不占刷新配额」。
+> **剩余口径缺口（P3）**：简报 `window_stats` 的评论数仍为全量（帖子已双口径）；`top_warnings`/`window_events` 未消费 `is_local_issue` 二道闸；同城热搜榜含域外流量池内容（仅在文案注明）。
+
+> **【2026-10-22 16:05 · ✅ 已落地】属地闸补齐（P0 三处）——此前属地只挡展示层，库/统计/配额全裸奔**
+> **审计实测**：`warnings` 表 915 条仅 265 条真属地（近 24h 65 条→1 条）；批次简报「窗口统计」1021 帖仅 64 属地（6%）；
+> 事件归组是「先取热度 Top80 再过滤」（Top80 里属地只剩 15 帖）；`analyze` 无前置（15732 条分析里 is_local_issue=0 有 8214）；
+> 热帖刷新候选 314 条中 266 条非属地（85% 配额白烧）。
+> **已改三处**：① `crawl_common.window_events` 改为「窗口全量 → 属地过滤 → 取热度 Top N」，近 24h 归组样本 15→63 帖；
+> ② `application_layer` 产预警前加 `is_shudi_text`（标签仍全量打，只有预警收口），stats 新增 `warn_nonlocal`；
+> ③ `crawl_common.window_stats` 新增 `posts_local`，简报并列显示「窗口 1004 帖 / 其中属地 63（6%）」。
+> **存量收敛**：新增 `application_layer.py --prune-nonlocal`（一次性，可重建），已执行删非属地预警 650 条 → `warnings` 915→265，属地率 100%。
+> 改前备份 `data/sentiment.db.bak-20261022-shudi`（207MB）。
+> **验证**：隔离库 4 帖（太原 2 / 北京·上海各 1）→ 仅太原帖产出 4 条预警、外地帖 0 条且照常打标；`py_compile` 通过；简报渲染正常。
+> **口径变化提醒**：预警数会从约 65 条/天 掉到 1~3 条/天——这是去掉外地噪声后的真实水平，不是系统变差；要提升本地预警量得靠采集端属地率（P1）。
+> **待做 P1**：`analyze` 加属地前置（省 52% GPU 调用）；prompt「无法从原文判断时给 true」改为 null（LLM 闸现把「心情有点山体滑坡」判成属地）；
+> `hot_items_by_platform` 加属地过滤（省 85% detail 配额）。
+> **待做 P2**：周报 `weekly_review` 统计加属地口径；存量非属地帖回扫；清孤儿 `analyses` 1711 条 / `comments` 12503 条（`prune_posts` 未清 analyses）。
+
+> **【2026-10-22 11:40 · ✅ 已落地】手机流量治理：真凶是「CDP Chrome 里残留的 23 个抖音标签」
+> 实测：空转 12 秒下载 **50MB**（≈4MB/s），关掉残留抖音标签后同样 12 秒 **0.2MB**（降 200 倍）。
+> 原因：CDP 复用模式「关连接不关页面」→ 每个采集分片留一个平台首页标签，抖音首页标签全天自动播视频；
+> 批次切手机出口时这些标签烧的是手机流量。另：每次导航平台首页本身要拉 20~25MB（抖音视频走 fetch，按类型拦不住）。
+> **四项修复**（均已单测通过）：① 按 resource_type + URL 后缀 + 视频 CDN 域名拦截媒体；② CDP 时导航改轻量同源页
+> （robots.txt，不能 about:blank——抖音 pong 要 localStorage）；③ 分片结束即清扫标签（`pipeline/tab_sweeper.py`）；
+> ④ 健康检查每轮兜底清扫（持锁时跳过）。
+> **单测效果**：微博 **6.7MB → 1.59MB**（-76%）／抖音 **25MB → 0.12MB**（-99.5%）／wb detail 2 帖 0.56MB。
+> **新增计量**：`pipeline/traffic_meter.py` 按阶段/平台记 `logs/traffic_stages.jsonl`，批次前 45s 空转基线；
+> 批次日志末尾自动打印分段汇总 —— 以后每批都能看到流量花在哪个平台。
+> **待 18:00 批验证**：分段汇总里「搜索-wb/搜索-dy/热帖刷新/评论补齐」各占比，及总计相对 280MB 的降幅。
+> **还剩的省流杠杆（按性价比，等数据再定）**：① `config/platforms.yaml` 的 `notes_per_keyword`（20→10，
+> 已接线 `MC_MAX_NOTES_COUNT`，不配则行为不变）；② 只让爬虫走手机（`proxy.yaml` 只作用于 httpx API，需绑定手机网卡的本地代理）；
+> ③ 18:00 批减平台/减词；④ 批次期间关掉百度网盘等后台大户。详见运维笔记 #78。
+
+> **【2026-10-22 09:45 · ✅ 已落地】小红书（xhs）已停采——开关在 `config/platforms.yaml`**
+> 原因：xhs 登录态寿命 ~24h，到期即 `Login state result: False` → `datafetcherror` 熔断，需人工反复扫码；
+> 用户决定先停采，不再耗人力。
+> **开关**：`config/platforms.yaml` 的 `disabled: [xhs]`——**删掉该行即恢复**（下一批自动生效，无需改代码）。
+> 生效点：全量批默认平台、增量批每主题平台、`--platforms` 手跑参数、评论补齐候选（自然为空）；
+> 只停采集请求，历史帖/分析/简报统计口径不变。健康检查不再报 xhs 会话过期与熔断，报告概览行标注「已停采：小红书」。
+> **验证**：`crawl_full --dry-run --no-send --no-t3 --platforms xhs` → 「停采平台 ['xhs']，本批跳过」、0 抓取；
+> `crawl_incremental --batch 18 --dry-run --platforms xhs` → 四主题全部跳过、新增 0；健康检查 xhs 告警归零。详见运维笔记 #77。
+> **顺带结论（10-22 00:00 批）**：xhs 排序修复已生效（日志 `[crawl] 平台=xhs: 搜索排序=最新`），本次 0 产出是登录态失效，
+> 与排序无关；CDP Chrome 里的小红书会话已被清空。若日后恢复：先扫码 → `xhs_cookie_from_cdp.py` → `xhs_check_cookie.py`。
+
+> **【2026-10-21 09:30 · ✅ 已解决】00:00 修复后首跑：入库成功但暴露两个新故障，均已修**
+> **批次结果（00:00→02:21）**：`[ingest]` 全平台非 0（wb 34408/574/34749、xhs 1901、dy 16924/16997、tt 1362）、
+> **`[prune] 保留 409`（两个月来首次非 0，核心目标达成）**、简报+邮件正常、出口归还办公网。
+> **风控**：xhs 跑 2 片后 461 熔断（弃 2 片，冷却 05:33 已过）；dy/wb 评论补齐 detail 段 `blocked` 各熔断一次（冷却已过）。
+> → 手机热点 IP 也吃 461，但**只影响采集广度、不影响批次产出**；dy 仍是指纹问题（见下方 09-02 段），与 IP 无关。
+> **故障 1（已修）**：剪枝后评论补齐/热帖刷新再跑 ingest → 把刚删的历史帖**重新灌回 52834 条**，积压 0→5.3 万。
+> 修法：`ingest_platform(conn, platform, window=)` 新增批窗口过滤，15 处调用点全链条透传（出窗帖不入库、其评论跳过）。
+> **故障 2（已修）**：计划任务会话里 `tempfile.gettempdir()` 全候选不可用 → sqlite 外部排序建不了临时文件 →
+> `unable to open database file`，analyze 与 backlog 每 30min 连续失败。修法：`get_conn()` 加 `PRAGMA temp_store=MEMORY`；
+> 四个 `run_*.ps1` 把 `TEMP/TMP` 钉到项目 `.tmp`。**任务会话实测 ok=400/484s 通过**。
+> **数据清理**：删除误灌 52834 条（备份 `data/sentiment.db.bak-20261021-precleanup`），posts 64367→11533、积压 53450→1202，
+> 历史帖 10137 条全保留。**详见运维笔记 #74。**
+> **待观察（10-21 18:00 增量批）**：①`[prune] 保留 > 0`；②`[ingest]` 出窗跳过数应 > 0 且新增数回归正常量级（几十~几百，不是几万）；
+> ③批次耗时回到 40min 内；④健康检查「积压」回落到 <1000；⑤xhs 段能否在 461 冷却外采到更多词。
+
+> **【2026-10-20 22:58 · ✅ 已解决】小红书登录态已恢复，无需人工扫码**
+> 实际情况：CDP 专用 Chrome（9222）里的 `web_session` 仍然有效（09-02 在专用 Chrome 登录的
+> CDP 态会话存活 48 天，远长于旧「Playwright 内置 Chromium ~24h」预期——待做#1 的观察项③结论：**CDP 态会话寿命极长**）。
+> 22:43 跑 `xhs_cookie_from_cdp.py` 提取刷新 `config/xhs_cookies.txt`（新 session，expires 2027-10-20），
+> 22:52/22:57 两次 `xhs_check_cookie.py` 实跑「太原」搜索：笔记+评论正常抓取、`Xhs Crawler finished`，**PASS**。
+> 21:50 判「Chrome 里无 web_session」系当时探测时序问题，实际会话在。
+> 顺带修 `scripts/xhs_check_cookie.py` 误报缺陷：原「尾取 120KB」被超长评论行（大量图片 URL）
+> 挤掉搜索标记 → 改为从本次运行 `===== ` 起始头截取段内扫描，并加 `Xhs Crawler finished` 双条件。
+> **下一步**：10-21 00:00 批 xhs 段应恢复采到帖（预期 `[ingest]` 非 0、`[prune] 保留` > 0）。
+
+> **【2026-10-20 21:50 · 待观察】修复后首次批次（10-21 00:00）**
+> 已修 4 处：入库文件名判据（`"contents."` → 子串匹配，真根因）、微博默认 `real_time`、
+> 抖音 `MC_PUBLISH_TIME_TYPE=1`、tt helper 的 TEMP env。预期首批会重读全部历史 jsonl
+> （wb 8.5 万行 / dy 4.1 万行）产生一次性 churn，需核对：①各平台新增 > 0；②`[prune] 保留` > 0；
+> ③批次耗时未显著拉长。若仍为 0，先看 `[ingest]` 行是否已非 0。
+
+> **09-02 22:3x 会话固化（goal-c421ff64）**：① **dy 冷却后冒烟（22:27/22:36 两次）**：dy 冷却 22:15 已过，CDP 连接正常、rc=0、无 461/blocked 标记，但搜索恒空 `aweme_list:[]`。**根因确诊（22:39，MediaCrawler client 完整复现）**：dy 已登录（sessionid 齐全）、**无可见验证码界面（用户确认）**，但 API 返回 `search_nil_info.verify_check`（静默人机验证，无滑块界面直接空结果）；手动不带参数 fetch 返回 `params_check/invalid_app`。线索：MediaCrawler dy client `common_params` 硬编码 Mac/Chrome125 指纹而真实 CDP Chrome 是 Windows/Chrome151 → 指纹不一致易触发 verify_check。**处理待办**：a) IP 代理（待做#2 已提优先级）；b) 在真实 Chrome 里手动搜一次「太原」尝试解锁（可能仍静默拒绝）；c) 升级 MediaCrawler 上游（当前 github 不可达）；d) 当前 dy 空跑安全（无熔断不写冷却），00:00 全量不受影响。② **is_local_issue 剩余回填已排程**：一次性计划任务 **`ai-sentiment-backfill-local`**（09-03 09:00，`run_backfill_local.ps1` → `analyze.py --backfill-local --limit 0 --max-run 5000 --workers 8`，日志 `logs/backfill_local.log`；不取 .analyze.lock），当前 NULL 4205（有内容 3828）；**端到端试跑通过（2 帖/14s，4 workers）**，速率足够 09:00~15:00 窗口完成。（09-03 09:00 跑完后的验证方法：读 `logs/backfill_local.log` 的 `[verify] 回填前/后 is_local_issue NULL` 两行对比 + 抽查 `analyses.is_local_issue` 有值；脚本已内建自验证，无需人工介入即可留证）
+>
+xhs 会话 24–25h 过期（**08-31 方案 A cookie 登录已落地，见运维笔记#47**：`config/xhs_cookies.txt` 填 `web_session` 即用 cookie 登录替代扫码，`python scripts\xhs_check_cookie.py` 验证；08-31 已重登 pong=True，见#45）。**08-31 方案 B CDP 连真实 Chrome 已落地（运维笔记#48）**：`config/cdp.yaml` enabled + `ensure_chrome_cdp.ps1` + 计划任务 `ai-sentiment-chrome-cdp`（登录时+每15分钟保活）→ Chrome 常开带 `--remote-debugging-port=9222`；MediaCrawler CDP env 化 + cleanup patch 不关用户 Chrome；`scripts/cdp_check.py` 验证 PASS。仍待办：①首次在专用 Chrome 窗口登录三平台（小号）一次（启动即开三平台首页）；②观察 CDP 态 xhs 会话实际寿命（是否真比 Playwright ~24h 长）；③IP 代理落地（等用户提供代理）；④xhs 失败不影响 wb/dy 已做到（简报带风控标记）。**09-02 16:0x 已重登 ✅，16:53:11 生产实测 `Login state result: True`（会话已恢复）**——但**同一秒起 xhs 搜索端点连吃 9 次 461 CAPTCHA（Verifytype 124）**，连续 3 个词失败后由新补丁的厂商侧熔断 7 秒内正常收尾（wb 亦在 16:53:07 同刻冒 461 → **双平台同时 = 出口 IP 被风控，登录态已不是瓶颈**）。故剩余待办收敛为：① 冷却到期后（**epoch 精算：wb→18:53、xhs→20:53、dy→22:15，全部早于 09-03 00:00 全量**，见 `logs/risk_cooldown.json`）验证能否恢复采到帖；② **IP 代理优先级提高**（与待做#2 节流合流，登录已解决）；③ 观察 CDP 态会话实际寿命是否长于 Playwright ~24h（本轮 16:0x 重登，看 09-03 16:00 前后是否仍 pong=True）。wb 461 冷却 08:51 置、12:51 已自动恢复（15:00 批 wb 正常在采）
+2. ~~风控统一退避与熔断~~ **✅ 已收口（2026-09-02 17:0x，运维笔记#57）**：策略唯一真源 `config/risk.yaml` + `pipeline/risk_control.py`。落地三件事——① **词表分片跑**（12 词/片，每片独立子进程 + 45min 片超时 + 180min 平台预算，`collect_social.crawl()` 重写；旧「53 词一个进程」= 一个词卡住整平台跑不完、软停进不去）；② **平台级失败熔断**（连续 2 片命中 461/blocked/timeout → 跳过该平台剩余片 + 写自适应冷却；硬标记 216/登录已过期 一片即熔；未达阈值也批末写冷却，保住「461 后勿短时多跑」）；③ **评论抓取与搜索彻底解耦**（搜索批 `max_comments=0` ∧ `MC_ENABLE_GET_COMMENTS=0`，评论改由剪枝后「评论补齐批」按热度定向 detail 直采：每平台 Top200 ∧ 搜索快照 comment_count≥1 ∧ 阶段共享 90min 预算，`pipeline/comment_backfill.py`；**评论再慢再挂也丢不到帖**；零评论长尾不再耗配额）；④ 节流统一：厂商 `CRAWLER_MAX_SLEEP_SEC`/`MAX_CONCURRENCY_NUM`/评论总闸/`MC_RISK_BREAK_LIMIT` 全部经 env 由 risk.yaml 驱动（`patches/media_crawler_risk_control.md`，含厂商侧 `KeywordBreaker` 逐词熔断 + 三平台评论两级兜底）。可观测：简报加「分片/风控」列 + 「评论补齐」章节，health_check 加「风控熔断(近12h)」行与告警，状态 `logs/risk_breaker.json`。验证 `scripts/verify_risk_control.py` 73 用例全过。**09-02 16:53 生产首验（意外提前）**：15:00 批 xhs 段搜索连续 3 词 461 → 厂商侧熔断 7 秒内正常收尾（旧版会逐词重试风暴），并已写 xhs/wb 冷却。**回滚**：`comments.decoupled: false` + `breaker.chunk_size: 0`（一行退回旧口径）。**✅ 已收口（2026-09-15 全量巡检，运维笔记 #60，报告 `docs/巡检收口-2026-09-15.md`）**：09-03 00:00 全量首验「锚点+软停+硬顶+分片+熔断+零评论短路」叠加——耗时确实从 6.4~7.9h 掉到 19~42min（**降 95%**），**但原因是「采不到东西」而非效率提升**（09-03 起三平台每天第 1 片 12 词即撞风控 → 熔断弃剩余 4 片 → 全量退化为空跑）；四重叠加里真正被验证的只有「分片+熔断」，**「软停 6.5h」与「零评论短路」在生产健康态下从未触发过**（批次跑不到 6.5h）。**#3 结论 = 优化被风控掩盖。**
+3.~~计划任务 GBK 控制台编码守卫未全覆盖~~ **✅ 已收口（2026-09-02，运维笔记#56）**：固化为模板 `pipeline/gbk_guard.py`（import 即 stdout/stderr.reconfigure(errors="replace")），全部计划入口 12 脚本已带：analyze/report/crawl_full/crawl_incremental/collect_social/health_check/status/weibo_city_hot/douyin_city_hot + 本次补 weekly_review、events（原内联块收敛）。application_layer 非独立入口（批次内 import 随入口生效）。新增计划入口时顶部照抄一行 `import gbk_guard  # noqa: F401` 即可。
+4.~~无自动健康监控/告警~~ **✅ 已完成（2026-08-28 上线，运维笔记#40；08-31 去重 A+B 优化 #45）**：`pipeline/health_check.py` 每 30 分钟（计划任务 `ai-sentiment-health`，**已注册并运行**）；检项：积压/锁残留/vLLM 探活/三平台采集新鲜度/xhs 会话过期/run_log 尾部（批次失败 `failures=wb,xhs` + 近 14h 无 push/brief → 邮件推送停摆）；**去重 = 稳定指纹 `_fingerprint()` + 按类别窗口（xhs 会话/登录 12h、常规 3h）**（state 表 `health_last_alerts` 指纹→首次发现 ts，窗口内不重发）+ 恢复通知（`__RECOVERY__`）；告警/恢复邮件走 `notify.py` 163 SMTP；详见运维笔记#40/#45。**09-02 修订推送停摆误报**：旧实现只扫 run_log 尾部 30 行，被 30min analyze 心跳（48 行/天）稀释 → push 行滚窗谎报「无记录」；且 14h 阈值 < 晚报20:30→次日批次简报（自然间隔最大 ≈22.6h，09-01 批次 19:09 才推），每天上午必误报。现改 SQL 直查全历史 `MAX(ts) WHERE kind IN(push,brief)` + 阈值 26h；顺带修新鲜度 0.0h 显示成 `-` 的小 bug（`v or '-'` 吞零）。
 4.~~邮件正文是纯文本 Markdown（MIMEText(..., "plain")）~~ **✅ 已解决（2026-08-31，运维笔记#46）**：`notify.send_email` 改 `multipart/alternative`（纯文本+响应式 HTML，PC/手机友好）；新增 `pipeline/render.py`（md→email html / md→wecom markdown）；**企业微信群机器人已接入**（`config/push.yaml` 的 wecom 段，填 webhook 并 `enabled: true` 即启用）。**待办**：可选 Playwright 长图统一各端观感
 
 5. **企业微信群机器人上线（待办，代码已就绪，只差账号）**：用户暂无企业微信 → 待注册后操作：
@@ -13,5 +340,142 @@ xhs 会话 24–25h 过期（**08-31 方案 A cookie 登录已落地，见运维
    代码侧无需再改（render.py / notify.py 均已就绪，见运维笔记#46）。
 
 周报复盘（指令 #19）部分接线：weekly_review.py 统计框架已具备（噪音率/命中率/漏抓率），计划任务 `ai-sentiment-weekly`（周一 09:00）**已注册**（`setup_scheduled_tasks.ps1`）；**报告仅落盘 `reports/`、无邮件推送**——如需推送在 `weekly_review.run_weekly_review` 后调 `notify.send_report`
-配置 5 处重复漂移：关键词散落 base_config.py(14词)、themes.yaml(T1–T4)、topics.yaml(4主题)、frequency_words.txt(热榜)、config/word_libs 5 词库 txt(547词)
+18. ~~配置 5 处重复漂移~~ **✅ 已收敛（2026-09-15，#4 词库真源，运维笔记 #61，文档 `docs/词库真源.md`）**：唯一真源 **`config/word_sources.yaml`**（547 词 + themes + topics + trendradar + 共享 `topic_vocab`）+ 生成器 **`scripts/sync_word_sources.py`**（`export/check/apply/drift/show`；**`apply` 带功能契约自校验，校验不过拒绝落盘**）。**日常改词只改真源 → `python scripts/sync_word_sources.py apply`**；`check` 已并入 `health_check.py`（每 30 分钟，漂移即告警）。零行为变更已验证（生产解析器逐词复核 shudi 106 / scene 140 / neg 160 / hot 109 / category 21 全一致；属地判定 6 档位集合全一致；`apply` 连跑两次 0 变更 = 幂等）。**顺手修复隐蔽缺陷**：`属地兜底词库.txt` 表头「判定档位/备注」粘连致 `judgment_tier` 恒空（档位分支全靠「匹配逻辑」列侥幸兜住）→ 已分列恢复；**议题词 70 词重复 → `topic_vocab` 单份定义**（仅增词不丢词）。`base_config.py` 14 词**不生成**（vendor 只读 fallback，pipeline 恒以 `--keywords` 覆盖，已登记真源 `meta.not_derived`）。**派生文件勿手改**（5 词库 txt / themes.yaml keywords 段 / topics.yaml match_any 段 / frequency_words.txt）。
 	未接线的设计稿：topics.yaml（只读 platforms）、keyword_library.json（已归档 docs/archive/，其 keywords.py 匹配引擎 + expand_variants.py 变体挖掘从未实现）、TrendRadar EventClustering（仅 import 无调用点）、ai_interests.txt（上游科技默认）
+18. **微博太原同城热搜双线接入 ✅（2026-08-31 完成，运维笔记 #50）**：① 晨报热榜线 TrendRadar 新增 `weibo-taiyuan` 本地 JSON 数据源（补丁已用 docker-compose-build.yml 重建**固化进 wantcat/trendradar:latest 镜像**，config.yaml 独立展示区），25 条本地热榜入库+进报告；② 采集层 T3 用话题词搜 wb（crawl_full 新增步骤，`--no-t3` 关闭，max_comments=0 只搜不抓评论）。核心：`pipeline/weibo_city_hot.py` + 计划任务 `ai-sentiment-wb-city-hot`（每 60 分钟刷新）。
+19. **抖音太原热点接入 ✅（2026-08-31 完成，运维笔记 #51，用户确认「稳健桥接」）**：抖音无城市参数热搜接口（城市按 IP/GPS 判定），真实同城热榜只在创作者中心且 gsvmp 加密 → 走稳健桥接：① 微博话题词桥接投抖音 T3 搜索（`pipeline/douyin_city_hot.py` `crawl_t3_dy_topics`，max_comments=0）；② 抖音全国热榜（免签名）按山西/太原过滤做晨报补充源（TrendRadar `douyin-taiyuan` 源 + 独立展示区，空源优雅隐藏）。**仍待办**：a) 快手本地热门未接（照同样思路加）；b) T3 的 wb 25 词 + dy 25 词搜索对风控影响需观察（wb 08-31 冒烟曾 216、dy 08-30 曾 461）；c) 真·抖音同城热榜（创作者中心 DOM 抓取）仍是可攻坚项（脆弱，暂缓）
+
+
+20. **热榜信号进晚报（B）+ T3 切热门流（A）✅（2026-09-01 完成）**：
+    ① B：`hot_topics` 表（db.py SCHEMA）——weibo_city_hot 每次落盘顺带入库榜单快照
+    （city/keyword/rank/heat/fetched_at，UNIQUE 去重）；report.py 新增 load_hot_signals/apply_hot，
+    事件命中同城热搜 → 综合热度 +热榜加权（Top10 +100／其余 +50，平台热度与互动数分量纲不混算），
+    概览新增「同城热搜对照」表（榜位/话题/平台热度/属地命中帖），负面预警表加「热榜」列；
+    无数据优雅降级为旧口径。② A：T3 话题词搜索改走 popular 热门流（经 MC_WEIBO_SEARCH_TYPE
+    环境变量覆盖厂商 config，属地词主批不变），vendor 改动记录
+    `patches/media_crawler_weibo_search_type.md`。
+    **待观察**：a) popular 流 09-02 03:00 首跑，看 461/216 风控是否加重（wb 09-01 03:00 已冒 461，
+    属地批 0 新增，T3 连累跳过——hot_topics 目前仅 11:00 一条真实快照）；
+    b) 热榜命中率：T3 帖的 keyword=话题词天然可关联，属地词帖需正文带 #话题# 标签才命中；
+    c) 历史遗留「热度是首采快照不更新」未在本改造处理（需 detail 重采回写计数，另立项）。
+    **09-02 用户复盘 + 修订**：①「tt」显示为「今日头条」——report.py/status.py/crawl_common.py
+    PF_NAME 补 tt 映射（批次简报源 pf_names 本已有）；② 对照表改按窗口内**最新快照**榜位展示
+    （原跨快照 MIN(rank) 聚合致 #1 出现 3 行——大鹅 11 点/文创 12-16 点/彩民 17-20 点先后登顶，
+    属口径误读非数据错），并加「榜单账号」列 + 同城榜含域外热门内容注记；③ 属地命中帖全 0 根因：
+    hot_topics 09-01 11:00 才有数据 + T3 话题词搜帖两日 new=0（wb 461 风控，09-02 08:51 又置冷却），
+    库内无任何 keyword=话题词 的帖、属地帖正文亦无 #话题# 原样标签。**待办**：微博登录态/风控恢复后
+    验证 T3 命中链路（例：#零跑客服回应D19起火# 09-01 20:00 同城榜 #5 热度 5780，本地帖「零跑D19
+    太原街头起火」因无标签字面未挂上热榜加权，语义级事件↔话题关联如需要另立项）。
+    **09-15 复检 + 根因纠正（用户问「T3 为何从未命中」）**：上面记录的「wb 461 风控、两日 new=0」只说到
+    现象。**真实根因 = T3 几乎从未执行**：`crawl_full._run` 中 T3 步骤排在属地词批**之后**，属地词批
+    53 词分片跑，00:00 第 1 片（12 词）就检出 461 → 熔断 + 给 wb 写 2h 冷却、dy 写 4h 冷却
+    （`logs/risk_cooldown.json`），T3 紧接着的 `in_risk_cooldown(pf)` 必然命中 → **静默跳过**。
+    证据：`logs/full_2026-09-01/03/04/05/…/09-15*.log` 每天固定两行
+    `[t3] wb 风控冷却中，跳过话题词搜索` + `[t3] dy 风控冷却中…`；DB `run_log` 全历史**仅 1 条**
+    t3 记录（2026-09-01 11:39 的非定时运行，`wb=25词 new=0 nc=0`）。**即 T3 自 09-03 起 0 次执行**。
+    次级原因（即便跑起来也不易命中）：热榜加权要求「帖 keyword 恰为话题词」或「正文含 `#话题#`
+    原样标签」，而微博话题词搜索采回的长尾帖正文多不带标签。
+    **待决策修法（09-15 未实施）**：(a) **顺序前置** —— 把 T3 移到属地词批之前（T3 仅 ~50 次纯搜索、
+    最轻，先跑可吃到未冷却窗口；代价是 T3 若先撞风控会拖累属地批）；(b) **冷却维度拆分** —— T3 用独立
+    冷却 key（如 `wb:t3`），与属地批互不牵连。**现状维持不影响主链路**（T3 长期 0 产出、属地词批已覆盖
+    太原内容），可在微博登录态/风控恢复后再定。
+
+
+21. **热帖计数回写 ✅（2026-09-01 完成，"热度冻结在首采时刻"修复）**：
+    ① 核心：db.py `bump_post_stats()`——任一新互动数 > 旧值才更新（MAX 语义，接口抖动的
+    0 不回退），`posts.stats_refreshed_at` 记刷新时刻（_migrate 自动加列），
+    collected_at 首采语义与 content/raw_json 原文快照不触碰；
+    ② 主通路：ingest_platform 对重复帖自动 bump——jsonl 全量重读 + 只增不删，任何
+    搜索批/热帖 detail 重采再次命中该帖即刷新计数（幂等、顺序无关）；
+    ③ 候选扩展：crawl_full 第 4 步 = 热帖 Top30（≥100，原有）∪ 负面温吞带 [2,100)
+    Top20/平台（crawl_common.negative_refresh_ids，--refresh-neg 0 关闭）——
+    只补热帖通道够不到的"接近爆发门槛"负面帖，实测与热帖通道重叠 0、候选全在带内；
+    涨过 100 自动毕业进热帖通道，长期低迷的静态帖不占 detail 配额；
+    ④ tt 通道：crawl_toutiao_search 对 seen 帖发现更高互动数时追加新快照行（jsonl 只增），
+    ingest 端同 ② 回写。
+    验证（隔离副本 + 真实 jsonl）：低值行不回退 ✓、高值行升 6→110 ✓、报表侧 _heat 即读 ✓、
+    幂等 ✓。
+    **注意**：a) analyses.risk（情感×热度归一分）不随计数升级重算——预警排序用的是
+    综合热度（实时），risk 列语义偏内容属性，暂不重跑 LLM；如要刷新另议。
+    b) 增量批 crawl_incremental 的 ingest 也走 ②，自动受益。c) 20:30 晚报看到的仍是
+    "截至最近一次重采"的数（≤当日凌晨/前晚批次），彻底消除滞后需报告前定点刷新（未做）。
+
+21. **TrendRadar 静默停摆 12 天 → 三层加固 ✅（2026-09-15，运维笔记 #59）**：
+    现象：`docker compose up -d trendradar` 报 `open //./pipe/dockerDesktopLinuxEngine:
+    The system cannot find the file specified`（= Docker 引擎未运行，**不是镜像缺失**）。
+    根因：Docker Desktop `settings-store.json` 里 **`AutoStart=false`**，且 HKCU Run 与两台
+    启动文件夹均无 Docker 自启项（启动文件夹只有 `start-wsl-vllm.vbs`——vLLM 自启、Docker 反而没有）。
+    09-09 09:56 重启后 Docker 再未拉起 → **07:00 晨报 + 21:00 热榜晚报自 09-03 起静默停摆 12 天**
+    （本项目侧因"命中太原才推送"+ 自身邮件仍在发而无声）。
+    已完成：① 拉起 Docker Desktop（实测 **85s** 就绪）→ `docker compose up -d trendradar` 重建
+    （**必须重建**：容器自动重启吃不到 `.env` 新值，实测 env 仍是旧 `*/30`；重建后日志见
+    `⏰ 启动supercronic: 0 1,3,...,23 * * *`）；② health_check 新增 `_trendradar_state()`
+    停摆监控（`TR_STALE_HOURS=4`，此前**完全无 TrendRadar 检项** —— 这就是 12 天无人发现的直接原因）；
+    ③ 新增 `scripts/ensure_docker_trendradar.ps1` 自愈（幂等、无需管理员、`-CheckOnly` 可当探针）；
+    ④ 新增 `scripts/start_docker_trendradar.vbs` 并**已装入 shell:startup** 实现开机自启。
+    遗留（需人工）：`wscript.exe scripts\start_docker_trendradar.vbs` 做一次登录自启的端到端验证
+    （沙箱内跑不了）；备选等价方案 = Docker Desktop GUI 勾"Start Docker Desktop when you sign in"。
+    另记：本地 `wantcat/trendradar:latest` 仍是 08-31 构建的**带微博同城榜补丁**版本（555MB），
+    若被清掉重新 pull 会拿到上游未打补丁镜像，需按 `patches/trendradar_weibo_city.md` 用
+    `docker-compose-build.yml` 重建；且 `trendradar-mcp` 镜像本地不存在，**别跑整仓 `docker compose up -d`**。
+22. **T3 从未命中的真实根因（纠正上面 #20 的记录）**：T3 **不是"跑了没命中"而是"几乎从未执行"** ——
+    `crawl_full` 里 T3 排在属地词批之后，属地批（09-15 00:00 第 1 片即撞 461）必然先把 wb/dy 写进
+    2~4h 冷却，T3 的 `in_risk_cooldown(pf)` 于是 100% 命中并静默跳过；`run_log` 全历史只有 1 条 t3
+    记录（2026-09-01 11:39 手动跑，也是 new=0）。
+    **✅ 修法已实施（2026-09-15 20:1x，用户确认，运维笔记 #64）：方案 (a) 顺序前置** ——
+    `crawl_full._run` 把 T3 移到属地词批**之前**（T3 仅 ~50 次纯搜索最轻，先跑吃到未冷却窗口）；
+    反向保护有意保留（T3 先撞风控 → 属地批退避，同 IP 同端点该退避正确），不拆独立冷却 key。
+    次级原因（即便跑起来也难命中）：热榜加权要求「帖 keyword 恰为话题词」或「正文含 `#话题#` 原样标签」。
+    **验证点 = 今晚 00:00 全量批**：`full_*.log` 应出现 `[t3] wb/dy: 用 N 个同城热搜话题词搜索`
+    （此前恒为「风控冷却中，跳过」），且 run_log 出现 t3 记录。
+23. **采集频率两处降频 ✅（2026-09-15，运维笔记 #58）**：① TrendRadar `CRON_SCHEDULE`
+    `*/30` → `0 1,3,5,7,9,11,13,15,17,19,21,23 * * *`（48→12 轮/天；**必须取奇数点**，偶数点会让
+    07:00/21:00 两个推送窗口内一个轮次都没有 → 晨报与热榜晚报静默丢失）；② 同城榜
+    `ai-sentiment-wb-city-hot` `PT1H` → `PT2H`（已实测生效）。
+24. **⚠️ P0：三平台（wb/xhs/dy）属地采集自 09-01 起实质停摆 15 天（2026-09-15 巡检发现，运维笔记 #60，报告 `docs/巡检收口-2026-09-15.md`）**：
+    库内最新帖 = 2026-09-11（近 24h 新增 0；08-27~08-31 每天 100~1000 条 → 09-02 后每天 0~2 条），
+    批次简报与晚报连续空窗（0 帖/0 事件/0 负面），每批三平台「第 1 片即熔断弃 4 片」；
+    `risk_breaker.json` 累计 wb/search 26 trips、xhs 26、dy 24。**根因 = 出口 IP 级风控**（461/216；
+    登录态早已修好、**已非瓶颈**），`tt`（今日头条）不受影响 —— 当前**唯一还在产出内容**的通道。
+    **监控盲区已补**（此前只查「批次是否运行/日志是否新鲜/是否推送」，这三件事 15 天全正常）：
+    `health_check.py` 新增 `_fresh_posts_state()` + `FRESH_POST_STALE_HOURS = 48.0`（按帖龄判定），
+    实测触发「采集零产出」告警，**只提示不自动执行**。
+    **待用户决策（推荐顺序）**：① **换出口 IP（唯一根治手段）** —— 见 `docs/方案-手机流量专用出口.md`
+    （手机 USB 热点 / 独立流量卡 + 飞行模式换 IP；用户当前无流量卡、手机无法连电脑 → **暂时搁置**）；
+    ② **临时降损** —— 三平台必然熔断，可临时压缩三平台片数或直接 `--platforms tt`，
+    省掉每天 3×12 次无效搜索、减少风控累积；③ **接受现状 + 持续监控**（靠新告警提醒）。
+    **该 P0 优先级高于任何词库/频率优化 —— 其余优化的收益都被它吃掉。**
+    **09-15 18:3x 追记（神龙代理实测，运维笔记 #62）**：用户开通的神龙 HTTP 代理 API 本身可用
+    （取 IP/换出口/HTTPS 隧道均正常），**但 weibo.com/weibo.cn 全系子域被神龙服务端拉黑**
+    （HTTP `645 Proxy Authentication In Black List`、SOCKS5 code=4，请求根本到不了微博）；
+    douyin/xiaohongshu/toutiao/zhihu/baidu 全通。→ **wb（停摆最重的平台）无法走该代理**，
+    单靠它解不了 P0。可选项：a) 问神龙客服能否解封微博/换不限域名产品；b) 换支持微博的代理商
+    （MC 内置 kuaidaili/wandouhttp provider 可直接对接）；c) 只给 xhs/dy 接此代理实测；
+    d) 维持搁置等手机流量方案。
+    **09-15 19:3x 追记 2（快代理实测通过，运维笔记 #63）**：用户开通**快代理独享代理·静态型**
+    试用（106.119.163.109:16817，石家庄电信，账密鉴权，**至 09-16 06:58 到期**）。
+    连通性全过（微博**无域名黑名单**，与神龙本质区别）；**xhs 真实采集实测成功**——搜索「太原」
+    经代理返回真实数据、评论正常、无真 461（同 IP 直连时 15:00 批 461 熔断）→ **代理方案可行**。
+    已接入：`config/proxy.yaml`（gitignored）+ collect_social env 注入 + vendor base_config
+    三值改 env 驱动（坑：文件顶部无 import os）。顺带修风控误报 bug（creator_hash 含 "461"
+    子串 → 假 461 误设 4h 冷却；改为只扫 WARNING/ERROR 行）。今晚 00:00 全量批验证
+    platforms=["xhs","wb"]；**试用到期未转正须把 proxy.yaml enabled 改 false**。
+
+**2026-10-19 已完成：批次窗口自动切手机出口、其余时间回办公网（运维笔记 #69）**
+用户要求「跑批次时切热点、其他时间走办公网」。已落地 `scripts\egress_lib.ps1` 租约模型：
+`run_full_crawl.ps1`（00:00 全量）与 `run_inc_15.ps1`（15:00 增量）进出自动切/还，
+`run_health_check.ps1` 每 30 分钟 reconcile 兜底（崩溃回收 + 批次掉回办公网时反切）。
+三个实测坑已写进笔记：① iPhone 网卡忽略 InterfaceMetric（旧 office 动作无效，改用 Set-NetRoute）；
+② IPv6 `::/0` 只有手机有、必须一起切；③ 验证出口要用独立 curl 进程。
+**待观察**：下次 15:00 批跑完后核对 `logs\egress.log` 与批次日志 `[egress]` 行；
+`ai-sentiment-wb-city-hot`（每 2h）未纳入租约（会每 2 小时扰断整机连接），
+若发现榜单刷新因办公 IP 频繁失败，再考虑改成「仅在租约期间跑」。
+（已加 `ai-sentiment-egress-guard` 每 5 分钟兜底；注册脚本 `scripts\register_egress_guard.ps1`。）
+
+**2026-10-19 改点：增量批 15:00 → 18:00（运维笔记 #70）**
+`WINDOW_HOURS["18"]=18`（窗口 [今日00:00,18:00) 紧接全量）+ `--batch` choices 加 18 + 新脚本 `run_inc_18.ps1`
++ 任务 `ai-sentiment-inc-15` 触发器改 18:00（**任务名没改**：重建动作要写 wscript 启动器、工具安全策略拦截，
+故 `run_inc_15.ps1` 变成 5 行兼容壳转交 `run_inc_18.ps1`）。
+出口窗口随之变为 **00:00~约08:00** 与 **18:00~约19:00** 两段走手机，其余办公网。
+**待决定**：18:00 批次简报（约 19:00）与 20:30 晚报只隔 1.5h，会连收两封邮件；嫌密就把
+`ai-sentiment-evening` 挪到 21:00（只需改触发器，一条命令）。

@@ -3,6 +3,7 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile
+    image: wantcat/trendradar:latest
     container_name: trendradar
     restart: unless-stopped
 
@@ -12,6 +13,7 @@ services:
     volumes:
       - ../config:/app/config:ro
       - ../output:/app/output
+      - ../../../data/hot:/app/data_hot:ro
 
     environment:
       - TZ=Asia/Shanghai
