@@ -53,6 +53,11 @@ PLATFORM_NAME = {"wb": "微博", "xhs": "小红书", "dy": "抖音", "tt": "今�
 EMOJI = {"pos": "🟢", "neg": "🔴", "neu": "⚪"}
 EVENTS_FILE = ROOT / "data" / "events.json"
 EVENTS_FRESH_HOURS = 8.0  # events.json 生成时间距今超过该小时数视为不可用
+# events.json 的 window_start 与报告窗口起点的允许偏差（秒，2026-12-01）。
+# run_daily 在 20:30 前起跑，$ws 固定「前一日 20:00」；report 侧 w_start 同为
+# day_start-4h，正常应为 0 差。留 90 分钟容差只为兜住手工补跑/时钟漂移，
+# 再大就可能把跨期产物当可用（2026-10-27 事故①），故不给更大值。
+EVENTS_WINDOW_TOL_S = 90 * 60
 
 # 负面预警逐帖清单的最低展示热度：热度 0/1（近零互动）视为噪音，不进报告。
 # 多帖归组的“事件”不受此阈值限制——多帖共指同一事件本身即是信号（如暴雨预警 8 帖）。
@@ -428,16 +433,24 @@ def _load_events(conn, day: str, now: datetime, posts_by_id: dict,
         gen = datetime.fromisoformat(data["generated_at"])
         if (now - gen).total_seconds() > EVENTS_FRESH_HOURS * 3600:
             return False, []
-        # 窗口一致性（2026-10-27）：events.json 的 window_start 必须等于本报告窗口起点。
-        # 事故：手工按「10-26 00:00」重跑 events.py 覆盖产物后生成 10-27 晚报，
-        # 成员帖全在 10-26（报告窗口外）→ 全部被 posts_by_id 过滤掉 → 每个事件剩 0 帖
-        # → 被「≥2 帖」判掉 → 多帖归组静默归零，报告显示成「今天没有多帖事件」。
-        # 产物窗口与报告窗口不一致时一律不用，退回实时归组（现场重算，口径必然对齐）。
+        # 窗口一致性（2026-10-27 立规；2026-12-01 P0 放宽为容差）：
+        # 事故①：手工按「10-26 00:00」重跑 events.py 覆盖产物后生成 10-27 晚报，
+        # 成员帖全在报告窗口外 → 多帖归组静默归零。故起点必须基本一致。
+        # 事故②（宠物狗事件核查发现）：report 窗口终点从 20:00 改到 20:30 后，
+        # run_daily 产出的 window_start 与 report 计算值只差半小时以内，旧的全等比较
+        # （[:19] 精确到秒）会把可用产物判死、退回实时归组。改为：起点相差 ≤ 容差
+        # 视为一致（成员帖仍会被 ev_posts_by_id 过滤，不会串期）。
         fws = str(data.get("window_start") or "")
-        if ws and fws and fws[:19] != ws[:19]:
-            print(f"[report] events.json 窗口 {fws[:16]} 与报告窗口 {ws[:16]} 不一致，"
-                  f"视为不可用（改用实时归组）")
-            return False, []
+        if ws and fws:
+            try:
+                _d = abs((datetime.fromisoformat(fws[:19])
+                          - datetime.fromisoformat(ws[:19])).total_seconds())
+            except ValueError:
+                _d = 1e9
+            if _d > EVENTS_WINDOW_TOL_S:
+                print(f"[report] events.json 窗口 {fws[:16]} 与报告窗口 {ws[:16]} 不一致"
+                      f"（差 {_d/60:.0f} 分），视为不可用（改用实时归组）")
+                return False, []
         # 分片全失败 = 产物无效（2026-10-27）：10-26 事件归组 4/4 分片失败后产物
         # 「文件很新但 events=[]」，旧校验只看过期时间，报告照常把它当
         # 「今天没有多帖事件」展示。全失败时按不可用处理 → 走实时归组/逐帖降级，
@@ -1183,6 +1196,11 @@ def _late_posts(conn, ws: str, we: str) -> list:
     """
     last = _last_report_ts(conn) or ws
     lo = (datetime.fromisoformat(ws) - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+    # 2026-12-01 P0：published_at 上界 ws → we（min(当日20:30, now)）。
+    # 旧写法只捞「上期窗口之前」发布的迟到帖，漏掉「本期窗口终点 ~ 生成时刻」发布的帖
+    # （11-29 案例：晚报 20:57 生成，宠物狗事件 20:07~20:35 发布的帖主查询不含、
+    # 回补也不含，两头都不接）。collected_at ∈ [last, we] 已保证不与上期报过的重复；
+    # 发布在 [ws, we) 的帖本就在主查询里，不会因上界放宽而重复计数。
     # collected_at 是 ISO 带 T（2026-11-06T00:05:01），必须 replace 后才可与空格口径比较
     try:
         return conn.execute(
@@ -1191,7 +1209,7 @@ def _late_posts(conn, ws: str, we: str) -> list:
             "   AND published_at >= ? AND published_at < ?"
             "   AND replace(COALESCE(collected_at,''),'T',' ') >= ?"
             "   AND replace(COALESCE(collected_at,''),'T',' ') <= ?"
-            " ORDER BY published_at", (lo, ws, last, we)).fetchall()
+            " ORDER BY published_at", (lo, we, last, we)).fetchall()
     except sqlite3.OperationalError:
         return []
 
@@ -1222,8 +1240,14 @@ def build_report(conn, day: str, now: datetime | None = None,
     # 旧口径（自然日 [当日 00:00, now)）有两个漏斗：① 20:30~24:00 发布的帖当晚报完才发、
     # 次日窗口又从 00:00 起 → 永远漏；② 晚间发布、跨零点才入库的帖（如 2026-11-05
     # 17:59 发布、次日 00:05 采集的「太原学校招聘薪酬为0」）两边窗口都接不住。
+    # 2026-12-01 P0：窗口终点 20:00 → 20:30，与晚报 20:30 生成时刻对齐。
+    # 旧终点下「发布 ∈ [20:00, 生成时刻)」的帖两头都不接：本期窗口不含（published_at > we），
+    # 补采回补也不含（_late_posts 只回看 published_at < ws）→ 当晚爆发的热点整期消失
+    # （11-29 宠物狗事件 28 帖中 10 帖发布于此区间，当日热度最高事件在晚报全程隐身）。
+    # 次日全量批窗口 [前日00:00, 今日00:00) 会再采到这批帖，但下期晚报窗口从当日 20:00
+    # 起同样不含它们——本修复同时堵住这条永久漏报路径。
     w_start = day_start - timedelta(hours=4)
-    w_end_cap = day_start + timedelta(hours=20)
+    w_end_cap = day_start + timedelta(hours=20, minutes=30)
     w_end = min(w_end_cap, now)
     if w_end < w_start:
         w_end = w_start
@@ -1368,9 +1392,9 @@ def build_report(conn, day: str, now: datetime | None = None,
             if _s in cm_dist:
                 cm_dist[_s] += _n
 
-    _win_label = ("滚动 24 小时口径（前一日 20:00 ~ 当日 20:00），与前后各期首尾相接、互不重叠"
+    _win_label = ("滚动 24.5 小时口径（前一日 20:00 ~ 当日 20:30），与前后各期首尾相接、互不重叠"
                   if full_day else
-                  f"滚动 24 小时口径，本期截至 {we[11:16]}，此后内容归入下一期")
+                  f"滚动 24.5 小时口径，本期截至 {we[11:16]}，此后内容归入下一期")
     lines = [f"# 太原舆情晚报 · {day}", "",
              f"> 统计窗口：发布时间 **{ws[:16]} ~ {we[:16]}**（{_win_label}）"]
     if late_ty:

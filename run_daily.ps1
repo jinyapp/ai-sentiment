@@ -26,13 +26,14 @@ $logFile = Join-Path $logDir "daily_$stamp.log"
 
 "=== ai-sentiment 晚间晚报开始 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Out-File -FilePath $logFile -Encoding utf8
 
-# 晚报窗口 [前一日 20:00, 当日 20:00)（2026-11-06 口径修订，用户拍板）：
-# 滚动 24 小时、与前后各期首尾相接、互不重叠。旧口径（自然日 [当日 00:00, now]）
-# 会永久漏掉两类帖：① 20:30 后发布、次日窗口从 00:00 起接不住的；② 晚间发布、
-# 跨零点才入库的（2026-11-05「太原学校招聘薪酬为0」17:59 发布 / 次日 00:05 采集）。
-# 第②类由 report.py 的「补采回补」并回下一期（state 表 report_last_generated 判重）。
+# 晚报窗口 [前一日 20:00, 当日 20:30)（2026-11-06 定滚动 24h；2026-12-01 终点 20:00→20:30）：
+# 与前后各期首尾相接、互不重叠。旧终点 20:00 漏掉「发布 ∈ [20:00, 生成时刻)」的帖——
+# 本期主查询不含（published_at > we）、补采回补也不含（旧上界 ws），当晚爆发的热点整期
+# 隐身（11-29 宠物狗事件：当日热度最高、28 帖中 10 帖发布于该盲区，晚报全程未出现）。
+# 其余漏斗同前：① 20:30 后发布的归次日批次；② 晚间发布跨零点入库的由 report.py
+# 「补采回补」并回下一期（state 表 report_last_generated 判重）。
 $ws = (Get-Date).Date.AddDays(-1).AddHours(20).ToString("yyyy-MM-dd HH:mm:ss")
-$we = (Get-Date).Date.AddHours(20).ToString("yyyy-MM-dd HH:mm:ss")
+$we = (Get-Date).Date.AddHours(20).AddMinutes(30).ToString("yyyy-MM-dd HH:mm:ss")
 # 2026-08-28 建议②：晚报 analyze 只做"安全网"——只补分析晚报窗口内（published_at >= $ws）
 # 的未分析帖；积压消化交给独立计划任务 ai-sentiment-backlog（*/30，--mode backlog，运维笔记 #36）
 & $py (Join-Path $root "pipeline\analyze.py") --mode window --window-start $ws --limit 0 --max-run 500 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
