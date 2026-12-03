@@ -16,6 +16,9 @@
   3. 剪枝出窗新帖（连同其评论）—— MediaCrawler 无时间过滤，窗口后置生效。
   4. 7 天热帖评论增量刷新：每平台热度 Top 30，detail 模式（--specified_id）直采帖+评论；
      已有帖的新评论按评论 ID 去重入库，旧评论永不删除（铁律 #2/#8）。
+     4.5（2026-12-03）抖音互动数刷新：dy 的 detail 元数据要 secsdk 签名，httpx 侧拿不到，
+     只能刷到评论；改由 pipeline/dy_stats_refresh.py 用 CDP 打开视频页、截页面自己发的
+     /aweme/detail 响应取 statistics，回写点赞/评论/分享数（--dy-stats-top，默认 15）。
   平台（2026-08-31 起）：wb/xhs/dy 走 MediaCrawler 浏览器爬取（评论端点有 461/216/blocked
   风控风险）；tt（今日头条）走自带 pipeline/toutiao.py 无登录 so.toutiao.com 网页搜索
   （轻量、无评论、不支持 detail 热帖刷新，第 4 步对 tt 自动跳过）。
@@ -59,7 +62,8 @@ import gbk_guard  # noqa: F401  (计划任务 GBK 控制台守卫)
 import risk_control as rc_ctl  # noqa: E402  (B.1 节流/熔断/解耦开关，config/risk.yaml)
 import platform_switch  # noqa: E402  (config/platforms.yaml 平台停采开关，2026-10-22)
 import traffic_meter  # noqa: E402  (分段流量计量，logs/traffic_stages.jsonl，2026-10-22)
-from collect_social import crawl, crawl_by_ids, ingest_platform, last_risk_marker  # noqa: E402
+from collect_social import (MC_PY, crawl, crawl_by_ids, ingest_platform,  # noqa: E402
+                            last_risk_marker)
 from comment_backfill import run as run_comment_backfill  # noqa: E402  (B.1 评论补齐批)
 from crawl_common import (acquire_lock, all_post_ids,               # noqa: E402
                           FULL_SOFT_MAX_HOURS,
@@ -85,6 +89,9 @@ def main() -> int:
                     help="7 天热帖评论刷新每平台 Top N（默认 30）")
     ap.add_argument("--refresh-neg", type=int, default=20,
                     help="负面帖计数刷新每平台 Top N（2026-09 计数回写；0=关闭）")
+    ap.add_argument("--dy-stats-top", type=int, default=15,
+                    help="抖音互动数刷新 Top N（2026-12-03；detail 接口需 secsdk 签名，"
+                         "改走 CDP 页面截详情响应；0=关闭）")
     ap.add_argument("--no-t3", action="store_true",
                     help="关闭 T3 本地热榜（微博同城热搜话题词搜索）")
     args = ap.parse_args()
@@ -232,9 +239,31 @@ def _run(args, start: datetime, end: datetime) -> int:
             if len(hot[pf]) > before:
                 print(f"[full][hot] {pf} 并入负面刷新候选 +{len(hot[pf]) - before} ids")
     hot_stats: dict[str, dict] = {}
+    # 2026-12-03：热帖刷新与第 3.5 步评论补齐共用同一批候选（本批新增热帖 ≈ 热帖 Top N），
+    # 两步都对同一帖 detail 直采评论 → 第 4 步恒 new_comments=0，日志看着像空转，
+    # 实际白烧配额（每帖约 18s）并叠加微博「博主已开启防火墙」风控。
+    # 用第 3.5 步回报的 covered 做差集，只刷它没覆盖到的帖。
+    covered: dict[str, set[str]] = {
+        pf: {str(i) for i in (s.get("covered") or [])}
+        for pf, s in (comment_stats or {}).items()}
     for pf, ids in hot.items():
         if pf not in platforms:
             print(f"[full][hot] {pf} 不在本次平台范围，跳过")
+            continue
+        cov = covered.get(pf) or set()
+        n_covered = 0
+        if cov:
+            before = len(ids)
+            ids = [i for i in ids if str(i) not in cov]
+            n_covered = before - len(ids)
+            if n_covered:
+                print(f"[full][hot] {pf} {n_covered} 帖评论已由第 3.5 步补齐覆盖，"
+                      f"跳过重复直采（剩 {len(ids)} 帖）")
+        if not ids:
+            hot_stats[pf] = {"ids": 0, "rc": 0, "new_posts": 0, "new_comments": 0,
+                             "covered_by_backfill": n_covered, "all_covered": True}
+            log_run(conn, "hot_refresh",
+                    f"{pf} ids=0 covered_by_backfill={n_covered} meta=skip(评论补齐已全覆盖)")
             continue
         if soft_stopped or full_soft_stop_hit():
             soft_stopped = True
@@ -242,22 +271,51 @@ def _run(args, start: datetime, end: datetime) -> int:
             break
         if last_risk_marker(pf):
             print(f"[full][hot] {pf} 本批检测到风控/登录标记，跳过 detail 直采（避免 461/blocked 叠加）")
-            hot_stats[pf] = {"ids": len(ids), "rc": -2, "new_posts": 0, "new_comments": 0, "risk": True}
+            hot_stats[pf] = {"ids": len(ids), "rc": -2, "new_posts": 0, "new_comments": 0,
+                             "risk": True, "covered_by_backfill": n_covered}
             continue
         st: dict = {}
-        with traffic_meter.stage(f"热帖刷新-{pf}({len(ids)}帖)", BATCH):
+        # dy 的 detail 接口要 x-secsdk 签名（浏览器 JS 现算），httpx 侧必然 404/403 →
+        # get_aweme_detail 返回 None，只能刷到评论、刷不到互动数。stage/log 里点明，
+        # 别再让「new_posts=0」看起来像正常空跑；计数由 4.5 步走 CDP 补（2026-12-03）。
+        tag = "·仅评论" if pf == "dy" else ""
+        with traffic_meter.stage(f"热帖刷新-{pf}({len(ids)}帖){tag}", BATCH):
             rc = crawl_by_ids(pf, ids, max_comments=max_c, stats_out=st)
         np_, nc_ = ingest_platform(conn, pf, window=(start, end))
-        st.update({"ids": len(ids), "rc": rc, "new_posts": np_, "new_comments": nc_})
+        st.update({"ids": len(ids), "rc": rc, "new_posts": np_, "new_comments": nc_,
+                   "covered_by_backfill": n_covered})
         hot_stats[pf] = st
         log_run(conn, "hot_refresh",
                 f"{pf} ids={len(ids)} new_posts={np_} new_comments={nc_}"
+                f" covered_by_backfill={n_covered}"
+                + (" meta=skip(secsdk，计数由 dy_stats 补)" if pf == "dy" else "")
+                + (" meta=no-new(重采无新评论，均为库里已有)" if (nc_ == 0 and pf != "dy") else "")
                 + (f" chunks={st.get('chunks_done')}/{st.get('chunks_total')}"
                    f" skipped={st.get('chunks_skipped')}"
                    f"{' breaker' if st.get('breaker_tripped') else ''}"
                    if st.get("chunks_total") else ""))
     if not hot_stats:
         print("[full][hot] 无可刷新的热帖（或均无 URL）")
+
+    # ---- 4.5 抖音互动数刷新（2026-12-03）----
+    # 上一步对 dy 只刷到评论（detail 元数据需 secsdk 签名），点赞/评论/分享数一直冻在首采。
+    # 走 CDP：打开视频页，截页面自己发出的 /aweme/detail 响应取 statistics。
+    # 放在热帖刷新之后，复用同一批候选（ids 已按热度排好），只取前 --dy-stats-top 条。
+    dy_ids = hot.get("dy") or []
+    if dy_ids and "dy" in platforms and args.dy_stats_top > 0 and not soft_stopped:
+        sel = dy_ids[:args.dy_stats_top]
+        if not full_soft_stop_hit():
+            print(f"[full][dy-stats] 互动数刷新 {len(sel)} 帖（CDP，媒体请求已 abort）")
+            with traffic_meter.stage(f"dy计数刷新({len(sel)}帖)", BATCH):
+                r = subprocess.run([str(MC_PY), str(PIPE / "dy_stats_refresh.py"),
+                                    "--ids", ",".join(sel)],
+                                   cwd=ROOT, capture_output=True, text=True, timeout=1800)
+            out = (r.stdout or "").strip().splitlines()
+            print("[full][dy-stats] " + (out[-1] if out else f"退出码 {r.returncode}"))
+            if r.returncode != 0 and r.stderr:
+                print("[full][dy-stats][stderr] " + r.stderr.strip().splitlines()[-1][:200])
+        else:
+            print("[full][dy-stats] 软停时间到，跳过抖音互动数刷新")
 
     # 分段流量汇总（2026-10-22）：一眼看出本批流量花在哪个平台/阶段，
     # 明细见 logs/traffic_stages.jsonl（python pipeline/traffic_meter.py 可复查）

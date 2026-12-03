@@ -993,7 +993,7 @@ def main() -> int:
         sync_sources(conn, sources)
 
     sess = session()
-    total = {"new": 0, "kept": 0, "local": 0}
+    total = {"new": 0, "kept": 0, "local": 0, "fetched": 0}
     failed = 0
     for cfg in sources:
         hours = args.hours or int(cfg.get("window_hours") or 48)
@@ -1002,14 +1002,21 @@ def main() -> int:
         total["new"] += st["new"]
         total["kept"] += st["kept"]
         total["local"] += st["local"]
+        total["fetched"] += st["fetched"]
         if st["fetched"] == 0:
             failed += 1
         log(f"[{st['source']}] 抓到 {st['fetched']} 条 / 窗口内 {st['kept']} 条"
             f" / 新增 {st['new']} 条（属地 {st['local']}）/ 正文 {st['detail']}")
 
     if not args.dry_run:
-        log_run(conn, "site_collect",
-                f"新增 {total['new']} 条（窗口内 {total['kept']}，属地 {total['local']}）")
+        # 2026-12-03：detail 里带上「抓到多少条」与全源失败标记。
+        # 只记「新增 N 条」时，七家全挂与「都采过了、没有新稿」在 run_log 里长得一模一样，
+        # 体检会按「运行新鲜」判在线，报告也把 0 条当「没有」。
+        detail = (f"新增 {total['new']} 条（窗口内 {total['kept']}，属地 {total['local']}，"
+                  f"抓到 {total['fetched']} 条/源 {len(sources)} 家）")
+        if failed == len(sources):
+            detail += "｜全部源抓取失败"
+        log_run(conn, "site_collect", detail)
     log(f"=== 官媒直采结束：新增 {total['new']} 条 ===")
     conn.close()
     return 1 if failed == len(sources) else 0

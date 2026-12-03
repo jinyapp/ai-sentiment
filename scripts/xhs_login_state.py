@@ -29,6 +29,12 @@ JS_NICK = ("() => String((((((window.__INITIAL_STATE__||{}).user||{}).userInfo||
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--no-open", action="store_true",
+                    help="没有小红书标签时不要新开（默认会新开一个 explore 页再读状态，"
+                         "2026-12-03：批处理里 CDP Chrome 通常没有 xhs 标签，不新开就永远读到 null）")
+    ap.add_argument("--reload", action="store_true",
+                    help="读状态前先刷新页面（2026-12-03：常开标签的 __INITIAL_STATE__ 是登录前的旧快照，"
+                         "刚扫码完不刷新会一直读到 false，把采集闸误判成未登录）")
     args = ap.parse_args()
 
     out = {"logged_in": None, "nick": "", "url": None, "error": None}
@@ -51,17 +57,35 @@ def main() -> int:
         with sync_playwright() as p:
             b = p.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
             page = None
+            ctx0 = None
             for ctx in b.contexts:
                 for pg in ctx.pages:
                     if "xiaohongshu.com" in (pg.url or ""):
-                        page = pg
+                        page, ctx0 = pg, ctx
                         break
                 if page:
                     break
+            if page is None and not args.no_open:
+                ctx0 = ctx0 or (b.contexts[0] if b.contexts else None)
+                if ctx0 is not None:
+                    try:
+                        page = ctx0.new_page()
+                        page.goto("https://www.xiaohongshu.com/explore",
+                                  wait_until="domcontentloaded", timeout=30000)
+                        page.wait_for_timeout(2500)
+                    except Exception as e:  # noqa: BLE001
+                        out["error"] = f"open page failed: {str(e)[:120]}"
+                        page = None
             if page is None:
-                out["error"] = "no xhs page"
+                out["error"] = out["error"] or "no xhs page"
             else:
                 out["url"] = page.url
+                if args.reload:
+                    try:
+                        page.reload(wait_until="domcontentloaded", timeout=30000)
+                        page.wait_for_timeout(3500)
+                    except Exception as e:  # noqa: BLE001
+                        out["error"] = f"reload failed: {str(e)[:120]}"
                 raw = page.evaluate(JS_LOGGED)
                 out["logged_in"] = (raw == "true") if raw in ("true", "false") else None
                 if out["logged_in"]:

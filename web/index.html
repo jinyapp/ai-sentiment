@@ -1243,13 +1243,33 @@
     return out.join("");
   }
 
+  /* 官媒直采停摆提示（2026-12-03）：报告侧已区分「没采」与「没有」，页面必须同口径。
+     历史事故：任务未注册导致四周没采，页面与报告都显示「0 条」，读起来像央媒没报道。
+     后端 payload.official_media.collector = {stale, last_run, last_post, age_hours}。 */
+  function centralStaleBanner(om){
+    var c = (om || {}).collector;
+    if(!c || !c.stale) return "";
+    var age = c.age_hours, ageTxt;
+    if(age === null || age === undefined) ageTxt = "时间未知";
+    else if(age >= 48) ageTxt = Math.round(age / 24) + " 天";
+    else ageTxt = Math.max(1, Math.round(age)) + " 小时";
+    return '<div class="empty mute" style="border-left:3px solid #c0392b;padding-left:10px">' +
+      "⚠ 官媒直采未在运行（最近一次成功采集 " + ageTxt +
+      "前）：本节只反映库内已有稿件，不能代表本期央媒报道情况。</div>";
+  }
+
   /* 央媒看太原（2026-11-06）：官媒/自媒体分栏后的单口径视图。
      央媒山西频道是省级页面，绝大多数稿件与太原无关，因此只列命中属地词（已剥电头）的条目；
      无稿时明确写「无涉太原稿件」，不拿「央媒条数」充数。 */
   function centralTable(om){
     om = om || {};
+    var banner = centralStaleBanner(om);
     var items = om.central || [];
     if(!items.length){
+      if(banner){
+        return banner + '<div class="empty mute">本期官媒直采未运行，央媒稿件数为 0 是' +
+          "<b>没有采集</b>，不代表央媒本期未报道太原。</div>";
+      }
       return '<div class="empty mute">本期央媒涉晋稿 ' + num(om.central_fetched || 0) +
         ' 条，其中无涉太原稿件。</div>';
     }
@@ -1266,7 +1286,7 @@
       return '<tr><td class="n">' + esc(t) + '</td><td>' + esc(media) +
         '</td><td class="name">' + cell + "</td></tr>";
     }).join("");
-    return '<div class="tbl-wrap"><table><thead><tr><th>时间</th><th>媒体</th><th>标题</th></tr></thead><tbody>' +
+    return banner + '<div class="tbl-wrap"><table><thead><tr><th>时间</th><th>媒体</th><th>标题</th></tr></thead><tbody>' +
       rows + "</tbody></table></div>" +
       '<div class="foot-note">央媒涉晋稿 ' + num(om.central_fetched || 0) + " 条，其中涉太原 " +
       items.length + " 条；「转XX」= 央媒转载市媒稿件（首发不是央媒）。</div>";
@@ -2069,9 +2089,10 @@
       var bt = om.by_tier || {};
       var parts = Object.keys(bt).sort(function(a,b){ return bt[b]-bt[a]; })
         .map(function(k){ return k + " " + bt[k]; }).join(" · ");
-      $("#central-cnt").textContent = om.local_posts
+      var staleTxt = (om.collector && om.collector.stale) ? "⚠ 未采集 · " : "";
+      $("#central-cnt").textContent = staleTxt + (om.local_posts
         ? "官媒 " + om.local_posts + " 条" + (parts ? "（" + parts + "）" : "") +
-          " · 央媒涉太原 " + (om.central || []).length + " 条" : "";
+          " · 央媒涉太原 " + (om.central || []).length + " 条" : "");
       $("#central-body").innerHTML = centralTable(om);
     }
 

@@ -64,6 +64,12 @@ EVENTS_WINDOW_TOL_S = 90 * 60
 WARN_MIN_HEAT = 2
 WARN_MAX_UNGROUPED = 10  # 未归组负面帖最多展示条数（按热度取 Top）
 
+# 官媒直采（platform='site'）停摆判定阈值（2026-12-03）。计划任务每 2 小时一轮，
+# 超过该小时数既没有成功运行、也没有新稿入库，即判「没在采」。
+# 起因：任务 ai-sentiment-site 自 2026-11-06 起从未注册成功，报告连续四周把
+# 「没采集」渲染成「央媒涉晋稿 0 条 / 无涉太原稿件」——读者会读成「央媒没报道」。
+SITE_STALE_HOURS = 26.0
+
 # 分析闸（2026-10-27）：窗口内属地帖的分析覆盖率下限。低于此值说明分析链没跑通
 # （vLLM 未就绪 / 模型 id 失配 / analyze 失败），此时「负面事件 0 条」是缺数据而不是
 # 没有风险，报告必须显式降级，不得输出「无负面 ✅」。
@@ -1214,6 +1220,79 @@ def _late_posts(conn, ws: str, we: str) -> list:
         return []
 
 
+def _site_health(conn, we: str) -> dict:
+    """官媒直采是否在运行（2026-12-03）。
+
+    停摆与「采了但没有」在版面上必须说两句话。历史事故：`ai-sentiment-site` 计划任务
+    从未注册成功，11-06 之后四周边一份官媒稿都没入库，而报告照常输出「本期央媒涉晋稿
+    0 条，无涉太原稿件」——把「没去看」写成了「没有」，比缺功能更危险。
+
+    两个信号取较差的：最近一次 site_collect 成功运行、最近一条 site 稿件的发布时间。
+    任一缺失即视为停摆；都新鲜才允许说「0 条」。
+    """
+    def _parse(ts):
+        try:
+            return datetime.fromisoformat(str(ts).replace("T", " "))
+        except (TypeError, ValueError):
+            return None
+
+    end = _parse(we) or datetime.now()
+    last_run = last_ok = last_post = None
+    failed_run = False
+    try:
+        row = conn.execute("SELECT ts, detail FROM run_log WHERE kind = 'site_collect'"
+                           " ORDER BY ts DESC LIMIT 1").fetchone()
+        if row:
+            last_run = row["ts"]
+            # 2026-12-03：七家信源全挂时任务照跑、run_log 照写，只写「新增 0 条」。
+            # 采集侧现在会追加「全部源抓取失败」标记，据它把这种「跑了但没采到」
+            # 与「跑过且没新稿」分开。
+            failed_run = "全部源抓取失败" in (row["detail"] or "")
+        row = conn.execute("SELECT ts FROM run_log WHERE kind = 'site_collect'"
+                           " AND COALESCE(detail,'') NOT LIKE '%全部源抓取失败%'"
+                           " ORDER BY ts DESC LIMIT 1").fetchone()
+        last_ok = row["ts"] if row else None
+    except sqlite3.Error:
+        pass
+    try:
+        row = conn.execute("SELECT MAX(published_at) FROM posts"
+                           " WHERE platform = 'site'").fetchone()
+        last_post = row[0] if row else None
+    except sqlite3.Error:
+        pass
+    # 主判据是「最近一次成功运行」（任务被停用/注册失败/脚本崩掉都会让这个时间停住）；
+    # 稿件时间只在「从来没有运行记录」时兜底（历史手工导入过稿、任务却是空的）。
+    # 不取两者最大值：站点连续几天确实没有新稿时，采集仍在跑，不能报成停摆。
+    if _parse(last_ok) is not None:
+        age = (end - _parse(last_ok)).total_seconds() / 3600.0
+        stale = age > SITE_STALE_HOURS
+    else:
+        ages = [(end - t).total_seconds() / 3600.0
+                for t in (_parse(last_run), _parse(last_post)) if t is not None]
+        age = max(ages) if ages else None
+        stale = age is None or age > SITE_STALE_HOURS
+    return {"last_run": last_run, "last_ok": last_ok, "last_post": last_post,
+            "age_hours": age, "stale": stale or failed_run, "failed": failed_run}
+
+
+def _age_text(hours: float | None) -> str:
+    """停摆时长的人话表达：按天还是按小时。"""
+    if hours is None:
+        return "时间未知"
+    if hours >= 48:
+        return f"{hours / 24:.0f} 天"
+    return f"{max(hours, 1):.0f} 小时"
+
+
+def _site_reason(st: dict) -> str:
+    """官媒直采不可用的原因（写进报告，别让读者自己猜）。"""
+    if st.get("failed"):
+        return "最近一次运行七家信源全部抓取失败"
+    if st.get("age_hours") is None:
+        return "没有任何成功采集记录"
+    return f"最近一次成功采集 {_age_text(st['age_hours'])}前"
+
+
 def build_report(conn, day: str, now: datetime | None = None,
                  payload_out: dict | None = None) -> str:
     """生成晚报（markdown）：统计窗口 = 发布时间 [前一日 20:00, 当日 20:00)。
@@ -1472,12 +1551,22 @@ def build_report(conn, day: str, now: datetime | None = None,
               f"- 窗口内帖子 **{len(posts)}** 条（{pf_txt}）",
               f"- 其中太原属地相关（正文命中属地词）**{len(ty_posts)}** 条，"
               f"另有 {non_ty} 条未命中属地（全国性内容/其他城市），不计入后续章节"]
-    if site_posts:
-        # 官媒/自媒体分栏（2026-11-06）：口径是「属地帖」，不含被折叠的省内外地稿；
-        # 官媒再按 tier 拆央媒/省媒/市媒，让读者一眼看出「今天的属地信息里有多少来自官媒口径」。
-        _tier_txt = " · ".join(f"{k or '未分级'} {v}" for k, v in
-                               sorted(tier_counts.items(), key=lambda kv: -kv[1])) or "无"
+    # 官媒/自媒体分栏（2026-11-06）：口径是「属地帖」，不含被折叠的省内外地稿；
+    # 官媒再按 tier 拆央媒/省媒/市媒，让读者一眼看出「今天的属地信息里有多少来自官媒口径」。
+    # 2026-12-03：改成恒定输出。旧写法只在 site_posts 非空时打印，直采停摆时整行消失，
+    # 「没采」就被读成「官媒没报道」；现在停摆时显式标警并说明口径。
+    _site = _site_health(conn, we)
+    _tier_txt = " · ".join(f"{k or '未分级'} {v}" for k, v in
+                           sorted(tier_counts.items(), key=lambda kv: -kv[1])) or "无"
+    if _site["stale"]:
+        lines.append(f"- 渠道构成（属地）：⚠ **官媒直采未在运行**（{_site_reason(_site)}），"
+                     f"本期官媒 {len(site_local)} 条不能反映官媒报道情况"
+                     f" ｜ 自媒体 **{self_local_n}** 条（微博/抖音/头条等）")
+    elif site_posts:
         lines.append(f"- 渠道构成（属地）：官媒 **{len(site_local)}** 条（{_tier_txt}）"
+                     f" ｜ 自媒体 **{self_local_n}** 条（微博/抖音/头条等）")
+    else:
+        lines.append(f"- 渠道构成（属地）：官媒 **0** 条（本期确无相关稿件）"
                      f" ｜ 自媒体 **{self_local_n}** 条（微博/抖音/头条等）")
     lines += [
               (f"- 采集渠道：本地定向词 **{ch_local['posts']}** 帖（属地 {ch_local['local']}，"
@@ -1873,6 +1962,11 @@ def build_report(conn, day: str, now: datetime | None = None,
     # 央广网/新华网的山西频道是省级页面，绝大多数稿件与太原无关，不能按「官媒条数」充数；
     # 电头（「新华网太原11月4日电」）已在采集层剥离，这里拿到的是真正的报道对象。
     lines += ["## 四、央媒看太原", ""]
+    # 停摆时先挂一条醒目说明（2026-12-03）：不论本节有没有历史稿都要标，
+    # 否则「有稿但只有早些时候的」会被当成「本期就这些」。
+    if _site["stale"]:
+        lines += [f"> ⚠ **官媒直采未在运行**（{_site_reason(_site)}）："
+                  f"本节只反映库内已有稿件，不能代表本期央媒报道情况。", ""]
     # 口径里列出「配置了的所有央媒源」（不是只列今天有稿的）：读者才知道覆盖范围，
     # 也避免某家当天没更新就让人以为没接这家（人民网山西更新慢，常隔日才有稿）。
     _central_names = "、".join(sorted({n for n, t in _src_meta.values() if t == "央媒"})) or "央媒"
@@ -1999,6 +2093,14 @@ def build_report(conn, day: str, now: datetime | None = None,
                 "self_media_local": self_local_n,
                 "by_tier": tier_counts,
                 "central_fetched": central_fetched,
+                # 直采是否在跑（2026-12-03）：页面据此决定是「0 条」还是「未采集」
+                "collector": {
+                    "stale": _site["stale"],
+                    "last_run": _site["last_run"],
+                    "last_post": _site["last_post"],
+                    "age_hours": (None if _site["age_hours"] is None
+                                  else round(_site["age_hours"], 1)),
+                },
                 "central": [{
                     "source": _src_meta.get(p["source_id"] or "", ("", ""))[0]
                     or p["nickname"] or "",

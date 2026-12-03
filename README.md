@@ -83,7 +83,10 @@ docs/                    全部文档
   窗口判定按「同日全收」，详情页把时间修正到分钟；`raw_json.time_est` 标记估算时间
 - 加站点 = 配置加一行 + `site_collect.py` 的 `PARSERS` 加一个解析函数
 - 属地口径走 `is_shudi_text`（太原新闻网会转载全国稿，不能整站标属地）
-- 每 2 小时的计划任务需手动注册（沙箱/权限限制）：
+- 每 2 小时的计划任务 `ai-sentiment-site`（**2026-12-03 已注册并验证**）：
+  此前因未注册，11-06 至 12-03 官媒直采停摆 27 天，期间报告第四节照常输出
+  「央媒涉晋稿 0 条」。重新注册需提权（普通会话 `Register-ScheduledTask` 会「拒绝访问」，
+  用 `Start-Process pwsh -Verb RunAs` 走 UAC）：
 
 ```powershell
 $root='E:\workspace\ai-sentiment'
@@ -104,7 +107,7 @@ Register-ScheduledTask -TaskName 'ai-sentiment-site' -Action $action -Trigger $t
 | 周一 09:00 | `ai-sentiment-weekly` | 周复盘 |
 | 每 30 分钟 | `ai-sentiment-backlog` / `ai-sentiment-health` | 积压分析 / 健康检查 |
 | 每 2 小时 | `ai-sentiment-wb-city-hot` | 同城热搜榜 |
-| 每 2 小时 | `ai-sentiment-site` | 官媒直采（7 家官媒网站）· 需手动注册，见下 |
+| 每 2 小时 | `ai-sentiment-site` | 官媒直采（7 家官媒网站） |
 | 每 15 / 5 分钟 | `ai-sentiment-chrome-cdp` / `ai-sentiment-egress-guard` | CDP 保活 / 出口回收 |
 
 注册与修改：`setup_scheduled_tasks.ps1`（`.ps1` 必须 UTF-8 带 BOM）。

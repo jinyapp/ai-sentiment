@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__))))
 
 import gbk_guard  # noqa: F401  (计划任务 GBK 控制台守卫，待做事项#3 收口)
 
-from pipeline.db import get_db
+from pipeline.db import get_db, log_run
 from pipeline.crawl_common import is_shudi_text
 
 
@@ -139,12 +139,15 @@ def get_weekly_stats(weeks_ago: int = 1) -> Dict:
     stats["platform_stats"] = {row[0]: row[1] for row in cursor.fetchall()}
     
     # 关键词命中分布（属地口径）
-    cursor.execute("""
-        SELECT p.keyword, COUNT(*) as cnt
+    # keyword 为空的是官媒直采稿（site 平台按站点抓，不走向关键词检索），
+    # 原先直接 GROUP BY keyword 会打出一行「None 133」——看着像 bug，其实是渠道差异（2026-12-03）
+    _KW = "CASE WHEN p.keyword IS NULL OR p.keyword = '' THEN '（官媒/网站直采）' ELSE p.keyword END"
+    cursor.execute(f"""
+        SELECT {_KW} AS kw, COUNT(*) as cnt
         FROM posts p
         JOIN _local_ids l ON l.post_id = p.id
         WHERE p.published_at >= ? AND p.published_at < ?
-        GROUP BY p.keyword
+        GROUP BY kw
         ORDER BY cnt DESC
         LIMIT 20
     """, (start_str, end_str))
@@ -215,6 +218,23 @@ def get_weekly_stats(weeks_ago: int = 1) -> Dict:
           AND w.post_id IS NULL
     """, (start_str, end_str))
     ws["missed_negative"] = cursor.fetchone()[0]
+
+    # 本周重点事件（2026-12-03 落地，此前是「待实现」占位）：
+    # 按 event_days 窗口内累计热度排序。事件是现成的产物（events/event_days 由 events.py 维护），
+    # 周报引用它比再单独聚合帖子更省且和其他产物同口径。
+    try:
+        cursor.execute("""
+            SELECT e.name, e.sentiment, e.status, e.active_days, e.first_day, e.last_day,
+                   SUM(d.day_heat) AS heat, SUM(d.new_posts) AS posts
+            FROM event_days d JOIN events e ON e.id = d.event_id
+            WHERE d.day >= ? AND d.day < ?
+            GROUP BY e.id
+            ORDER BY heat DESC
+            LIMIT 5
+        """, (start_str[:10], end_str[:10]))
+        stats["top_events"] = [dict(r) for r in cursor.fetchall()]
+    except Exception:  # noqa: BLE001 —— 事件表缺失/结构变动不应阻断周报
+        stats["top_events"] = []
 
     db.close()
 
@@ -394,10 +414,24 @@ def generate_weekly_report(stats: Dict, suggestions: Dict) -> str:
     report += """
 ---
 
-## 五、本周重点事件（待实现）
+## 五、本周重点事件
+"""
 
-_自动提取本周最热Top5事件及情感走向_
+    evs = stats.get("top_events") or []
+    if evs:
+        report += "\n| # | 事件 | 情感 | 状态 | 周期 | 本周热度 | 本周新增帖 |\n"
+        report += "|---|------|------|------|------|---------|-----------|\n"
+        for i, e in enumerate(evs, 1):
+            report += (f"| {i} | {e.get('name') or '（未命名）'} | {e.get('sentiment') or '—'} | "
+                       f"{e.get('status') or '—'} | {e.get('first_day') or '?'}~{e.get('last_day') or '?'}"
+                       f"（{e.get('active_days') or 0} 天） | {int(e.get('heat') or 0)} | "
+                       f"{int(e.get('posts') or 0)} |\n")
+        report += ("\n> 口径：热度 = 窗口内 event_days.day_heat 之和；事件归组由 pipeline/events.py 生成，"
+                   "跨周持续的事件只计本周新增部分。\n")
+    else:
+        report += "\n_本周无归组事件（events 为空或归组分片失败，查 data/events.json 与 events 运行日志）_\n"
 
+    report += """
 ---
 
 *本报告由系统自动生成，供参考使用。关键词调整请人工确认后再操作。*
@@ -406,53 +440,82 @@ _自动提取本周最热Top5事件及情感走向_
     return report
 
 
-def run_weekly_review(output_dir: str = "reports") -> Tuple[str, Dict, Dict]:
+def run_weekly_review(output_dir: str = "reports", push: bool = True) -> Tuple[str, Dict, Dict]:
     """
     执行每周复盘
-    
+
     Args:
-        output_dir: 报告输出目录
-        
+        output_dir: 报告输出目录（相对路径按**项目根**解析）
+        push: 是否推送（定时任务用 True；手动验证用 False，避免多发一封邮件）
+
     Returns:
         (报告路径, 统计数据, 建议)
     """
     print("=" * 60)
     print("太原舆情系统 · 每周复盘")
     print("=" * 60)
-    
+
     # 统计数据
     stats = get_weekly_stats(weeks_ago=1)
-    
+
     # 生成建议
     suggestions = analyze_variants_and_suggestions(stats)
-    
+
     # 生成报告
     report = generate_weekly_report(stats, suggestions)
-    
-    # 保存（输出目录用绝对路径：计划任务无 Start In，相对 "reports" 依赖进程 CWD）
-    out_abs = os.path.abspath(output_dir)
+
+    # 保存。2026-12-03 修：原写法 os.path.abspath("reports") 是**按进程 CWD** 解析的，
+    # 计划任务用 wscript 拉起、没有 Start In，CWD = C:\WINDOWS\system32，
+    # 于是每晚想往 system32\reports 写 → PermissionError，脚本在落盘这行崩掉。
+    # wscript 无论子进程成败都返回 0，任务历史一直显示 0x0，11 周无人发现
+    # （logs\weekly_*.log 里有现场：2026-11-30 09:00 PermissionError）。
+    # 现改为按**文件所在项目根**解析，与 CWD 解耦。
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    out_abs = output_dir if os.path.isabs(output_dir) else os.path.join(root, output_dir)
     os.makedirs(out_abs, exist_ok=True)
     date_str = datetime.now().strftime("%Y-%m-%d")
     report_path = os.path.join(out_abs, f"{date_str}-每周复盘.md")
     with open(report_path, "w", encoding="utf-8") as f:
         f.write(report)
-    
+
     print(f"[每周复盘] 报告已生成：{report_path}")
     print(f"[每周复盘] 总稿件：{stats['total_articles']} 篇，总评论：{stats['total_comments']} 条")
 
+    # 运行台账（2026-12-03）：此前只落文件、不写 run_log，停摆期间体检与周报都看不见
+    try:
+        db = get_db()
+        log_run(db, "weekly",
+                f"report={os.path.basename(report_path)} posts={stats['total_articles']} "
+                f"local={stats.get('local_articles', 0)} "
+                f"warn={stats['warning_stats']['total_warnings']} "
+                f"noise={stats['noise_rate']:.2f} miss={stats['miss_rate']:.2f}")
+        db.close()
+    except Exception as e:  # noqa: BLE001
+        print(f"[每周复盘] 台账写入失败（不影响报告）：{e}")
+
     # 推送（2026-09-15 接线）：走 notify 汇总入口 = 所有启用渠道（email / 企业微信…）。
     # 推送失败只打日志，不阻断报告落盘与函数返回（报告本身已安全）。
-    try:
-        from notify import send_report
-        send_report(f"太原舆情·每周复盘 {date_str}", report)
-        print("[每周复盘] 已推送至启用渠道")
-    except Exception as e:  # noqa: BLE001
-        print(f"[每周复盘] 推送失败（报告已落盘 {report_path}）：{e}")
+    if push:
+        try:
+            from notify import send_report
+            send_report(f"太原舆情·每周复盘 {date_str}", report)
+            print("[每周复盘] 已推送至启用渠道")
+        except Exception as e:  # noqa: BLE001
+            print(f"[每周复盘] 推送失败（报告已落盘 {report_path}）：{e}")
 
     print("=" * 60)
-    
+
     return report_path, stats, suggestions
 
 
 if __name__ == "__main__":
-    run_weekly_review()
+    import argparse
+    ap = argparse.ArgumentParser(description="每周复盘：命中量/情感/预警质量 + 词库增删建议")
+    ap.add_argument("--no-push", action="store_true", help="只落盘不推送（手动验证用）")
+    ap.add_argument("--weeks-ago", type=int, default=1, help="统计前 N 周（默认 1）")
+    ap.add_argument("--out", default="reports", help="输出目录（相对路径按项目根）")
+    _a = ap.parse_args()
+    _p, _s, _g = run_weekly_review(output_dir=_a.out, push=not _a.no_push)
+    print(f"window {_s['period']['start']} ~ {_s['period']['end']} | "
+          f"属地 {_s.get('local_articles', 0)} | 预警 {_s['warning_stats']['total_warnings']} "
+          f"(噪音率 {_s['noise_rate']:.0%} 漏抓率 {_s['miss_rate']:.0%})")

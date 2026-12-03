@@ -36,6 +36,8 @@ CREATE TABLE IF NOT EXISTS posts (
   source_tier   TEXT,                   -- 官媒层级：央媒 | 省媒 | 市媒（2026-11-06）
                                         -- 同一站点聚合多家报纸时按稿件来源判档
                                         -- （山西新闻网：山西日报=省媒、太原日报=市媒）
+  app_layer_at  TEXT,                   -- 应用层（打标+预警）最后处理时刻（2026-12-03）；
+                                        -- 增量判据用它替代「无 tag 行」，零命中帖不再每批重算
   raw_json      TEXT
 );
 -- 信源注册表（2026-11-06）：官媒直采与社媒平台的统一元数据，供「央媒看太原」
@@ -338,6 +340,15 @@ def _migrate(conn: sqlite3.Connection) -> None:
             "UPDATE posts SET source_tier = (SELECT tier FROM sources s"
             " WHERE s.source_id = posts.source_id)"
             " WHERE source_tier IS NULL AND platform = 'site'")
+        conn.commit()
+    if "app_layer_at" not in pcols:
+        # 2026-12-03：应用层处理进度标记。旧判据「无 post_tags 行」= 未处理——可一条帖
+        # 全文没有命中任何词库（大量纯噪音帖）就永远「无 tag」，每批被重算一遍
+        # （77k 帖/批），且顺带把 warnings 幂等重建一次（created_at 被冲到当天，
+        # 周报预警质量指标失真）。存量一律视为已处理：app_layer 自 08-26 起每批都跑，
+        # 且旧条件会兜住「无 tag 帖」，存量实际都已过一遍。
+        conn.execute("ALTER TABLE posts ADD COLUMN app_layer_at TEXT")
+        conn.execute("UPDATE posts SET app_layer_at = collected_at")
         conn.commit()
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_posts_source ON posts(source_class, published_at)")

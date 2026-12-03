@@ -242,16 +242,31 @@ class ApplicationLayer:
                  FROM posts p LEFT JOIN analyses a ON a.post_id = p.id"""
         params: List = []
         if since:
-            # 增量口径（2026-10-27 扩）：除「新帖 / 无 tag 帖」外，再加一条模型预警回补条件——
-            # 分析结果为 负面∧risk>=阈值 但还没有 model 源预警的帖。这覆盖两种时序：
-            # ① 批次里 analyze 先于 app_layer 跑完（正常）——新帖本来就会命中；
-            # ② app_layer 先跑、analyze 后来才补上分析（分析断供恢复/积压消化）——
-            #    这类帖已被打上 tag，旧条件永远不会再看它们，模型预警就永久缺失。
-            # 条件集合随回补收敛到空集，不会造成每批全表重扫。
-            sql += (" WHERE (p.collected_at >= ? OR p.id NOT IN (SELECT post_id FROM post_tags)"
+            # 增量口径（2026-10-27 扩，2026-12-03 修）：三个条件
+            # ① 本批新入库；② 应用层还没处理过（app_layer_at IS NULL）；
+            # ③ 模型预警回补：分析结果 负面∧risk>=阈值 但整帖还没有任何预警。
+            #
+            # 2026-12-03 两处修正（根因见 warnings.created_at 事故）：
+            # - ② 原为「p.id NOT IN (SELECT post_id FROM post_tags)」。全文没命中任何词库的
+            #   帖（77k 条，占多数）永远不产 tag，于是每批都被判「未处理」重算一遍；
+            #   现改为 app_layer_at 标记，处理过即不再进批次。
+            # - ③ 原为「没有 source='model' 的预警」。而词表路命中后按设计**不会**再产 model 行，
+            #   于是「有 kw 预警的帖」恒满足该条件 → 每批都被 DELETE+重插一次，
+            #   created_at 被刷成当天（12-03 一天 3371 条 = 全库）。改为「没有任何预警」。
+            #   同时补 is_local=1：非属地帖按属地闸永远不产预警，不收窄的话这批
+            #   （实测 2537 条）恒满足条件，每批陪跑。
+            # - ③ 还需「分析新于本帖上次应用层处理」：判定为负∧risk 达阈值、但正文不过
+            #   属地闸（is_local 是帖级物化，和 is_shudi_text 正文判断不等价）的帖永远
+            #   产不出预警，仍会每批陪跑（实测 58 条恒在批次里）。加 analyzed_at 比较后，
+            #   处理过一次即 app_layer_at >= analyzed_at，自然退出，回补只服务「分析晚到」。
+            sql += (" WHERE (p.collected_at >= ? OR p.app_layer_at IS NULL"
                     " OR (p.id IN (SELECT post_id FROM analyses"
                     "      WHERE sentiment='neg' AND risk >= ?)"
-                    "   AND p.id NOT IN (SELECT post_id FROM warnings WHERE source='model')))")
+                    "   AND p.id NOT IN (SELECT post_id FROM warnings)"
+                    "   AND COALESCE(p.is_local, 1) = 1"
+                    "   AND (p.app_layer_at IS NULL OR"
+                    "        COALESCE(replace(a.analyzed_at,'T',' '), '') >"
+                    "        COALESCE(replace(p.app_layer_at,'T',' '), ''))))")
             params.append(since)
             params.append(MODEL_RISK_MIN)
         if limit:
@@ -266,6 +281,7 @@ class ApplicationLayer:
         tag_rows: List[tuple] = []
         warn_rows: List[tuple] = []
         flag_rows: List[tuple] = []   # (is_local, post_id)：属地折叠标记回写
+        touch_rows: List[tuple] = []  # (now, post_id)：应用层处理进度（2026-12-03）
         excl = self.rules["exclude_phrases"]
         excl_scene = self.rules["exclude_phrases_scene"]
 
@@ -334,7 +350,19 @@ class ApplicationLayer:
                 stats["warn_weak"] += weak
                 continue
 
-            # 幂等重建
+            # 幂等重建（2026-12-03 修订）：删除前先记下旧预警的 created_at。
+            # created_at 语义是「首次判定时刻」，重建只是重算，不能改成今天——
+            # 否则周报「本期预警质量」按日统计全部塌到重建当天（12-03 实测 3371 条 = 全库）。
+            # 键用 (scene_word, neg_word)，与该帖预警行的业务身份一致。
+            prev_ca: dict[tuple, str] = {}
+            for w in conn.execute("SELECT scene_word, neg_word, created_at FROM warnings"
+                                  " WHERE post_id = ?", (p["id"],)):
+                prev_ca[(w["scene_word"], w["neg_word"])] = w["created_at"]
+            if model_row is not None:
+                # model 行的首次判定时刻同样要延续（占位词固定，两点即可命中）
+                model_row = model_row[:7] + (
+                    prev_ca.get(("模型研判", "负面"), now),) + model_row[8:]
+
             conn.execute("DELETE FROM post_tags WHERE post_id=?", (p["id"],))
             conn.execute("DELETE FROM warnings WHERE post_id=?", (p["id"],))
 
@@ -346,11 +374,15 @@ class ApplicationLayer:
                 # 内容分类库“标签即词”：tag_category 存标签本身
                 tag_rows.append((p["id"], "category", std, std or c))
 
+            # 处理进度标记：本批处理过就不再被判「未处理」重算（零命中帖尤其多）
+            touch_rows.append((now, p["id"]))
+
             if strong:
                 stats["warn_posts"] += 1
                 for s_std, n_std, s_cat, n_cat, ev in strong:
                     warn_rows.append((p["id"], p["platform"], s_std, n_std,
-                                      s_cat, n_cat, ev, now, "kw", None))
+                                      s_cat, n_cat, ev,
+                                      prev_ca.get((s_std, n_std), now), "kw", None))
             elif model_row is not None:
                 warn_rows.append(model_row)
                 stats["model_warn"] += 1
@@ -371,6 +403,8 @@ class ApplicationLayer:
                 "VALUES (?,?,?,?,?,?,?,?,?,?)", warn_rows)
             if flag_rows:
                 conn.executemany("UPDATE posts SET is_local = ? WHERE id = ?", flag_rows)
+            if touch_rows:
+                conn.executemany("UPDATE posts SET app_layer_at = ? WHERE id = ?", touch_rows)
             conn.commit()
         return stats
 

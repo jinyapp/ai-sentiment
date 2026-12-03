@@ -97,6 +97,40 @@ def _tmp_env() -> dict:
         return {}
 
 
+def xhs_logged_in() -> bool | None:
+    """CDP Chrome 里小红书的**真实**登录态（2026-12-03）。
+
+    为什么要这个闸：会话一过期，搜索 API 每个词都回「登录已过期」，一天 6 次徒劳请求，
+    既进不了数据、又继续叠风控，而 run_log 里只看到「xhs 0 帖」，与「真的没人发帖」
+    无法区分。采前先判活 → 未登录直接跳过并写一次明确原因。
+    返回 True / False / None（未知：CDP 不在、页面打不开、读不到状态 → 不阻断，按老路跑）。
+    需要 MediaCrawler venv（playwright），故走子进程；脚本会自己新开 explore 页读状态。
+    """
+    if not (CDP["enabled"] and _cdp_alive()):
+        return None
+    state_py = ROOT / "scripts" / "xhs_login_state.py"
+    if not (MC_PY.exists() and state_py.exists()):
+        return None
+    try:
+        r = subprocess.run([str(MC_PY), str(state_py), "--json", "--reload"],
+                           cwd=str(ROOT), capture_output=True, text=True,
+                           timeout=120, env={**os.environ, **_tmp_env()})
+    except (subprocess.TimeoutExpired, OSError) as e:
+        print(f"[xhs] 登录态检测失败（不阻断）：{e}")
+        return None
+    line = (r.stdout or "").strip().splitlines()
+    if not line:
+        return None
+    try:
+        d = json.loads(line[-1])
+    except json.JSONDecodeError:
+        return None
+    v = d.get("logged_in")
+    if v is True or v is False:
+        return v
+    return None
+
+
 def _cdp_env(platform: str) -> dict | None:
     """CDP 模式注入 MediaCrawler 的环境变量；关闭/Chrome 不在 → 返回 None（标准模式）。"""
     if not CDP["enabled"]:
@@ -334,6 +368,17 @@ def crawl(platform: str, keywords=None, max_comments: int | None = None,
     st.update({"chunks_total": len(chunks), "chunks_done": 0, "chunks_skipped": 0,
                "markers": [], "breaker_tripped": False, "budget_hit": False,
                "words": len(kws), "worst_rc": 0})
+
+    # 2026-12-03：xhs 采前判活（CDP 模式）。会话掉线时搜索批必然「每词一报登录已过期」，
+    # 白跑 + 叠风控；直接跳过并留一条可读原因，让简报/体检看到的是「未登录，需扫码」。
+    if platform == "xhs" and xhs_logged_in() is False:
+        print("[xhs] CDP Chrome 里小红书**未登录**（会话已失效）→ 跳过本平台采集；"
+              "请双击「小红书扫码登录」或跑 scripts\\xhs_login.py 扫码后重跑")
+        st.update({"chunks_skipped": len(chunks), "markers": ["登录已过期"],
+                   "breaker_tripped": True, "skip_reason": "xhs_not_logged_in"})
+        set_risk_cooldown(platform, "登录已过期")
+        return 4
+
     for i, chunk in enumerate(chunks):
         remain = len(chunks) - i
         if in_risk_cooldown(platform) or breaker.status(platform, "search").get("tripped"):

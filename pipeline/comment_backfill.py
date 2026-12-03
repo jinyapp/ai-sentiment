@@ -182,6 +182,12 @@ def run(conn, candidate_ids, platforms: list[str], max_comments: int | None = No
                       "breaker_tripped", "budget_hit", "markers", "worst_rc"):
                 if k in rst:
                     st[k] = rst[k]
+            # 2026-12-03：记录「本批已 detail 直采过评论」的帖 ID，供 crawl_full 第 4 步
+            # 热帖刷新做差集。同一批里两步候选高度重叠（热帖 Top N 就是本批新增热帖），
+            # 重复直采既白烧配额（每帖约 18s）又叠加微博「开启防火墙」风控。
+            # 只在**整片跑完**（无熔断、无预算截断）时记账，否则视为未覆盖，交给第 4 步补。
+            if not (rst.get("breaker_tripped") or rst.get("budget_hit")):
+                st.setdefault("covered", []).extend(str(i) for i in id_list)
             if rst.get("breaker_tripped"):
                 print(f"[comment] {pf} {tier} 档熔断，剩余片已跳过")
     tripped = [pf for pf, s in stats.items() if s.get("breaker_tripped")]

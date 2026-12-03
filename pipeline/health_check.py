@@ -66,6 +66,15 @@ TR_STALE_HOURS = 4.0
 # 日志是否新鲜，三平台被出口 IP 级风控（461）后每天照常跑、日志照常新鲜，却连续
 # 15 天 0 新增，所有旧检项全程沉默（09-01 起 wb/xhs/dy 属地采集实质停摆）。
 FRESH_POST_STALE_HOURS = 48.0
+# 官媒直采停摆阈值（2026-12-03 新增）：计划任务每 2h 一轮，超该小时没有 site_collect
+# 成功记录即告警。动机：ai-sentiment-site 从未注册成功，11-06 起四周无官媒稿入库，
+# 报告「央媒看太原」恒为 0 条且无任何检项覆盖——和 TrendRadar 停摆 12 天同一类盲区。
+SITE_STALE_HOURS = 26.0
+# 每周复盘停摆阈值（2026-12-03 新增）：任务每周一 09:00 跑，超该小时没有新的
+# 每周复盘产物/台账即告警。动机：weekly_review.py 落盘路径依赖 CWD，在计划任务
+# 会话里指向 system32 → PermissionError，wscript 仍返回 0，静默停摆 11 周。
+# 9 天 = 一周 + 2 天缓冲（允许一次重跑/延迟）。
+WEEKLY_STALE_HOURS = 24.0 * 9
 # 零产出告警的去重窗口（2026-09-16）：这类异常是「长期状态」而非瞬时事件，
 # 3h 窗口一天最多 8 封太吵；12h = 最多早晚各一封，恢复时仍有即时恢复通知。
 FRESH_POST_ALERT_DEDUP_HOURS = 12.0
@@ -290,6 +299,89 @@ def _trendradar_state() -> dict:
     latest = dbs[-1]
     age = (datetime.now() - datetime.fromtimestamp(latest.stat().st_mtime)).total_seconds() / 3600
     return {"latest": latest.name, "age_h": round(age, 1), "count": len(dbs)}
+
+
+def _site_collect_state() -> dict:
+    """官媒直采新鲜度（2026-12-03）。
+
+    历史事故：计划任务 ai-sentiment-site 从未注册成功，7 家官网直采 2026-11-06 起
+    停摆 27 天，而报告第四节照常输出「本期央媒涉晋稿 **0** 条，无涉太原稿件」——
+    把「没去看」写成「没有」。旧 12 项体检里 TrendRadar 有检项、社媒三平台有检项，
+    唯独这一路官媒没有任何覆盖，所以停了四周没任何人知道。
+    """
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT ts, detail FROM run_log WHERE kind = 'site_collect'"
+                           " ORDER BY ts DESC LIMIT 1").fetchone()
+        last = row["ts"] if row else None
+        failed = bool(row) and "全部源抓取失败" in (row["detail"] or "")
+        row_ok = conn.execute("SELECT ts FROM run_log WHERE kind = 'site_collect'"
+                              " AND COALESCE(detail,'') NOT LIKE '%全部源抓取失败%'"
+                              " ORDER BY ts DESC LIMIT 1").fetchone()
+        last_ok = row_ok["ts"] if row_ok else None
+        row2 = conn.execute("SELECT MAX(published_at) m FROM posts"
+                            " WHERE platform = 'site'").fetchone()
+        newest = row2["m"] if row2 else None
+    finally:
+        conn.close()
+
+    def _age(ts) -> float | None:
+        if not ts:
+            return None
+        try:
+            t = datetime.fromisoformat(str(ts).replace("T", " "))
+        except ValueError:
+            return None
+        return round((datetime.now() - t).total_seconds() / 3600, 1)
+
+    return {"last_run": last, "last_ok": last_ok, "failed": failed,
+            "age_h": _age(last_ok), "newest": newest, "post_age_h": _age(newest)}
+
+
+def _weekly_state() -> dict:
+    """每周复盘产物新鲜度（2026-12-03）。
+
+    历史事故：weekly_review.py 用 os.path.abspath("reports") 按进程 CWD 解析，
+    计划任务由 wscript 拉起、没有 Start In，CWD = C:\\WINDOWS\\system32 →
+    PermissionError，脚本在落盘那行崩掉；wscript 不管成败都返回 0，任务历史
+    一直 0x0，于是「每周复盘」自 2026-09-15 起静默停摆 11 周。
+    旧 12 项体检盯采集/分析/推送/事件，唯独没有任何一项盯「周产物」。
+    """
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT ts, detail FROM run_log WHERE kind = 'weekly'"
+                           " ORDER BY ts DESC LIMIT 1").fetchone()
+        last = row["ts"] if row else None
+        detail = (row["detail"] or "") if row else ""
+    finally:
+        conn.close()
+    # 双信号：run_log（新写法才有）+ 产物文件 mtime（历史产物可回看）
+    rep_dir = ROOT / "reports"
+    newest_file, newest_mtime = None, None
+    try:
+        files = sorted(rep_dir.glob("*-每周复盘.md"), key=lambda p: p.stat().st_mtime)
+        if files:
+            newest_file = files[-1].name
+            newest_mtime = files[-1].stat().st_mtime
+    except OSError:
+        pass
+
+    def _age(ts) -> float | None:
+        if not ts:
+            return None
+        try:
+            t = datetime.fromisoformat(str(ts).replace("T", " "))
+        except ValueError:
+            return None
+        return round((datetime.now() - t).total_seconds() / 3600, 1)
+
+    age_log = _age(last)
+    age_file = (round((datetime.now().timestamp() - newest_mtime) / 3600, 1)
+                if newest_mtime else None)
+    ages = [a for a in (age_log, age_file) if a is not None]
+    return {"last_run": last, "detail": detail, "file": newest_file,
+            "age_h": min(ages) if ages else None,
+            "age_log_h": age_log, "age_file_h": age_file}
 
 
 def _fresh_posts_state() -> dict:
@@ -750,6 +842,8 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
     evs = _events_state()          # 事件归组产物（2026-10-27：分片全失败无人知）
     chh = _channel_hit_state()     # 采集质量：定向命中率（2026-10-27 口径拆分）
     cms = _comment_sample_state()  # 评论抽样（2026-10-27 P2-2：覆盖长期 3% 且停摆无人知）
+    site = _site_collect_state()   # 官媒直采（2026-12-03：任务从未注册，停摆 27 天无人知）
+    wkr = _weekly_state()          # 每周复盘产物（2026-12-03：落盘路径依赖 CWD，停摆 11 周）
 
     if s["backlog"] > BACKLOG_ALERT:
         alerts.append(f"分析积压 {s['backlog']} 帖（阈值 {BACKLOG_ALERT}），覆盖不足，报告情感口径失真")
@@ -804,6 +898,34 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
                       f"阈值 {TR_STALE_HOURS:g}h）：07:00 晨报 + 21:00 热榜晚报将静默丢失；"
                       f"先确认 Docker Desktop 在运行，再 cd vendor/TrendRadar/docker && "
                       f"docker compose up -d trendradar（或跑 scripts\\ensure_docker_trendradar.ps1）")
+    # 官媒直采停摆（2026-12-03）：任务从未注册 → 四周无官媒稿入库，报告第四节仍写
+    # 「央媒涉晋稿 0 条」，读者无从分辨「没采」与「没有」。此处补上唯一的覆盖。
+    if site.get("failed"):
+        alerts.append(
+            "官媒直采全源失败：最近一次运行 7 家信源全部抓到 0 条（任务在跑、run_log 照写，"
+            "只写「新增 0 条」）——报告与页面会显示 0 条官媒稿，读起来像「官媒没报道」；"
+            "查 logs/site_collect_task.log 尾部，多为站点改版或网络出口问题")
+    elif site["age_h"] is None:
+        alerts.append(
+            "官媒网站直采从未运行（run_log 无 site_collect 记录）：报告「官媒/央媒看太原」"
+            "口径恒为 0 条，且会被读成「央媒未报道太原」；先确认计划任务 ai-sentiment-site "
+            "已注册且为 Ready，再手工跑一次 pipeline/site_collect.py --hours 72")
+    elif site["age_h"] > SITE_STALE_HOURS:
+        alerts.append(
+            f"官媒直采停摆：最近一次成功采集 {str(site['last_ok'])[:16].replace('T', ' ')}"
+            f"（{site['age_h']}h 前，阈值 {SITE_STALE_HOURS:g}h），7 家官网稿件未入库，"
+            f"报告官媒/央媒口径失效；查计划任务 ai-sentiment-site 状态与 "
+            f"logs/site_collect_task.log")
+    # 每周复盘停摆（2026-12-03）：任务在跑、历史一直 0x0，产物却 11 周没更新。
+    if wkr["age_h"] is None:
+        alerts.append(
+            "每周复盘从未产出（run_log 无 weekly、reports 无 *-每周复盘.md）："
+            "词库增删建议/噪音率/漏抓率全部缺位；跑 pipeline/weekly_review.py --no-push 试一次")
+    elif wkr["age_h"] > WEEKLY_STALE_HOURS:
+        alerts.append(
+            f"每周复盘停摆：最近一次 {wkr['last_run'] or wkr['file']}（{wkr['age_h'] / 24:.1f} 天前，"
+            f"阈值 {WEEKLY_STALE_HOURS / 24:.0f} 天），词库增删建议与预警质量指标断更；"
+            f"查计划任务 ai-sentiment-weekly 与 logs/weekly_*.log 尾部（历史上栽在落盘路径）")
     # 风控熔断（B.1，2026-09-02）：近 observe.breaker_alert_hours 小时内的 trip 事件
     for msg in _breaker_msgs():
         alerts.append(msg)
@@ -881,6 +1003,10 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
                "local": {"local": 0}, "window_h": 24}
         cms = {"judged": 0, "total": 0, "cover": 0.0, "last": None,
                "age_h": None, "recent_24h": 0}
+        wkr = {"last_run": None, "detail": "", "file": None, "age_h": None,
+               "age_log_h": None, "age_file_h": None}
+        site = {"last_run": None, "last_ok": None, "failed": False, "age_h": None,
+                "newest": None, "post_age_h": None}
 
     # CDP 残留标签兜底清扫（2026-10-22）：抖音首页标签后台自动播视频，实测 4MB/s；
     # 批次分片已各自清扫，这里兜住手动跑/异常中断留下的残页。
@@ -910,7 +1036,8 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
     # --send=False 返回 send_alerts=None（调试/打印按原始告警处理）。
     info = {"db": s, "lock": lock, "vllm": vllm, "crawl_logs": fresh, "cdp": cdp,
             "trendradar": tr, "fresh_posts": fp, "analysis": asg, "events": evs,
-            "channels": chh, "comment_sample": cms, "tabs": tabs, "zero_yield": zy}
+            "channels": chh, "comment_sample": cms, "tabs": tabs, "zero_yield": zy,
+            "site": site, "weekly": wkr}
     if not send:
         return info, alerts, None
 
@@ -938,6 +1065,7 @@ def _render(info: dict, alerts: list[str]) -> str:
     evs = info.get("events", {})
     chh = info.get("channels", {})
     cms = info.get("comment_sample", {})
+    site = info.get("site", {})
     # 符号一律 ASCII/GBK 可编码：health_check 由计划任务在 GBK 控制台跑，
     # gbk_guard 的 errors="replace" 会把 ✅/❌/⚠ 变成 "?"（日志与告警邮件里全是乱码）。
     cdp_txt = ("CDP 真实 Chrome [在线]" if cdp.get("enabled") and cdp.get("alive")
@@ -951,6 +1079,26 @@ def _render(info: dict, alerts: list[str]) -> str:
     else:
         tr_txt = (f"{tr['latest']}（{tr['age_h']}h 前"
                   + ("，[停摆]" if tr["age_h"] > TR_STALE_HOURS else "，[在线]") + "）")
+    # 官媒直采（2026-12-03）：从未运行 / 全源失败 / 停摆 三态分开说，
+    # 否则「0 条」既可能是没采、也可能是站点全挂，读报告的人分辨不出来。
+    if not site.get("last_run"):
+        site_txt = "[从未运行]（run_log 无 site_collect 记录）"
+    else:
+        _st_ok = str(site.get("last_ok") or "")[:16].replace("T", " ")
+        _st_age = site.get("age_h")
+        site_txt = (f"最近成功 {_st_ok or '无'}（{_st_age if _st_age is not None else '?'}h 前"
+                    + ("，[全源失败]" if site.get("failed") else
+                       ("，[停摆]" if (_st_age or 0) > SITE_STALE_HOURS else "，[在线]"))
+                    + "）")
+    # 每周复盘（2026-12-03）：产物与台账取较新者；>9 天判停摆。
+    wkr = info.get("weekly", {})
+    if wkr.get("age_h") is None:
+        wk_txt = "[从未产出]"
+    else:
+        _wk_when = (str(wkr.get("last_run") or "")[:16].replace("T", " ")
+                    or (wkr.get("file") or ""))
+        wk_txt = (f"{_wk_when}（{wkr['age_h'] / 24:.1f} 天前"
+                  + ("，[停摆]" if wkr["age_h"] > WEEKLY_STALE_HOURS else "，[在线]") + "）")
     # 风控熔断近况（B.1）：有 trip 就展示，即便已在去重窗口内不再重复发信
     try:
         import risk_control as _rc
@@ -969,6 +1117,8 @@ def _render(info: dict, alerts: list[str]) -> str:
          f"- 锁: {lock_txt}",
          f"- CDP: {cdp_txt}",
          f"- TrendRadar: {tr_txt}",
+         f"- 官媒直采: {site_txt}",
+         f"- 每周复盘: {wk_txt}",
          f"- 新帖新鲜度: " + ("[无数据]" if fp.get("age_h") is None else
                               f"最新 {str(fp.get('newest'))[:16]}（{fp['age_h']}h 前"
                               + ("，[零产出]" if fp["age_h"] > FRESH_POST_STALE_HOURS
