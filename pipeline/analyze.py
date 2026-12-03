@@ -52,6 +52,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -345,21 +346,60 @@ def show_failed(conn) -> int:
     return 0
 
 
+def _lock_pid_alive() -> bool | None:
+    """锁文件里 pid 的存活判定（2026-12-03）。
+
+    为什么要它：TTL 6h 只管「写太久」，不管「进程死没死」。实测 10:59:39 pid=67388 起跑的
+    backlog 崩了/被杀了，锁留到现在 3.4h，14:00 的 backlog 任务与手工补跑全被 `exit 3` 挡掉，
+    最长要白等 2.6h —— 静默饿死的典型形态。crawl 锁早有 `lock_owner_alive`，这里补上同款。
+    返回 True=活着 / False=已死 / None=读不到（按原 TTL 逻辑处理）。
+    """
+    try:
+        txt = LOCK_FILE.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    m = re.search(r"pid=(\d+)", txt or "")
+    if not m:
+        return None
+    pid = int(m.group(1))
+    if pid == os.getpid():
+        return False   # 自己上一轮没释放（不该发生），按残留处理
+    try:
+        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                             capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return str(pid) in (out.stdout or "")
+
+
 def _acquire_lock() -> None:
     """backlog 模式互斥锁：同 crawl 锁同款（mtime TTL，无心跳——单轮远短于 TTL）。
-    锁未过期 → exit 3（与 crawl 锁约定一致，调用方按非零退出处理即可）。"""
+    锁未过期 → exit 3（与 crawl 锁约定一致，调用方按非零退出处理即可）。
+    2026-12-03 增：锁里 pid 已不在 → 直接视为崩溃残留覆盖，不再干等 TTL。"""
     LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
     if LOCK_FILE.exists():
         try:
             age_h = (time.time() - LOCK_FILE.stat().st_mtime) / 3600.0
         except OSError:
             age_h = 0.0
-        if age_h < LOCK_STALE_HOURS:
+        try:
+            content = LOCK_FILE.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            content = ""
+        alive = None if content.lstrip().startswith("released") else _lock_pid_alive()
+        # 刚写的锁不抢：tasklist 读取/进程刚 fork 的极短窗口里可能查不到 pid，
+        # 宁可让这一轮等 3 分钟，也不要两个 backlog 同时写库。
+        if content.lstrip().startswith("released"):
+            print("[lock] .analyze.lock 标记为 released（上一轮已释放但删不掉），直接接管")
+        elif alive is False and age_h * 60 >= 3:
+            print(f"[lock] .analyze.lock 持有进程已退出（{age_h:.1f}h 前写入），视为崩溃残留并覆盖")
+        elif age_h < LOCK_STALE_HOURS:
             sys.stderr.write(
                 f"[lock] 已有积压消化在运行（.analyze.lock {age_h:.1f}h 前写入），本次跳过。\n")
             sys.exit(3)
-        print(f"[lock] .analyze.lock 已 {age_h:.1f}h（> {LOCK_STALE_HOURS:g}h），"
-              f"视为崩溃残留并覆盖")
+        else:
+            print(f"[lock] .analyze.lock 已 {age_h:.1f}h（> {LOCK_STALE_HOURS:g}h），"
+                  f"视为崩溃残留并覆盖")
     LOCK_FILE.write_text(
         f"pid={os.getpid()} label=analyze-backlog "
         f"started={datetime.now():%Y-%m-%d %H:%M:%S}\n",
@@ -367,10 +407,18 @@ def _acquire_lock() -> None:
 
 
 def _release_lock() -> None:
+    """释放锁。**这台机器上删除文件会静默失败**（unlink/os.remove 不报错但文件仍在，
+    2026-12-03 实测：写正常、删不动，疑似安全软件防删除），所以不能只靠 unlink：
+    删不掉就把锁内容改写成 `released`，下一次取锁见到该标记立即接管。"""
     try:
         LOCK_FILE.unlink()
     except OSError:
         pass  # 已被覆盖/手工删除：幂等，不报错
+    if LOCK_FILE.exists():
+        try:
+            LOCK_FILE.write_text(f"released pid={os.getpid()}\n", encoding="utf-8")
+        except OSError:
+            pass
 
 
 def main() -> int:
