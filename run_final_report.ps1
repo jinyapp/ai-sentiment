@@ -26,6 +26,21 @@ $logFile = Join-Path $logDir "daily_final_$stamp.log"
 
 "=== ai-sentiment 日报终版开始 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Out-File -FilePath $logFile -Encoding utf8
 
+# 事件归组必须先按「完整自然日」跑一遍（2026-12-03 补）：report 用的是 events.json，
+# 而 20:30 快报那份 events.json 的窗口是 [前一日20:00, 当日20:30]，与终版窗口
+# [当日00:00, 次日00:00) 差 4 小时 → 超出 90 分钟容差 → 终版每次都判定「产物不可用」
+# 退回实时归组：白烧一次 LLM，且两次归组结果不同（同一事件快报/终版名字、成员不一致）。
+$day = if ($Date) { $Date } else { (Get-Date).Date.AddDays(-1).ToString("yyyy-MM-dd") }
+$ws  = "$day 00:00:00"
+$we  = ([datetime]::ParseExact($day, "yyyy-MM-dd", $null).AddDays(1)).ToString("yyyy-MM-dd 00:00:00")
+
+& $py (Join-Path $root "pipeline\events.py") --window-start $ws --window-end $we --limit 600 2>&1 |
+    Out-File -Append -FilePath $logFile -Encoding utf8
+if ($LASTEXITCODE -ne 0) {
+    "=== 事件归组失败 exit=$LASTEXITCODE（继续渲染，报告会退回实时归组）===" |
+        Out-File -Append -FilePath $logFile -Encoding utf8
+}
+
 $pyArgs = @((Join-Path $root "pipeline\report.py"), "--window", "day", "--no-web")
 if ($Date)    { $pyArgs += @("--date", $Date) }
 if ($NoPush)  { $pyArgs += "--no-send" }
