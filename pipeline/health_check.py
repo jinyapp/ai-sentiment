@@ -75,6 +75,10 @@ SITE_STALE_HOURS = 26.0
 # 会话里指向 system32 → PermissionError，wscript 仍返回 0，静默停摆 11 周。
 # 9 天 = 一周 + 2 天缓冲（允许一次重跑/延迟）。
 WEEKLY_STALE_HOURS = 24.0 * 9
+# 日报终版停摆阈值（2026-12-03 新增）：任务每日 07:00 生成「昨日完整自然日」终版。
+# 动机：快报只是快照，终版才是留档口径；若渲染链路挂了而没人发现，就又回到
+# 「只有快照、没有权威版」的老问题。26h = 一天 + 一次重跑缓冲。
+FINAL_STALE_HOURS = 26.0
 # 零产出告警的去重窗口（2026-09-16）：这类异常是「长期状态」而非瞬时事件，
 # 3h 窗口一天最多 8 封太吵；12h = 最多早晚各一封，恢复时仍有即时恢复通知。
 FRESH_POST_ALERT_DEDUP_HOURS = 12.0
@@ -365,6 +369,47 @@ def _weekly_state() -> dict:
     newest_file, newest_mtime = None, None
     try:
         files = sorted(rep_dir.glob("*-每周复盘.md"), key=lambda p: p.stat().st_mtime)
+        if files:
+            newest_file = files[-1].name
+            newest_mtime = files[-1].stat().st_mtime
+    except OSError:
+        pass
+
+    def _age(ts) -> float | None:
+        if not ts:
+            return None
+        try:
+            t = datetime.fromisoformat(str(ts).replace("T", " "))
+        except ValueError:
+            return None
+        return round((datetime.now() - t).total_seconds() / 3600, 1)
+
+    age_log = _age(last)
+    age_file = (round((datetime.now().timestamp() - newest_mtime) / 3600, 1)
+                if newest_mtime else None)
+    ages = [a for a in (age_log, age_file) if a is not None]
+    return {"last_run": last, "detail": detail, "file": newest_file,
+            "age_h": min(ages) if ages else None,
+            "age_log_h": age_log, "age_file_h": age_file}
+
+
+def _final_report_state() -> dict:
+    """日报终版产物新鲜度（2026-12-03 窗口四层改造）。
+
+    终版每天 07:00 由 ai-sentiment-final-report 生成「昨日完整自然日」。
+    双信号：run_log kind='report_final' + reports/*-舆情日报.md 的 mtime 取较新者。
+    """
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT ts, detail FROM run_log WHERE kind = 'report_final'"
+                           " ORDER BY ts DESC LIMIT 1").fetchone()
+        last = row["ts"] if row else None
+        detail = (row["detail"] or "") if row else ""
+    finally:
+        conn.close()
+    newest_file, newest_mtime = None, None
+    try:
+        files = sorted((ROOT / "reports").glob("*-舆情日报.md"), key=lambda p: p.stat().st_mtime)
         if files:
             newest_file = files[-1].name
             newest_mtime = files[-1].stat().st_mtime
@@ -912,6 +957,16 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
     site = _site_collect_state()   # 官媒直采（2026-12-03：任务从未注册，停摆 27 天无人知）
     wkr = _weekly_state()          # 每周复盘产物（2026-12-03：落盘路径依赖 CWD，停摆 11 周）
     tpr = _tmp_residue_state()     # .tmp 残留（2026-12-03：本机 Python 删不掉，只涨不减）
+    frs = _final_report_state()    # 日报终版（2026-12-03 窗口四层改造第二层）
+
+    if frs["age_h"] is None:
+        alerts.append("日报终版从未产出（reports/*-舆情日报.md 不存在、run_log 无 report_final）："
+                      "昨日完整自然日没有权威版本，查计划任务 ai-sentiment-final-report 与 "
+                      "logs/daily_final_*.log")
+    elif frs["age_h"] > FINAL_STALE_HOURS:
+        alerts.append(f"日报终版停摆（最近 {frs['age_h']}h 前，阈值 {FINAL_STALE_HOURS:g}h）："
+                      f"昨日完整自然日的权威版本已断更，快报只有快照口径；"
+                      f"查计划任务 ai-sentiment-final-report 与 logs/daily_final_*.log")
 
     if tpr["mb"] >= TMP_RESIDUE_MB or tpr["files"] >= TMP_RESIDUE_FILES:
         alerts.append(
@@ -1120,7 +1175,8 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
     info = {"db": s, "lock": lock, "vllm": vllm, "crawl_logs": fresh, "cdp": cdp,
             "trendradar": tr, "fresh_posts": fp, "analysis": asg, "events": evs,
             "channels": chh, "comment_sample": cms, "tabs": tabs, "zero_yield": zy,
-            "site": site, "weekly": wkr, "tmp_residue": tpr, "xhs_keepalive": kas}
+            "site": site, "weekly": wkr, "tmp_residue": tpr, "xhs_keepalive": kas,
+            "final_report": frs}
     if not send:
         return info, alerts, None
 
@@ -1173,6 +1229,13 @@ def _render(info: dict, alerts: list[str]) -> str:
                     + ("，[全源失败]" if site.get("failed") else
                        ("，[停摆]" if (_st_age or 0) > SITE_STALE_HOURS else "，[在线]"))
                     + "）")
+    # 日报终版（2026-12-03）：快报是快照，终版才是留档口径，断更必须告警。
+    _fr = info.get("final_report", {})
+    if _fr.get("age_h") is None:
+        fin_txt = "[从未产出]（reports/*-舆情日报.md 不存在、run_log 无 report_final）"
+    else:
+        fin_txt = (f"{_fr.get('file') or _fr.get('last_run') or ''}（{_fr['age_h']}h 前"
+                   + ("，[停摆]" if _fr["age_h"] > FINAL_STALE_HOURS else "，[在线]") + "）")
     # 每周复盘（2026-12-03）：产物与台账取较新者；>9 天判停摆。
     wkr = info.get("weekly", {})
     if wkr.get("age_h") is None:
@@ -1213,6 +1276,7 @@ def _render(info: dict, alerts: list[str]) -> str:
          f"- TrendRadar: {tr_txt}",
          f"- 官媒直采: {site_txt}",
          f"- 每周复盘: {wk_txt}",
+         f"- 日报终版: {fin_txt}",
          tmp_txt,
          f"- xhs 保活: {kas_txt}",
          f"- 新帖新鲜度: " + ("[无数据]" if fp.get("age_h") is None else

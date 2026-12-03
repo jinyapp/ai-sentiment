@@ -250,7 +250,7 @@ def export_one(conn, day: str, write_md: bool = False) -> dict:
         payload["backfilled"] = True
     if write_md:
         REPORTS_DIR.mkdir(exist_ok=True)
-        out = REPORTS_DIR / f"{day}-舆情晚报.md"
+        out = REPORTS_DIR / f"{day}-舆情快报.md"
         out.write_text(md, encoding="utf-8")
         print(f"[web] markdown → {out.relative_to(ROOT)}")
     return payload

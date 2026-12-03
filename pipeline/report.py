@@ -1,15 +1,18 @@
-"""舆情晚报生成与推送。
+"""舆情报告生成与推送（20:30 快报 / 次日 07:00 终版）。
 
 用法:
-  python pipeline/report.py            # 生成当日舆情晚报并推送（邮件+飞书）
-  python pipeline/report.py --no-send  # 只生成不推送
+  python pipeline/report.py                  # 生成当日《舆情快报》（滚动 24.5h）并推送
+  python pipeline/report.py --no-send        # 只生成不推送
   python pipeline/report.py --date 2026-08-24
+  python pipeline/report.py --window day     # 生成昨日《舆情日报（终版）》（完整自然日）
 
-统计口径（2026-10-27 改）: 只统计发布时间落在 [当日 00:00, 当日 24:00) 内的帖子。
-按自然日切分，与前后各期互不重叠（旧口径是 [前一日 00:00, 执行时刻]，晚报 20:30 生成时
-每期覆盖约 44 小时，与前一期重叠 20 小时 → 同一事件连续两期上榜、数字不可比、趋势图做不出来）。
-当天生成时窗口截止到执行时刻（如 20:33），报告头明确标注「采集截至」；20:33 之后发布的
-内容由次日 00:00 全量批入库，自然落入次日口径。
+统计口径（2026-12-03 窗口四层改造）:
+  - 快报（`--window rolling`，默认）：窗口 [前一日 20:00, 当日 20:30]，是「截至 20:30
+    已知」的快照。报头强制标注数据成熟度：已入库量 / 分析覆盖 / 按近 3 期同口径回填
+    倍率估算的最终量，杜绝把快照读成全天定论。
+  - 终版（`--window day`）：窗口 [当日 00:00, 当日 24:00]，次日 00:00 全量批回填后渲染，
+    是留档与汇报的权威口径；报头标数据覆盖率（分析/评论）。
+
 
 分析闸（2026-10-27 新增）: 窗口内属地帖的分析覆盖率低于 ANALYSIS_MIN_COVER 时，
 报告进入「分析链异常」模式——第二节不再输出「无负面 ✅」，风险列显示「未判」，
@@ -1293,9 +1296,80 @@ def _site_reason(st: dict) -> str:
     return f"最近一次成功采集 {_age_text(st['age_hours'])}前"
 
 
+def _backfill_stats(conn, day: str, lookback: int = 3) -> tuple[float | None, int]:
+    """近 N 期「20:30 快照 → 现在」的回填倍率，用于估算快报的低估程度。
+
+    2026-12-03（窗口四层改造·第一层/第四层）：快报 20:30 生成时，当晚 20:30 之后发布
+    的帖还没采，20:30 前发布但采得慢的帖也还没入库。与其让读者把「37 条」当定论，
+    不如用历史同口径样本算一个经验倍率：同一窗口（前一日 20:00 ~ 当日 20:30）里，
+    「现在能看到的总量」÷「当期 20:30 当时已入库的量」。
+
+    返回 (平均倍率, 有效样本期数)；样本不足返回 (None, 0)。
+    """
+    total_a = 0
+    total_b = 0
+    used = 0
+    d0 = datetime.fromisoformat(day).replace(hour=0, minute=0, second=0, microsecond=0)
+    for i in range(1, lookback + 1):
+        d = d0 - timedelta(days=i)
+        _ws = (d - timedelta(hours=4)).strftime("%Y-%m-%d %H:%M:%S")
+        _we = (d + timedelta(hours=20, minutes=30)).strftime("%Y-%m-%d %H:%M:%S")
+        snap = (d + timedelta(hours=20, minutes=30)).strftime("%Y-%m-%dT%H:%M:%S")
+        a = conn.execute(
+            "SELECT COUNT(*) c FROM posts WHERE published_at >= ? AND published_at <= ?"
+            " AND collected_at IS NOT NULL AND collected_at <= ?",
+            (_ws, _we, snap)).fetchone()["c"]
+        b = conn.execute(
+            "SELECT COUNT(*) c FROM posts WHERE published_at >= ? AND published_at <= ?",
+            (_ws, _we)).fetchone()["c"]
+        if a >= 20:          # 样本太小（当天采集异常）不参与，避免倍率被 1 帖放大
+            total_a += a
+            total_b += b
+            used += 1
+    if not total_a:
+        return None, 0
+    return total_b / total_a, used
+
+
+def _maturity_text(conn, day: str, window: str, n_win: int, n_ty: int,
+                   n_analyzed: int, cm_judged: int, cm_total: int,
+                   full_day: bool = True) -> str:
+    """报头「数据成熟度 / 覆盖率」一行（2026-12-03 四层改造第一、二、四层）。
+
+    快报（rolling）：不假装是全天统计——给已入库量、分析覆盖、按历史回填倍率
+    估算的最终量与「本期约含百分之几」。
+    终版（day）：完整自然日，给分析覆盖率与评论覆盖率，供留档引用。
+    """
+    cov_a = (n_analyzed / n_ty) if n_ty else 1.0
+    if window == "day":
+        cov_c = (cm_judged / cm_total) if cm_total else None
+        return (f"> 数据覆盖率：窗口内入库 **{n_win}** 帖（属地 {n_ty}），"
+                f"已分析 {n_analyzed} 条（**{cov_a:.0%}**）"
+                + (f"，评论已判 {cm_judged}/{cm_total}（{cov_c:.0%}）" if cov_c is not None
+                   else "，本期无评论样本")
+                + "。本版为**完整自然日终版**，数据已由次日全量批回填，可用于留档与汇报")
+    ratio, used = _backfill_stats(conn, day)
+    if ratio is None:
+        return (f"> 数据成熟度：本期窗口已入库 **{n_win}** 帖（属地 {n_ty}），"
+                f"已分析 {n_analyzed} 条（{cov_a:.0%}）；回填倍率样本不足，暂不估算最终量。"
+                f"本版为「截至发布时刻已知」的快照，**不是全天统计**")
+    est = max(n_win, int(round(n_win * ratio)))
+    _share = (f"，**本期约含 {n_win / est:.0%}**" if full_day else "（本期尚未截窗）")
+    return (f"> 数据成熟度：本期窗口已入库 **{n_win}** 帖（属地 {n_ty}），"
+            f"已分析 {n_analyzed} 条（{cov_a:.0%}）；按近 {used} 期同口径回填倍率 "
+            f"×{ratio:.2f} 估算，该窗口最终约 **{est}** 帖{_share}。"
+            f"本版为「截至发布时刻已知」的快照，**不是全天统计**，完整数据见次日《日报（终版）》")
+
+
 def build_report(conn, day: str, now: datetime | None = None,
-                 payload_out: dict | None = None) -> str:
-    """生成晚报（markdown）：统计窗口 = 发布时间 [前一日 20:00, 当日 20:00)。
+                 payload_out: dict | None = None, window: str = "rolling") -> str:
+    """生成舆情报告（markdown）。
+
+    window（2026-12-03 四层改造）：
+    - `rolling`（默认，20:30 快报）：统计窗口 = 发布时间 [前一日 20:00, 当日 20:30]，
+      与前后各期首尾相接、互不重叠；报头标注数据成熟度与回填估算。
+    - `day`（次日终版）：统计窗口 = 完整自然日 [当日 00:00, 当日 23:59:59]，
+      数据已由次日 00:00 全量批回填，是给决策留档的权威版本。
 
     2026-11-06 口径修订（用户拍板）：滚动 24 小时窗口，与前后各期首尾相接、互不重叠。
     旧口径（自然日 [当日 00:00, now)，2026-10-27 定）有两个永久漏斗：① 20:30 晚报生成后
@@ -1325,12 +1399,18 @@ def build_report(conn, day: str, now: datetime | None = None,
     # （11-29 宠物狗事件 28 帖中 10 帖发布于此区间，当日热度最高事件在晚报全程隐身）。
     # 次日全量批窗口 [前日00:00, 今日00:00) 会再采到这批帖，但下期晚报窗口从当日 20:00
     # 起同样不含它们——本修复同时堵住这条永久漏报路径。
-    w_start = day_start - timedelta(hours=4)
-    w_end_cap = day_start + timedelta(hours=20, minutes=30)
-    w_end = min(w_end_cap, now)
-    if w_end < w_start:
-        w_end = w_start
-    full_day = w_end >= w_end_cap - timedelta(seconds=1)
+    if window == "day":
+        # 终版（2026-12-03）：完整自然日，次日 00:00 全量批之后生成，数据基本齐。
+        w_start = day_start
+        w_end = day_start + timedelta(days=1) - timedelta(seconds=1)
+        full_day = True
+    else:
+        w_start = day_start - timedelta(hours=4)
+        w_end_cap = day_start + timedelta(hours=20, minutes=30)
+        w_end = min(w_end_cap, now)
+        if w_end < w_start:
+            w_end = w_start
+        full_day = w_end >= w_end_cap - timedelta(seconds=1)
     ws = w_start.strftime("%Y-%m-%d %H:%M:%S")
     we = w_end.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -1345,7 +1425,9 @@ def build_report(conn, day: str, now: datetime | None = None,
     # ---- 补采回补（2026-11-06）：上期晚报生成后才入库的「窗口之前发布」帖 ----
     # 只并入属地帖（避免把历史外地帖算进本期采集量）；这批帖在报告头显式标注，
     # 并进入情感分布/事件/预警/热点榜的全部计算，确保单源突发热点不漏报。
-    late_rows = _late_posts(conn, ws, we)
+    # 终版（window='day'）不做回补：完整自然日的迟到帖在次日全量批后已基本入库，
+    # 再并入「窗口之前发布」的帖会把别的日子算进来。
+    late_rows = [] if window == "day" else _late_posts(conn, ws, we)
     late_ty = [p for p in late_rows if is_shudi_text(p["content"] or "")]
     if late_ty:
         posts = list(posts) + late_ty
@@ -1471,22 +1553,8 @@ def build_report(conn, day: str, now: datetime | None = None,
             if _s in cm_dist:
                 cm_dist[_s] += _n
 
-    _win_label = ("滚动 24.5 小时口径（前一日 20:00 ~ 当日 20:30），与前后各期首尾相接、互不重叠"
-                  if full_day else
-                  f"滚动 24.5 小时口径，本期截至 {we[11:16]}，此后内容归入下一期")
-    lines = [f"# 太原舆情晚报 · {day}", "",
-             f"> 统计窗口：发布时间 **{ws[:16]} ~ {we[:16]}**（{_win_label}）"]
-    if late_ty:
-        lines.append(f"> 补采回补：另有 **{len(late_ty)}** 条帖子发布于本期窗口之前、"
-                     f"上期晚报生成后才采集入库，已并入本期（避免晚报漏报），明细见文末")
-    if excl:
-        lines.append(f"> 注：另有 {excl} 条库内帖子发布时间未知，未计入本报告")
-    lines.append(f"> 热度说明：热度 = 互动（点赞+评论+转发）+ 报道加权（事件帖数-1）×{REPORT_WEIGHT}"
-                 f" + 热榜加权（同城热搜 Top10 +{HOT_BONUS_TOP10}／其余 +{HOT_BONUS_REST}）；"
-                 f"互动多与报道多都计入热度")
-    for _al in _wb_city_alert():
-        lines.append(f"> {_al}")
-    lines.append("")
+    # 报头延后到情感分布之后：数据成熟度/覆盖率需要「已分析条数」，
+    # 而 analyzed 在上面的 dist 计算里才拿到（2026-12-03）。
 
     # ---- 情感分布（概览/负面/热点都要用，先算）----
     dist = {"pos": 0, "neg": 0, "neu": 0}
@@ -1508,6 +1576,31 @@ def build_report(conn, day: str, now: datetime | None = None,
     if not gate_ok:
         print(f"[report] 分析闸触发：属地帖 {len(ty_posts)} 条，已分析 {total_a} 条"
               f"（覆盖率 {cov:.0%} < {ANALYSIS_MIN_COVER:.0%}）→ 负面研判降级为「不可用」")
+
+    # ---- 报头（2026-12-03 四层改造）：标题分流 + 统计窗口 + 数据成熟度/覆盖率 ----
+    if window == "day":
+        _title = f"# 太原舆情日报（终版） · {day}"
+        _win_label = "完整自然日，00:00 ~ 24:00，已由次日全量批回填"
+    else:
+        _title = f"# 太原舆情快报 · {day}（20:30 版）"
+        _win_label = ("滚动 24.5 小时口径（前一日 20:00 ~ 当日 20:30），与前后各期首尾相接、互不重叠"
+                      if full_day else
+                      f"滚动 24.5 小时口径，本期截至 {we[11:16]}，此后内容归入下一期")
+    lines = [_title, "",
+             f"> 统计窗口：发布时间 **{ws[:16]} ~ {we[:16]}**（{_win_label}）",
+             _maturity_text(conn, day, window, len(posts), len(ty_posts), total_a,
+                            cm_sample["judged"], cm_sample["total"], full_day)]
+    if late_ty:
+        lines.append(f"> 补采回补：另有 **{len(late_ty)}** 条帖子发布于本期窗口之前、"
+                     f"上期快报生成后才采集入库，已并入本期（避免漏报），明细见文末")
+    if excl:
+        lines.append(f"> 注：另有 {excl} 条库内帖子发布时间未知，未计入本报告")
+    lines.append(f"> 热度说明：热度 = 互动（点赞+评论+转发）+ 报道加权（事件帖数-1）×{REPORT_WEIGHT}"
+                 f" + 热榜加权（同城热搜 Top10 +{HOT_BONUS_TOP10}／其余 +{HOT_BONUS_REST}）；"
+                 f"互动多与报道多都计入热度")
+    for _al in _wb_city_alert():
+        lines.append(f"> {_al}")
+    lines.append("")
 
     # ---- 同城热搜话题聚合（2026-10-22）：话题 → 属地帖，供「并入热点事件」使用 ----
     # 话题只要有属地帖命中，就以该话题为一条事件进入第二节；榜上话题无属地帖覆盖时
@@ -2218,21 +2311,34 @@ def _llm_insight(conn, posts, analyzed: dict, day: str) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--date", default=date.today().isoformat())
+    ap.add_argument("--date", default=None,
+                    help="报告日期；快报默认今天，终版默认昨天")
+    ap.add_argument("--window", choices=["rolling", "day"], default="rolling",
+                    help="rolling=20:30 快报（滚动 24.5h）；day=次日终版（完整自然日，默认取昨天）")
     ap.add_argument("--no-send", action="store_true")
     ap.add_argument("--no-web", action="store_true",
                     help="不更新 Web 页面数据（web/data/reports.js）")
     args = ap.parse_args()
 
+    day = args.date or ((date.today() - timedelta(days=1)).isoformat()
+                        if args.window == "day" else date.today().isoformat())
+
     conn = get_conn()
     payload: dict = {}
-    md = build_report(conn, args.date,
-                      payload_out=None if args.no_web else payload)
+    md = build_report(conn, day, payload_out=None if args.no_web else payload,
+                      window=args.window)
     REPORT_DIR.mkdir(exist_ok=True)
-    out = REPORT_DIR / f"{args.date}-舆情晚报.md"
+    if args.window == "day":
+        out = REPORT_DIR / f"{day}-舆情日报.md"
+        title = f"太原舆情日报（终版） {day}"
+        kind = "report_final"
+    else:
+        out = REPORT_DIR / f"{day}-舆情快报.md"
+        title = f"太原舆情快报 {day}"
+        kind = "report"
     out.write_text(md, encoding="utf-8")
     print(f"[report] 已生成 {out}")
-    log_run(conn, "report", str(out))
+    log_run(conn, kind, str(out))
 
     # 页面数据：与上面的 markdown 同一次计算，不重复调模型
     if payload:
@@ -2240,14 +2346,14 @@ def main() -> int:
             from export_web import save_day
             store = save_day(payload)
             print(f"[report] 页面数据已更新：web/data/reports.js（{len(store['days'])} 期）")
-            log_run(conn, "web", f"day={args.date} exports={len(store['days'])}")
+            log_run(conn, "web", f"day={day} exports={len(store['days'])}")
         except Exception as exc:  # noqa: BLE001 —— 页面失败不许影响晚报推送
             print(f"[report] 页面数据更新失败（晚报不受影响）: {type(exc).__name__}: {exc}")
 
     if not args.no_send:
         import notify
-        notify.send_report(f"太原舆情晚报 {args.date}", md)
-        log_run(conn, "push", "evening report sent")
+        notify.send_report(title, md)
+        log_run(conn, "push", f"{kind} sent")
     return 0
 
 
