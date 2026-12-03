@@ -79,6 +79,8 @@ WEEKLY_STALE_HOURS = 24.0 * 9
 # 动机：快报只是快照，终版才是留档口径；若渲染链路挂了而没人发现，就又回到
 # 「只有快照、没有权威版」的老问题。26h = 一天 + 一次重跑缓冲。
 FINAL_STALE_HOURS = 26.0
+# 按日缺口检测回溯天数（2026-12-03）：关机导致整晚没跑时，「最近一次」类检项抓不到
+MISSED_DAYS_LOOKBACK = 7
 # 零产出告警的去重窗口（2026-09-16）：这类异常是「长期状态」而非瞬时事件，
 # 3h 窗口一天最多 8 封太吵；12h = 最多早晚各一封，恢复时仍有即时恢复通知。
 FRESH_POST_ALERT_DEDUP_HOURS = 12.0
@@ -391,6 +393,43 @@ def _weekly_state() -> dict:
     return {"last_run": last, "detail": detail, "file": newest_file,
             "age_h": min(ages) if ages else None,
             "age_log_h": age_log, "age_file_h": age_file}
+
+
+def _missed_days_state(lookback: int = MISSED_DAYS_LOOKBACK) -> dict:
+    """按日缺口检测（2026-12-03）：查出最近 N 个完整自然日里，哪几天晚间流水线没跑。
+
+    动机（11-30 实测）：那晚 20:23 机器关机，20:30 的 ai-sentiment-evening 根本没触发
+    → 没有 events 归组、没有晚报、没有推送，run_log 从 20:00 直接跳到次日 08:51。
+    而 `_push_stall_msgs` 只看「最近一次推送距今多久」，关机期间体检自己也不跑，
+    12-01 开机时早已过阈值窗口 → 整晚漏跑从此无声无息，事件台账留下永久空洞
+    （金屋大厦火灾 11-30 的 5 条帖至今未归组即为实例）。
+
+    判据：该日 run_log 有 kind='report'（晚间报告落盘）或 reports/ 下有对应产物文件。
+    只看完整日（昨天及更早），今天尚未到点的不算。
+    """
+    today = datetime.now().date()
+    days = [(today - timedelta(days=i)).isoformat() for i in range(lookback, 0, -1)]
+    have: set[str] = set()
+    try:
+        conn = get_conn()
+        try:
+            for r in conn.execute(
+                    "SELECT DISTINCT substr(ts,1,10) d FROM run_log"
+                    " WHERE kind IN ('report','report_final')"
+                    " AND substr(ts,1,10) >= ?", (days[0],)):
+                if r["d"]:
+                    have.add(str(r["d"]))
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 —— 台账不可用不误报缺口
+        return {"checked": 0, "missing": [], "unknown": True}
+    for d in days:
+        for pat in (f"{d}-舆情快报.md", f"{d}-舆情晚报.md", f"{d}-舆情日报.md"):
+            if (ROOT / "reports" / pat).exists():
+                have.add(d)
+                break
+    missing = [d for d in days if d not in have]
+    return {"checked": len(days), "missing": missing, "unknown": False}
 
 
 def _final_report_state() -> dict:
@@ -958,6 +997,21 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
     wkr = _weekly_state()          # 每周复盘产物（2026-12-03：落盘路径依赖 CWD，停摆 11 周）
     tpr = _tmp_residue_state()     # .tmp 残留（2026-12-03：本机 Python 删不掉，只涨不减）
     frs = _final_report_state()    # 日报终版（2026-12-03 窗口四层改造第二层）
+    mds = _missed_days_state()     # 按日缺口（2026-12-03：11-30 关机，整晚没跑无人知）
+
+    if mds.get("missing"):
+        # 只对最近 2 天告警（2026-12-03）：更早的缺口已成历史、数据也补不回来
+        # （如 11-30 20:23 关机，当晚 20:23~24:00 的帖子没采到），
+        # 反复发邮件没有意义，留在报告行里可见即可。
+        _cut = (datetime.now().date() - timedelta(days=2)).isoformat()
+        _recent = [d for d in mds["missing"] if d >= _cut]
+        if _recent:
+            alerts.append(
+                f"晚间流水线缺跑 {len(_recent)} 天（近 {mds['checked']} 天）："
+                f"{'、'.join(_recent)}——这些天没有 events 归组 / 报告 / 推送记录，"
+                f"事件台账（events/event_posts/event_days）与当日报告会永久留空洞；"
+                f"先查这些天的开机/关机时间（Get-WinEvent System 6005/6006），"
+                f"再补跑 events.py --window-start '<日> 00:00:00' --window-end '<次日> 00:00:00'")
 
     if frs["age_h"] is None:
         alerts.append("日报终版从未产出（reports/*-舆情日报.md 不存在、run_log 无 report_final）："
@@ -1176,7 +1230,7 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
             "trendradar": tr, "fresh_posts": fp, "analysis": asg, "events": evs,
             "channels": chh, "comment_sample": cms, "tabs": tabs, "zero_yield": zy,
             "site": site, "weekly": wkr, "tmp_residue": tpr, "xhs_keepalive": kas,
-            "final_report": frs}
+            "final_report": frs, "missed_days": mds}
     if not send:
         return info, alerts, None
 
@@ -1248,6 +1302,14 @@ def _render(info: dict, alerts: list[str]) -> str:
     # 临时目录残留（2026-12-03）：删不掉，只能看体积；主要为让「只涨不跌」可见
     _t = info.get("tmp_residue") or {}
     _t_over = (_t.get("mb", 0) >= TMP_RESIDUE_MB or _t.get("files", 0) >= TMP_RESIDUE_FILES)
+    # 按日缺口（2026-12-03）：关机漏跑这类「整晚没有记录」的情况
+    _md = info.get("missed_days") or {}
+    if _md.get("unknown"):
+        mis_txt = "[无法判定]（run_log 不可读）"
+    elif _md.get("missing"):
+        mis_txt = f"缺 {len(_md['missing'])} 天：{'、'.join(_md['missing'])}，[缺跑]"
+    else:
+        mis_txt = f"近 {_md.get('checked', 0)} 天无缺口，[正常]"
     tmp_txt = (f"- 临时目录: .tmp {_t.get('files', 0)} 个 / {_t.get('mb', 0):.1f} MB"
                + ("，[超阈值]" if _t_over else "（本机 Python 删不掉，到阈值才告警）"))
     _k = info.get("xhs_keepalive") or {}
@@ -1277,6 +1339,7 @@ def _render(info: dict, alerts: list[str]) -> str:
          f"- 官媒直采: {site_txt}",
          f"- 每周复盘: {wk_txt}",
          f"- 日报终版: {fin_txt}",
+         f"- 晚间缺口: {mis_txt}",
          tmp_txt,
          f"- xhs 保活: {kas_txt}",
          f"- 新帖新鲜度: " + ("[无数据]" if fp.get("age_h") is None else
@@ -1373,7 +1436,9 @@ def main() -> int:
             else:
                 print(f"[health] 异常均在去重窗口内（常规 {ALERT_DEDUP_HOURS:g}h / "
                       f"xhs 会话 {XHS_ALERT_DEDUP_HOURS:g}h），本轮不发信")
-    return 1
+        return 1
+    # 无异常分支（2026-12-03 修）：原代码 `return 1` 写在 print(md) 之前，
+    # 健康时反而静默退出 1 —— 计划任务看到的是失败，日志里一个字都没有。
     if not args.quiet:
         print(md)
     return 0
