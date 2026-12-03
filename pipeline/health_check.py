@@ -78,6 +78,11 @@ WEEKLY_STALE_HOURS = 24.0 * 9
 # 零产出告警的去重窗口（2026-09-16）：这类异常是「长期状态」而非瞬时事件，
 # 3h 窗口一天最多 8 封太吵；12h = 最多早晚各一封，恢复时仍有即时恢复通知。
 FRESH_POST_ALERT_DEDUP_HOURS = 12.0
+# 临时目录残留阈值（2026-12-03 新增）：本机 Python 进程删除静默失效（unlink/os.remove
+# 不报错但文件仍在，PowerShell 的 Remove-Item 正常），.tmp 里的 pyc/临时脚本/截图
+# 会永久堆积。删不掉就只能告警让人或 PowerShell 清，故设体积与数量双阈值。
+TMP_RESIDUE_MB = 800.0
+TMP_RESIDUE_FILES = 5000
 # 分析断供阈值（2026-10-27 新增）：近 N 小时新增 analyses 为 0 且队列里有货 → 告警。
 # 动机：10-24~10-26 分析链 100% 404（llm.py 写死模型名 + _record_failure 崩溃），
 # analyses 三天为 0、analyze_failures 也是 0，而旧检项全部沉默——
@@ -578,6 +583,56 @@ def _word_sources_drift() -> list[str]:
             for rel in drift]
 
 
+def _xhs_keepalive_state() -> dict:
+    """读 logs/xhs_alert.txt 的登录态状态（xhs_keepalive.py 维护）。
+
+    2026-12-03：本机 Python 进程删除静默失效（unlink/os.remove 不报错但文件仍在，
+    PowerShell 的 Remove-Item 正常），恢复后「删除告警文件」一直是空操作——失效时写的
+    「需扫码」会留在原处，扫码恢复了也照样被读到。故保活脚本改成**覆盖写状态词**：
+    `ok <时间> <说明>` / `alert <时间> <说明>`。这里按首词判读，兼容旧的无首词文案。
+    """
+    p = ROOT / "logs" / "xhs_alert.txt"
+    out = {"state": None, "ts": None, "msg": "", "age_h": None}
+    if not p.exists():
+        return out
+    try:
+        txt = p.read_text(encoding="utf-8", errors="replace").strip()
+        out["age_h"] = round((datetime.now()
+                              - datetime.fromtimestamp(p.stat().st_mtime)).total_seconds() / 3600, 1)
+    except Exception:  # noqa: BLE001 —— 告警自身绝不打断体检
+        return out
+    first = txt.split(" ", 1)[0] if txt else ""
+    if first in ("ok", "alert"):
+        rest = txt[len(first):].strip()
+        out.update(state=first, ts=rest[:19] or None, msg=rest[19:].strip()[:120])
+        return out
+    # 旧格式（无状态词）：含「需扫码」按告警处理，否则忽略
+    out.update(state=("alert" if "需扫码" in txt else None), ts=None, msg=txt[:120])
+    return out
+
+
+def _tmp_residue_state() -> dict:
+    """.tmp 残留体积/数量（2026-12-03）：本机 Python 删不掉，只能靠告警清。"""
+    out = {"mb": 0.0, "files": 0}
+    d = ROOT / ".tmp"
+    if not d.exists():
+        return out
+    total = 0
+    n = 0
+    try:
+        for f in d.rglob("*"):
+            try:
+                if f.is_file():
+                    total += f.stat().st_size
+                    n += 1
+            except OSError:
+                continue
+    except OSError:
+        pass
+    out.update(mb=round(total / 1048576, 1), files=n)
+    return out
+
+
 def _xhs_login_expired() -> bool:
     if not platform_switch.is_enabled("xhs"):
         return False  # 已停采（config/platforms.yaml）：不再要求登录态
@@ -586,7 +641,19 @@ def _xhs_login_expired() -> bool:
         return False
     # 只看近 48h 内新增的日志段（文件跨多次运行追加）
     tail = p.read_text(encoding="utf-8", errors="replace")[-200_000:]
-    return ("登录已过期" in tail) or ("DataFetchError: 登录已过期" in tail)
+    if not (("登录已过期" in tail) or ("DataFetchError: 登录已过期" in tail)):
+        return False
+    # 日志里「登录已过期」会留在尾部很久（200K 窗口），扫码恢复后仍被判过期 → 误报。
+    # 保活任务在恢复后写入 ok 状态：若 ok 比采集日志更新，说明会话在最近一次失败之后
+    # 已被验证有效，本轮不必再报（新失败会先把日志刷新，mtime 反过来）。
+    kas = _xhs_keepalive_state()
+    if kas.get("state") == "ok":
+        try:
+            if (ROOT / "logs" / "xhs_alert.txt").stat().st_mtime >= p.stat().st_mtime:
+                return False
+        except OSError:
+            pass
+    return True
 
 
 def _xhs_profile_age_h() -> float | None:
@@ -844,6 +911,15 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
     cms = _comment_sample_state()  # 评论抽样（2026-10-27 P2-2：覆盖长期 3% 且停摆无人知）
     site = _site_collect_state()   # 官媒直采（2026-12-03：任务从未注册，停摆 27 天无人知）
     wkr = _weekly_state()          # 每周复盘产物（2026-12-03：落盘路径依赖 CWD，停摆 11 周）
+    tpr = _tmp_residue_state()     # .tmp 残留（2026-12-03：本机 Python 删不掉，只涨不减）
+
+    if tpr["mb"] >= TMP_RESIDUE_MB or tpr["files"] >= TMP_RESIDUE_FILES:
+        alerts.append(
+            f"临时目录残留 {tpr['files']} 个 / {tpr['mb']:.0f} MB"
+            f"（阈值 {TMP_RESIDUE_FILES} 个或 {TMP_RESIDUE_MB:.0f} MB）：本机 Python 进程删除"
+            f"静默失效（unlink/os.remove 不报错但文件仍在），.tmp 只会涨不会自己清；"
+            f"用 PowerShell 清（Remove-Item 正常）："
+            f"Remove-Item .tmp\\* -Recurse -Force -ErrorAction SilentlyContinue")
 
     if s["backlog"] > BACKLOG_ALERT:
         alerts.append(f"分析积压 {s['backlog']} 帖（阈值 {BACKLOG_ALERT}），覆盖不足，报告情感口径失真")
@@ -969,6 +1045,13 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
     if _xhs_login_expired():
         alerts.append("xhs 登录已过期（会话寿命 ~24-25h）：**双击桌面「小红书扫码登录」**"
                       "（或 小红书扫码登录.cmd）会弹出扫码页，扫完自动写回 cookie + 清冷却 + 校验")
+    # 保活任务判活结果（2026-12-03）：xhs_alert.txt 首词 alert = 每 3h 的保活任务
+    # 亲眼看到未登录。它比「爬取日志里翻关键字」更权威（日志是历史残留）。
+    kas = _xhs_keepalive_state() if platform_switch.is_enabled("xhs") else {"state": None}
+    if kas.get("state") == "alert":
+        _kts = str(kas.get("ts") or "")[:16]
+        alerts.append(f"xhs 会话未登录（保活任务 {_kts} 判活失败，{kas.get('age_h')}h 前写入）："
+                      f"**双击桌面「小红书扫码登录」**扫码续期；恢复后保活会自动写回 ok 状态")
     # 2026-08-31 方案 B：CDP 模式下登录态在真实 Chrome 里，旧 profile 目录（xhs_user_data_dir）
     # 不再更新 → 按 mtime 判会话过期的告警会误报，故 CDP 存活时抑制该检项
     # （真实会话是否失效由 CDP 存活 + 爬取日志的 登录已过期 兜底）。
@@ -1037,7 +1120,7 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
     info = {"db": s, "lock": lock, "vllm": vllm, "crawl_logs": fresh, "cdp": cdp,
             "trendradar": tr, "fresh_posts": fp, "analysis": asg, "events": evs,
             "channels": chh, "comment_sample": cms, "tabs": tabs, "zero_yield": zy,
-            "site": site, "weekly": wkr}
+            "site": site, "weekly": wkr, "tmp_residue": tpr, "xhs_keepalive": kas}
     if not send:
         return info, alerts, None
 
@@ -1099,6 +1182,17 @@ def _render(info: dict, alerts: list[str]) -> str:
                     or (wkr.get("file") or ""))
         wk_txt = (f"{_wk_when}（{wkr['age_h'] / 24:.1f} 天前"
                   + ("，[停摆]" if wkr["age_h"] > WEEKLY_STALE_HOURS else "，[在线]") + "）")
+    # 临时目录残留（2026-12-03）：删不掉，只能看体积；主要为让「只涨不跌」可见
+    _t = info.get("tmp_residue") or {}
+    _t_over = (_t.get("mb", 0) >= TMP_RESIDUE_MB or _t.get("files", 0) >= TMP_RESIDUE_FILES)
+    tmp_txt = (f"- 临时目录: .tmp {_t.get('files', 0)} 个 / {_t.get('mb', 0):.1f} MB"
+               + ("，[超阈值]" if _t_over else "（本机 Python 删不掉，到阈值才告警）"))
+    _k = info.get("xhs_keepalive") or {}
+    if _k.get("state") is None:
+        kas_txt = "[无状态] logs/xhs_alert.txt 缺失或旧格式（计划任务 ai-sentiment-xhs-keepalive 未跑过）"
+    else:
+        kas_txt = (f"状态={_k['state']} {str(_k.get('ts') or '')[:16]}"
+                   + ("，[需扫码]" if _k["state"] == "alert" else "，[正常]"))
     # 风控熔断近况（B.1）：有 trip 就展示，即便已在去重窗口内不再重复发信
     try:
         import risk_control as _rc
@@ -1119,6 +1213,8 @@ def _render(info: dict, alerts: list[str]) -> str:
          f"- TrendRadar: {tr_txt}",
          f"- 官媒直采: {site_txt}",
          f"- 每周复盘: {wk_txt}",
+         tmp_txt,
+         f"- xhs 保活: {kas_txt}",
          f"- 新帖新鲜度: " + ("[无数据]" if fp.get("age_h") is None else
                               f"最新 {str(fp.get('newest'))[:16]}（{fp['age_h']}h 前"
                               + ("，[零产出]" if fp["age_h"] > FRESH_POST_STALE_HOURS

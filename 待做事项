@@ -1,3 +1,18 @@
+> **【2026-12-03 15:10 · 已落地】P2：「删不掉」兜底——xhs 告警文件状态化 + .tmp 残留告警**
+> **背景（更正 14:35 那条的措辞）**：不是「这台机器删文件失效」，而是**Python 进程删不掉**
+> （`os.remove`/`Path.unlink` 静默成功但文件仍在）；**PowerShell 的 `Remove-Item` 正常**，
+> Python 的 `os.replace`（改名覆盖）与 `open('w')`（截断）也都正常。
+> **修**：
+> ① `scripts/xhs_keepalive.py`：`ALERT_FILE.unlink()` 改为**覆盖写状态词** `ok <时间> <说明>` /
+>    `alert <时间> <说明>`——原来的「恢复后删除」一直是空操作，旧告警会永远留着；
+> ② `pipeline/health_check.py`：新增 `_xhs_keepalive_state()`（按首词判读，兼容旧无首词文案）与
+>    「xhs 保活」检项行；新增 `_tmp_residue_state()` 与 `.tmp` 残留告警（800MB 或 5000 个文件）；
+> ③ `_xhs_login_expired()` 加抑制：状态 ok 且比 `xhs_crawl.log` 新 → 不再按日志尾部残留的
+>    「登录已过期」误报（200K 窗口里旧字样会留很久）。
+> **验证**：实跑保活 → `ok 2026-12-03 15:09:53 nick=小红薯63BFD384`；体检显示「xhs 保活: 状态=ok [正常]」，
+> 重复的「登录已过期」告警消失；手工写 alert / 恢复两态切换正常。当前 `.tmp` 482 个 / 23.1 MB（未超阈值）。
+> **未动**：日志轮转本身（ps1 的 `Move-Item`）实测正常，保持原样。
+
 > **【2026-12-03 14:35 · ✅ 已落地】P1：分析锁僵尸 → backlog 静默饿死；根因是这台机器**删文件静默失败**
 > **现场**：10:59:39 起跑的 `analyze --mode backlog`（pid=67388）结束后，`logs\.analyze.lock` 没消失，
 > 14:00 的 backlog 计划任务与手工补跑全被「已有积压消化在运行」`exit 3` 挡掉；锁只有 6h TTL，

@@ -37,6 +37,19 @@ SYNC_PY = ROOT / "scripts" / "xhs_cookie_from_cdp.py"
 ALERT_FILE = ROOT / "logs" / "xhs_alert.txt"
 
 
+def _write_state(state: str, msg: str) -> None:
+    """写登录态状态文件（首词 ok / alert，供 health_check 判读）。
+
+    为什么不是「恢复后删除文件」（2026-12-03）：本机 Python 进程的删除是**静默失效**的
+    ——`Path.unlink()` / `os.remove()` 不报错但文件仍在（PowerShell 的 Remove-Item 正常）。
+    因此旧的 `ALERT_FILE.unlink(missing_ok=True)` 一直是空操作：扫码恢复后告警文件留在原处，
+    下一轮体检照样读到「需扫码」。改成「覆盖写状态」——写文件在本机是正常的。
+    """
+    ALERT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ALERT_FILE.write_text(f"{state} {ts} {msg}\n", encoding="utf-8")
+
+
 def _port() -> int:
     try:
         import yaml
@@ -135,7 +148,7 @@ def main() -> int:
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     if li is True:
-        ALERT_FILE.unlink(missing_ok=True)
+        _write_state("ok", f"nick={st.get('nick') or '-'}")
         # 登录态有效 → 清掉该平台的风控冷却/熔断闩，否则扫码恢复了也要白等到冷却结束
         cleared = _clear_cooldown()
         # 同步 cookie：CDP 里 web_session 会被平台周期轮换，文件版不能落后太多
@@ -156,17 +169,16 @@ def main() -> int:
         return 0
 
     if li is False:
-        msg = f"{now} 小红书会话已失效，需扫码登录（scripts\\xhs_login.py 或桌面「小红书扫码登录」）"
-        ALERT_FILE.parent.mkdir(parents=True, exist_ok=True)
-        ALERT_FILE.write_text(msg + "\n", encoding="utf-8")
+        msg = "小红书会话已失效，需扫码登录（scripts\\xhs_login.py 或桌面「小红书扫码登录」）"
+        _write_state("alert", msg)
         # 连续未登录不重复刷台账：上一次已是失败且同一天就只更新告警文件
         last = _last_logged_state()
         if last.startswith("fail") and last[5:15] == now[:10]:
             if not args.quiet:
                 print(f"[xhs-keepalive] 仍未登录（今日已记过）")
             return 0
-        _log(f"fail {msg}")
-        print(f"[xhs-keepalive] {msg}")
+        _log(f"fail {now} {msg}")
+        print(f"[xhs-keepalive] {now} {msg}")
         return 0
 
     _log(f"unknown error={st.get('error')}")
