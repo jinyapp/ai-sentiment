@@ -376,7 +376,7 @@ def reduce_events(evs: list[dict], posts_by_id: dict) -> list[dict]:
         return evs
 
 
-LEFTOVER_MAX = 160  # 散帖兜底归组的输入上限（控 prompt 规模）
+LEFTOVER_MAX = 160  # 实测 2026-12-03：提到 300 仅多收 2 帖（散帖池本来只有 18 条），无收益  # 散帖兜底归组的输入上限（控 prompt 规模）
 # 显著词抽取与 report.py 同口径：剥城市/区划词、火灾家族词归一，避免「都是太原xx」误配
 _LEFTOVER_STOP = {"太原", "山西", "迎泽区", "迎泽", "小店区", "小店", "杏花岭",
                   "尖草坪", "万柏林", "晋源", "清徐", "阳曲", "娄烦", "古交"}
@@ -576,7 +576,15 @@ def main() -> int:
         from event_lifecycle import attach_day
         lc = get_conn()
         try:
-            attach_day(lc, run_day, merged, posts_by_id)
+            # replace_ids：本批加载到、且发布日就是 run_day 的帖，归属按本次结果
+            # 整体重挂（2026-12-03 幂等改造）。只在「整日窗口」启用——晚间窗口
+            # （前一日 20:00 起）只覆盖前一天的一小段，按它重挂会把上一期日报
+            # 的成员误删。不传就退化成只增不减的旧行为。
+            _full_day = (window_start or "").endswith("00:00:00") and \
+                        (window_end or "").endswith("00:00:00")
+            _rep = [p["id"] for p in posts
+                    if _full_day and (p.get("published_at") or "")[:10] == run_day] or None
+            attach_day(lc, run_day, merged, posts_by_id, replace_ids=_rep)
         finally:
             lc.close()
         n_new = sum(1 for e in merged if e.get("is_new"))

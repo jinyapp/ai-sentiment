@@ -2022,6 +2022,12 @@ def build_report(conn, day: str, now: datetime | None = None,
                     f"| {_esc(v['name'])} | {v['first_day']} | {v['day_index']} 天 "
                     f"| {v['cum_posts']} | {v['cum_heat']} "
                     f"| {v['last_active'][5:]}（{gap} 天前） | {recent_txt} | {link} |")
+            # 口径注（2026-12-03）：读者会把「累计帖数」当全网讨论量。实测 12-01 当日
+            # 属地 531 帖，归进事件的只有 95 帖（17.9%）——事件是多帖聚合，单条散帖
+            # 不成事件。不写清，覆盖率低会被当成漏采。
+            lines.append("")
+            lines.append("> 「累计帖数」= 归入该事件的多帖聚合量，不是全网讨论量；"
+                         "单条零散帖不成事件，不计入。")
             lines.append("")
         # 同城热搜独立板块已移除（2026-11-16 用户拍板）：榜单对照表与「榜上热议 /
         # 未转采集 / 域外流量池」脚注不再输出。热搜话题仍照常并入热点事件、

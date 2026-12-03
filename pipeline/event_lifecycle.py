@@ -255,6 +255,14 @@ def _recompute(conn: sqlite3.Connection, eid: int, run_day: str,
              FROM event_posts ep JOIN posts p ON p.id = ep.post_id
             WHERE ep.event_id = ?""", (eid,)).fetchall()
     if not rows:
+        # 归属被摘空的孤儿事件（2026-12-03 单一归属改造后可能出现）：不能留着旧
+        # 数字继续被报告引用，置零并关停；event_days 快照一并清掉，否则回溯仍能读到。
+        conn.execute(
+            """UPDATE events SET posts_total=0, heat_total=0, heat_peak=0,
+                      status='closed', updated_at=? WHERE id=?""",
+            (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), eid))
+        conn.execute("DELETE FROM event_days WHERE event_id=?", (eid,))
+        conn.commit()
         return
     by_day: dict[str, dict] = {}
     for r in rows:
@@ -312,6 +320,9 @@ def _recompute(conn: sqlite3.Connection, eid: int, run_day: str,
     # 逐日快照：回溯生成历史报告时按 day 取 as-of，不能只看 events 的「当前」状态。
     # 有成员帖的那一天，该事件当天必然是 active（当天确实有新内容进来）；
     # 「无新帖的冷却日」不落行，由 as_of() 用 last_active 与 COOL_DAYS 推算 gap。
+    # 先清后建（2026-12-03）：成员被摘走后旧的累积快照必须一起消失，否则回溯
+    # 到那天仍读到「累计 220」这种已经不成立的数。
+    conn.execute("DELETE FROM event_days WHERE event_id=?", (eid,))
     cum_p = cum_h = 0
     for d in days:
         cum_p += by_day[d]["n"]
@@ -397,7 +408,8 @@ def premerge_batch(events: list[dict]) -> list[dict]:
 
 
 def attach_day(conn: sqlite3.Connection, day: str, events: list[dict],
-               posts_by_id: dict, use_llm: bool = True) -> list[dict]:
+               posts_by_id: dict, use_llm: bool = True,
+               replace_ids: list[str] | None = None) -> list[dict]:
     """把某日 LLM 归组结果归属到事件台账（就地给每个事件补生命周期字段）。
 
     events: [{name, post_ids, sentiment, risk, summary, suggestion, ...}]
@@ -436,23 +448,75 @@ def attach_day(conn: sqlite3.Connection, day: str, events: list[dict],
 
     touched: set[int] = set()
     eid_of: dict[int, int] = {}        # events 下标 → eid（含新建），供末尾回填生命周期
+
+    # 单一归属（2026-12-03）：一帖只能属于一个事件。此前 event_posts 主键是
+    # (event_id, post_id)，没有任何约束保证互斥——同一天换个 --limit 重跑一次，
+    # 同一帖就会被并进第二个事件，累计帖数与热度双计（实测全库 30 帖双挂，
+    # 12-01 一天 18 帖）。这里两条规则：
+    #   ① 同批内抢同一帖，归给成员更多（更具体）的那个事件；
+    #   ② 落库前把该帖从其它事件的旧归属里摘掉，并把这些事件标记待重算。
+    claim: dict[str, int] = {}
     for i, ev in enumerate(events):
-        members = _member_rows(conn, [str(p) for p in ev.get("post_ids", [])])
+        for pid in ev.get("post_ids") or []:
+            j = claim.get(str(pid))
+            if j is None or len(events[i].get("post_ids") or []) > len(events[j].get("post_ids") or []):
+                claim[str(pid)] = i
+
+    victims: set[int] = set()
+
+    # 当日重算即替换（2026-12-03）：本批加载到的、发布日等于 run_day 的帖，
+    # 先整体摘掉旧归属再按本次分组重挂。没有这一步，「换个 --limit 重跑」和
+    # 「LLM 分组波动把某帖丢掉」都会让旧归属永久留存——重跑次数越多累计越高
+    # （实测 12-02 同参数连跑两次：事件 500→501、成员 +12）。跨日的旧归属不动，
+    # 因为晚间窗口只覆盖了前一天的一半，清掉会把上一期日报的成员误删。
+    if replace_ids:
+        ids = [str(x) for x in replace_ids if x]
+        for k in range(0, len(ids), 500):
+            part = ids[k:k + 500]
+            qm = ",".join("?" * len(part))
+            for row in conn.execute(
+                    f"""SELECT DISTINCT event_id FROM event_posts
+                         WHERE post_id IN ({qm}) AND day=?""", (*part, day)).fetchall():
+                victims.add(int(row["event_id"]))
+            conn.execute(f"DELETE FROM event_posts WHERE post_id IN ({qm}) AND day=?",
+                         (*part, day))
+        conn.commit()
+
+    for i, ev in enumerate(events):
+        members = [r for r in _member_rows(conn, [str(p) for p in ev.get("post_ids") or []])
+                   if claim.get(str(r["id"])) == i]
         if not members:
             continue
         eid = assigned.get(i)
-        if eid:
-            for r in members:
-                conn.execute(
-                    "INSERT OR IGNORE INTO event_posts(event_id, post_id, day) VALUES (?,?,?)",
-                    (eid, r["id"], _day_of(r["published_at"], day)))
-            conn.commit()
-        else:
+        if not eid:
             eid = _insert_event(conn, day, ev, members)
             assigned[i] = eid
-        _recompute(conn, eid, day, ev)
+        for r in members:
+            for row in conn.execute(
+                    "SELECT event_id FROM event_posts WHERE post_id=? AND event_id<>?",
+                    (r["id"], eid)).fetchall():
+                victims.add(int(row["event_id"]))
+            conn.execute("DELETE FROM event_posts WHERE post_id=? AND event_id<>?",
+                         (r["id"], eid))
+            # 同日重算即替换（2026-12-03）：同一帖同一天只认「这一次」的归属，
+            # 换 --limit 重跑、或 LLM 分组波动把某帖从组里丢掉时，旧归属必须消失，
+            # 否则重跑次数越多累计帖数越高（实测 12-02 连跑两次 +12 帖）。
+            pday = _day_of(r["published_at"], day)
+            conn.execute("DELETE FROM event_posts WHERE post_id=? AND day=? AND event_id<>?",
+                         (r["id"], pday, eid))
+            conn.execute(
+                "INSERT OR IGNORE INTO event_posts(event_id, post_id, day) VALUES (?,?,?)",
+                (eid, r["id"], pday))
+        conn.commit()
         eid_of[i] = eid
         touched.add(eid)
+
+    # 归属确定后再统一定稿（摘走成员的事件也要重算，否则旧累计数继续被报告引用）
+    for i, ev in enumerate(events):
+        if i in eid_of:
+            _recompute(conn, eid_of[i], day, ev)
+    for vid in sorted(victims - touched):
+        _recompute(conn, vid, day)
 
     # 回填生命周期字段（同一事件可能被多个本期事件命中，按 eid 去重读库）
     meta = {r["id"]: dict(r) for r in conn.execute(
@@ -740,6 +804,53 @@ def tracking(conn: sqlite3.Connection, day: str, lookback: int = 7,
 
 # --------------------------------------------------------------------------- CLI
 
+def dedupe(conn: sqlite3.Connection, dry_run: bool = False) -> int:
+    """清理历史双挂归属：同一帖挂在多个事件下时，只保留「归属更晚、更贴题」的一条。
+
+    判定顺序（2026-12-03 引入单一归属时补的历史数据清理）：
+      ① 该帖 published_at 所在日与 event_posts.day 一致者优先（day 是归属日；
+         跨日双挂多半是窗口边界把同一帖又挂进了前一天的事件）；
+      ② 一致时保留所属事件 posts_total 更大者（大事件通常是主题事件，
+         小事件往往是边界误并）；
+      ③ 仍并列保留 event_id 小者（先出现的身份）。
+    删除后调用 rebuild 重算受影响事件。
+    """
+    rows = conn.execute(
+        """SELECT post_id, GROUP_CONCAT(event_id) eids FROM event_posts
+            GROUP BY post_id HAVING COUNT(*) > 1""").fetchall()
+    if not rows:
+        print("[lifecycle] 归属自检：无双挂")
+        return 0
+    fixed = 0
+    for r in rows:
+        pid = r["post_id"]
+        cand = [int(x) for x in str(r["eids"]).split(",")]
+        p = conn.execute("SELECT published_at FROM posts WHERE id=?", (pid,)).fetchone()
+        pday = str(p["published_at"] or "")[:10] if p else ""
+        info = []
+        for eid in cand:
+            ep = conn.execute("SELECT day FROM event_posts WHERE event_id=? AND post_id=?",
+                              (eid, pid)).fetchone()
+            tot = conn.execute("SELECT posts_total FROM events WHERE id=?", (eid,)).fetchone()
+            info.append({"eid": eid, "day": str(ep["day"] or "") if ep else "",
+                         "tot": int(tot["posts_total"] or 0) if tot else 0})
+        info.sort(key=lambda x: (x["day"] == pday, x["tot"]), reverse=True)
+        keep = info[0]["eid"]
+        for it in info[1:]:
+            if dry_run:
+                print(f"  [dry] {pid}: 摘 {it['eid']}(tot {it['tot']}) → 留 {keep}")
+            else:
+                conn.execute("DELETE FROM event_posts WHERE event_id=? AND post_id=?",
+                             (it["eid"], pid))
+        fixed += 1
+    if dry_run:
+        print(f"[lifecycle] 归属自检（dry-run）：{fixed} 帖双挂")
+        return fixed
+    conn.commit()
+    print(f"[lifecycle] 归属自检：修掉 {fixed} 帖双挂")
+    return fixed
+
+
 def rebuild(conn: sqlite3.Connection) -> None:
     """从 event_posts 全量重算聚合与状态（改了 COOL_DAYS 或修了归属后运行）。"""
     eids = [int(r["event_id"]) for r in conn.execute(
@@ -747,7 +858,17 @@ def rebuild(conn: sqlite3.Connection) -> None:
     today = datetime.now().strftime("%Y-%m-%d")
     for eid in eids:
         _recompute(conn, eid, today)
-    print(f"[lifecycle] 重算 {len(eids)} 个事件")
+    # 空事件清理（2026-12-03）：归属重挂会把某些事件的成员摘空，留下 posts_total=0
+    # 的壳。它们不进任何报告（报告按成员帖取数），但会让「事件总数」随重跑次数上涨。
+    orphans = [int(r["id"]) for r in conn.execute(
+        """SELECT id FROM events WHERE COALESCE(posts_total,0)=0
+             AND id NOT IN (SELECT DISTINCT event_id FROM event_posts)
+             AND id NOT IN (SELECT DISTINCT event_id FROM event_days)""")]
+    for eid in orphans:
+        conn.execute("DELETE FROM events WHERE id=?", (eid,))
+    conn.commit()
+    print(f"[lifecycle] 重算 {len(eids)} 个事件"
+          + (f"，清理空事件 {len(orphans)} 个 {orphans}" if orphans else ""))
 
 
 def main() -> int:
@@ -760,6 +881,8 @@ def main() -> int:
                     help="对账：把应属同一件事却各占一行的历史事件合并（LLM 判定）")
     ap.add_argument("--merge", default=None, metavar="KEEP:DROP",
                     help="人工合并两个事件，保留先出现者的身份：--merge 21:2")
+    ap.add_argument("--dedupe", action="store_true",
+                    help="清理同一帖挂在多个事件下的历史双挂归属，然后重算")
     args = ap.parse_args()
 
     from db import get_conn
@@ -771,6 +894,9 @@ def main() -> int:
         refresh_all_status(conn, datetime.now().strftime("%Y-%m-%d"))
     if args.reconcile:
         reconcile(conn, args.reconcile)
+    if args.dedupe:
+        dedupe(conn)
+        rebuild(conn)
     if args.rebuild:
         rebuild(conn)
     if args.show:
