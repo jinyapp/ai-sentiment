@@ -539,6 +539,10 @@ def attach_day(conn: sqlite3.Connection, day: str, events: list[dict],
         ev["stable_name"] = m["name"]
     # 未被本期触碰的事件也要按本期日期刷新 status（否则 10-24 的事件到 10-27 仍标 active）
     refresh_all_status(conn, day)
+    # 被摘空的旧事件就地清掉，不等下一次 --rebuild（否则事件总数会随重跑上涨）
+    gone = _drop_orphans(conn)
+    if gone:
+        print(f"[lifecycle] 清理空事件 {len(gone)} 个 {gone}")
     return events
 
 
@@ -804,6 +808,23 @@ def tracking(conn: sqlite3.Connection, day: str, lookback: int = 7,
 
 # --------------------------------------------------------------------------- CLI
 
+def _drop_orphans(conn: sqlite3.Connection) -> list[int]:
+    """删除成员被摘空的壳事件（posts_total=0 且无 event_days）。
+
+    2026-12-03 单一归属改造后，重挂归属会把旧事件的成员全部摘走，留下一条
+    「累计 0 帖」的记录。它不进报告，但会让事件总数随重跑次数上涨——正是
+    「只增不减」投诉的另一种形态。attach_day 末尾与 rebuild 都要调。
+    """
+    orphans = [int(r["id"]) for r in conn.execute(
+        """SELECT id FROM events WHERE COALESCE(posts_total,0)=0
+             AND id NOT IN (SELECT DISTINCT event_id FROM event_posts)
+             AND id NOT IN (SELECT DISTINCT event_id FROM event_days)""")]
+    for eid in orphans:
+        conn.execute("DELETE FROM events WHERE id=?", (eid,))
+    conn.commit()
+    return orphans
+
+
 def dedupe(conn: sqlite3.Connection, dry_run: bool = False) -> int:
     """清理历史双挂归属：同一帖挂在多个事件下时，只保留「归属更晚、更贴题」的一条。
 
@@ -860,13 +881,7 @@ def rebuild(conn: sqlite3.Connection) -> None:
         _recompute(conn, eid, today)
     # 空事件清理（2026-12-03）：归属重挂会把某些事件的成员摘空，留下 posts_total=0
     # 的壳。它们不进任何报告（报告按成员帖取数），但会让「事件总数」随重跑次数上涨。
-    orphans = [int(r["id"]) for r in conn.execute(
-        """SELECT id FROM events WHERE COALESCE(posts_total,0)=0
-             AND id NOT IN (SELECT DISTINCT event_id FROM event_posts)
-             AND id NOT IN (SELECT DISTINCT event_id FROM event_days)""")]
-    for eid in orphans:
-        conn.execute("DELETE FROM events WHERE id=?", (eid,))
-    conn.commit()
+    orphans = _drop_orphans(conn)
     print(f"[lifecycle] 重算 {len(eids)} 个事件"
           + (f"，清理空事件 {len(orphans)} 个 {orphans}" if orphans else ""))
 
