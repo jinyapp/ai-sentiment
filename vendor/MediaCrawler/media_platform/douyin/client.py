@@ -375,8 +375,14 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
                     comment_id = comment.get("cid")
                     sub_comments_has_more = 1
                     sub_comments_cursor = 0
+                    sub_pages = 0
 
                     while sub_comments_has_more:
+                        # ai-sentiment 2026-12-04：单楼封顶，防爆款帖某条主楼上千回复
+                        # 把整批请求量拖爆（默认 3 页 ≈ 60 条，MC_MAX_SUB_COMMENT_PAGES 可调）
+                        if sub_pages >= config.CRAWLER_MAX_SUB_COMMENT_PAGES:
+                            break
+                        sub_pages += 1
                         sub_comments_res = await self.get_sub_comments(aweme_id, comment_id, sub_comments_cursor)
                         sub_comments_has_more = sub_comments_res.get("has_more", 0)
                         sub_comments_cursor = sub_comments_res.get("cursor", 0)

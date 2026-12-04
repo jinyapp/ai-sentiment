@@ -49,7 +49,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import risk_control as rc_ctl  # noqa: E402
 from db import get_conn, log_run, now_iso  # noqa: E402
-from collect_social import crawl_by_ids  # noqa: E402
+from collect_social import crawl_by_ids, ingest_platform  # noqa: E402
 
 # detail 通道的评论页码大小（估算请求量用；实际由平台接口决定）
 PAGE_SIZE = {"dy": 20, "wb": 20, "xhs": 10, "tt": 20}
@@ -265,8 +265,22 @@ def run(conn, day: str, tiers: list[str] | None = None,
     if not cfg.get("enabled", True):
         print("[tiers] comments.tiers.enabled=false，跳过分层采集")
         return {}
+    # 夜间闸（2026-12-04）：全量档单帖上百页连续翻页，白天跑必吃 216。
+    # 12-04 09:00 实测：40 分钟触发 dy 账号级风控，detail 停跑到次日 00:00。
+    h0, h1 = (cfg.get("full") or {}).get("only_hours") or [0, 6]
+    hour = datetime.now().hour
+    if tiers and "full" in tiers and not (int(h0) <= hour < int(h1)):
+        print(f"[tiers] full 档只在 {h0:02d}:00~{h1:02d}:00 跑（现在 {hour:02d} 点），已跳过")
+        tiers = [t for t in tiers if t != "full"]
     sel = select_tiers(conn, day, platforms)
-    want = [t for t in (tiers or ["full", "deep", "base", "rand"]) if t in sel]
+    # 注意：tiers 为 None 才取默认全部档；空列表必须视为「没有要跑的档」并直接返回，
+    # 否则会退回默认值把 full 档也跑起来（2026-12-04 踩过：夜间闸跳过 full 后
+    # 传进来空列表，反而把 10 帖全量又跑了一遍）。
+    want = [t for t in (["full", "deep", "base", "rand"] if tiers is None else tiers)
+            if t in sel]
+    if not want:
+        print("[tiers] 本次没有要执行的档位（夜间闸/平台过滤后为空），退出")
+        return {}
     ensure_log_table(conn)
     stats: dict[str, dict] = {}
     for tier in want:
@@ -285,8 +299,17 @@ def run(conn, day: str, tiers: list[str] | None = None,
                   f"楼中楼{'开' if sub else '关'}")
             crawl_by_ids(pf, ids, max_comments=cap, stats_out=st,
                          budget_min=budget_min, sub_comments=sub)
+            # 入库必须紧跟采集（坑：crawl_by_ids 只落 jsonl，ingest 在调用方）。
+            # 漏了这步 → 日志显示"抓完了"、库里一条没多，对账表还会按入库前的旧数写。
+            try:
+                new_posts, new_cm = ingest_platform(conn, pf)
+                print(f"[tiers] {tier} · {pf} 入库：新增帖 {new_posts} / 新增评论 {new_cm}")
+            except Exception as e:      # 入库失败不影响采集结论，但要留痕
+                print(f"[tiers] {tier} · {pf} 入库失败：{e}")
             stop = "breaker" if st.get("breaker_tripped") else (
-                "budget" if st.get("budget_hit") else "done")
+                "budget" if st.get("budget_hit") else (
+                    # crawl_by_ids 在平台冷却中会提前 return（不改 stats）→ 别记成 done
+                    "skipped_cooldown" if "ids" not in st else "done"))
             write_log(conn, day, sub_rows, tier, stop)
             stats.setdefault(tier, {})[pf] = {
                 "posts": len(ids), "new_comments": st.get("new_comments", 0),

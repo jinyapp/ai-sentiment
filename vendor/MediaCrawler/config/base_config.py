@@ -158,6 +158,11 @@ CRAWLER_MAX_COMMENTS_COUNT_SINGLENOTES = 10
 # 才置 MC_ENABLE_GET_SUB_COMMENTS=1；其余档保持 0，避免长尾帖白翻回复页。
 ENABLE_GET_SUB_COMMENTS = os.getenv("MC_ENABLE_GET_SUB_COMMENTS", "0") == "1"
 
+# ai-sentiment（2026-12-04）：单条主楼的子评论最多翻几页。
+# 为什么必须封顶：原实现 while has_more 一直翻，爆款帖某条主楼上千回复 → 单帖请求量失控
+# （12-03 实测：主楼 116 条、楼中楼请求数百次，单帖跑半小时）。默认 3 页 ≈ 单楼 60 条。
+CRAWLER_MAX_SUB_COMMENT_PAGES = int(os.getenv("MC_MAX_SUB_COMMENT_PAGES", "3") or 3)
+
 # word cloud related
 # Whether to enable generating comment word clouds
 ENABLE_GET_WORDCLOUD = False

@@ -735,6 +735,9 @@ def crawl_by_ids(platform: str, id_or_urls: list[str],
             # 不置时子进程继承不到该变量，行为与改造前完全一致。
             if sub_comments:
                 env["MC_ENABLE_GET_SUB_COMMENTS"] = "1"
+                env["MC_MAX_SUB_COMMENT_PAGES"] = str(int(
+                    (rc_ctl.section("comments").get("tiers") or {})
+                    .get("paging", {}).get("max_sub_comment_pages", 3)))
             try:
                 r = subprocess.run(cmd, cwd=MC_DIR, stdout=lf, stderr=subprocess.STDOUT,
                                    timeout=t_s, env=env)
