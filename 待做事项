@@ -2326,3 +2326,20 @@ xhs 会话 24–25h 过期（**08-31 方案 A cookie 登录已落地，见运维
 未完成：ai-sentiment-xhs-keepalive 触发器仍是 PT3H（Set-ScheduledTask 拒绝访问，需管理员），
         已用脚本内 --min-interval-h 6 兜住；人工过完滑块后跑
         vendor\MediaCrawler\.venv\Scripts\python.exe scripts\xhs_keepalive.py --force-clear
+
+【2026-12-04 小红书 461 治理·第二轮：详情收窄】（提交 6fee995）
+问题：详情占全部 xhs 请求 90%+（12-03 实测 12 次搜索 / 219 次详情），原实现「搜索结果候选全开详情」，
+      一个词就能打出几十次，是 461 的主要来源。上轮把词表 18→2 的思路已撤回（省不了几次，还丢发现能力）。
+改动（词表与搜索逻辑一行未改）：
+  vendor\MediaCrawler\media_platform\xhs\core.py
+    _xhs_age_days()    卡片相对天数（"3小时前"/"昨天"/"N天前"/"11-22"/"2025-08-22"）
+    _xhs_card_rank()   排序：近 3 天优先，再看 赞+2×评+藏+转
+    _xhs_max_age_days()  超过 7 天不发详情（缺省 7，0=不判）
+    _xhs_per_kw_cap()    每词最多开 1 条详情（缺省 1，0=退回候选全开）
+    search()           先滤超期 → 排序 → 取前 cap；候选为空直接跳过该词
+  pipeline\collect_social.py  注入 MC_XHS_DETAIL_PER_KEYWORD=1 / MC_XHS_MAX_AGE_DAYS=7 / 预算 60→20
+实测（13:25 三词试跑 太原/晋祠/柳巷）：3 次搜索 + 3 次详情 = 6 请求，49 秒，0 风控，入库 3 帖；
+  标题闸门另挡掉约 60–75% 候选，实际详情常低于每词 1 条。
+全天预期：18 词 × 2 批 ≤ 72 次（原 276–380），入库上限 36 条/天（日常真实新增 6–15 条，够）。
+待观察：今晚 00:00 批自然跑后，核对 comment_crawl_log 与日报帖数是否下降；若某属地词长期 0 合格卡，
+        说明该词在 xhs 已无当日内容，可考虑换词。
