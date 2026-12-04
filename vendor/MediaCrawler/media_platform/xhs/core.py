@@ -20,7 +20,9 @@
 import asyncio
 import os
 import random
+import re
 from asyncio import Task
+from datetime import date
 from typing import Dict, List, Optional
 
 from playwright.async_api import (
@@ -67,6 +69,97 @@ def _err_brief(ex: BaseException) -> str:
         if inner is not None:
             return f"{type(inner).__name__}: {inner}"
     return f"{type(ex).__name__}: {ex}"
+
+
+# ai-sentiment 补丁（2026-12-04 461 治理·第二轮）
+# 背景：详情占全部请求 90%+（12-03 实测 12 次搜索 / 219 次详情、126 次详情），
+# 且原实现「搜索结果候选全开详情」，一个词就能打出几十次，是 461 的主要来源。
+# 改为：每词只给排序后的前 N 条开详情（默认 1 条），搜索与词表一行不动。
+#   ① 时效优先：卡片无 time 字段，只有 corner_tag_info 相对标签（"3小时前"/"2天前"/
+#      "11-22"），近 3 天记 3 分，3 天以前记 1 分，未知记 0 分；
+#   ② 再看热度：liked + 2×comment + collected + shared（评论权重高，舆情更在意讨论量）。
+# 目的：把每天有限的详情额度花在「新 + 热」的帖上，别让几个月前的爆款占满名额。
+
+def _hx_num(v) -> int:
+    """小红书计数串转整数：'1.2万' -> 12000，'3412' -> 3412，异常 -> 0。"""
+    if isinstance(v, (int, float)):
+        return int(v)
+    s = str(v or "").strip().replace(",", "")
+    if not s:
+        return 0
+    try:
+        if s.endswith("万"):
+            return int(float(s[:-1]) * 10000)
+        if s.endswith("亿"):
+            return int(float(s[:-1]) * 100000000)
+        return int(float(s))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _xhs_age_days(item: dict):
+    """卡片相对今天的天数；判不出来返回 None（宁放行，不漏帖）。"""
+    card = item.get("note_card") or {}
+    tags = " ".join(str(t.get("text") or "") for t in (card.get("corner_tag_info") or []))
+    if not tags:
+        return None
+    if any(k in tags for k in ("刚刚", "分钟前", "小时前", "今天")):
+        return 0
+    if "昨天" in tags:
+        return 1
+    m = re.search(r"(\d+)\s*天前", tags)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(\d{4})-(\d{1,2})-(\d{1,2})", tags)
+    if m:
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    else:
+        m = re.search(r"(?<!\d)(\d{1,2})-(\d{1,2})(?!\d)", tags)
+        if not m:
+            return None
+        mo, d = int(m.group(1)), int(m.group(2))
+        t = date.today()
+        y = t.year if (mo, d) <= (t.month, t.day) else t.year - 1
+    try:
+        return max(0, (date.today() - date(y, mo, d)).days)
+    except ValueError:
+        return None
+
+
+def _xhs_card_rank(item: dict) -> tuple:
+    card = item.get("note_card") or {}
+    d = _xhs_age_days(item)
+    fresh = 3 if (d is not None and d <= 3) else (1 if d is not None else 0)
+    info = card.get("interact_info") or {}
+    heat = (_hx_num(info.get("liked_count"))
+            + 2 * _hx_num(info.get("comment_count"))
+            + _hx_num(info.get("collected_count"))
+            + _hx_num(info.get("shared_count")))
+    return (fresh, heat)
+
+
+def _xhs_max_age_days() -> int:
+    """卡片超过 N 天就不发详情（0 = 不判）。缺省 7 天：不经 pipeline 调用时也保持收紧。"""
+    try:
+        return max(0, int(os.getenv("MC_XHS_MAX_AGE_DAYS", "7") or 0))
+    except ValueError:
+        return 7
+
+
+def _xhs_per_kw_cap() -> int:
+    """每词最多开几条详情（0 = 不限，退回原「候选全开」行为）。缺省 1。"""
+    try:
+        return max(0, int(os.getenv("MC_XHS_DETAIL_PER_KEYWORD", "1") or 0))
+    except ValueError:
+        return 1
+
+
+def _xhs_per_kw_cap() -> int:
+    """每词最多开几条详情（0 = 不限，退回原「候选全开」行为）。"""
+    try:
+        return max(0, int(os.getenv("MC_XHS_DETAIL_PER_KEYWORD", "0") or 0))
+    except ValueError:
+        return 0
 
 
 class XiaoHongShuCrawler(AbstractCrawler):
@@ -211,6 +304,31 @@ class XiaoHongShuCrawler(AbstractCrawler):
                         card = it.get("note_card") or {}
                         if detail_gate.accept(it.get("id"), card.get("display_title") or ""):
                             cand.append(it)
+                    # 2026-12-04：先过滤超期卡片（点了也进不了窗口，白花额度），
+                    # 再按「新 + 热」排序，每词只取前 N 条开详情
+                    max_age = _xhs_max_age_days()
+                    if max_age and cand:
+                        fresh_cand = []
+                        for it in cand:
+                            age = _xhs_age_days(it)
+                            if age is not None and age > max_age:
+                                continue
+                            fresh_cand.append(it)
+                        if len(fresh_cand) < len(cand):
+                            utils.logger.info(
+                                f"[xhs-gate] 词={keyword} 跳过超期卡片 "
+                                f"{len(cand) - len(fresh_cand)}/{len(cand)} 张（>{max_age} 天）")
+                        cand = fresh_cand
+                    cand.sort(key=_xhs_card_rank, reverse=True)
+                    cap = _xhs_per_kw_cap()
+                    if cap and len(cand) > cap:
+                        utils.logger.info(
+                            f"[xhs-gate] 词={keyword} 候选 {len(cand)} → 按热度取前 {cap} 条开详情")
+                        cand = cand[:cap]
+                    if not cand:
+                        # 该词没有可发详情的卡片，直接进入下一个词，省掉剩余页的搜索
+                        utils.logger.info(f"[xhs-gate] 词={keyword} 无合格卡片，跳过该词")
+                        break
                     allowed = detail_gate.reserve(len(cand))
                     if allowed < len(cand):
                         budget_hit = True

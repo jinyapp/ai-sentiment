@@ -523,11 +523,20 @@ def _mc_run_once(platform: str, kws: list[str], max_comments: int | None,
             # 1 次请求，详情要 20 次，风控真正卡的是详情。这里注入三道闸的阈值，
             # 逻辑在 vendor/MediaCrawler/tools/detail_gate.py，搜索流程一行未改。
             env["MC_XHS_DEDUP_DAYS"] = env.get("MC_XHS_DEDUP_DAYS", "7")
-            env["MC_XHS_DETAIL_BUDGET"] = env.get("MC_XHS_DETAIL_BUDGET", "60")
+            # 2026-12-04 461 治理·第二轮：详情从「候选全开」改成「每词只开排序后前 1 条」。
+            # 实测详情占请求 90%+（12-03：搜索 12 次 / 详情 219 次），词表与搜索不动，
+            # 只砍详情：每天 ≤18 词 × 2 批 = 36 条详情上限（原 240+）。预算 20 作保险，
+            # 排序逻辑见 vendor/MediaCrawler/media_platform/xhs/core.py::_xhs_card_rank。
+            env["MC_XHS_DETAIL_BUDGET"] = env.get("MC_XHS_DETAIL_BUDGET", "20")
+            env["MC_XHS_DETAIL_PER_KEYWORD"] = env.get("MC_XHS_DETAIL_PER_KEYWORD", "1")
+            # 只对近 7 天内（含今天）的卡片开详情；超期卡片点了也进不了窗口，纯浪费额度
+            env["MC_XHS_MAX_AGE_DAYS"] = env.get("MC_XHS_MAX_AGE_DAYS", "7")
             _gate = Path(__file__).resolve().parents[1] / "config" / "xhs_title_gate.txt"
             if _gate.exists() and not env.get("MC_XHS_TITLE_GATE"):
                 env["MC_XHS_TITLE_GATE"] = str(_gate)
             print(f"[crawl] 平台=xhs: 详情闸门 去重回看 {env['MC_XHS_DEDUP_DAYS']} 天 / "
+                  f"每词上限 {env['MC_XHS_DETAIL_PER_KEYWORD']} 条 / "
+                  f"仅 {env['MC_XHS_MAX_AGE_DAYS']} 天内 / "
                   f"本轮上限 {env['MC_XHS_DETAIL_BUDGET']} 次 / "
                   + ("标题词表 " + Path(env["MC_XHS_TITLE_GATE"]).name
                      if env.get("MC_XHS_TITLE_GATE") else "标题闸门关闭"))
