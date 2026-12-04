@@ -29,6 +29,7 @@ import os
 import subprocess
 import sys
 import time
+from datetime import datetime
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -177,6 +178,14 @@ def verify_cookie() -> tuple[bool, str]:
 def clear_blockers() -> None:
     """清冷却 + 熔断计数：不清理的话，cookie 修好了批次照样被跳过。"""
     sys.path.insert(0, str(ROOT / "pipeline"))
+    # 同步把登录态状态文件改回 ok：否则 xhs_alert.txt 里还留着「captcha / 需扫码」，
+    # 体检继续告警、保活还会按 12h 静默不再探测（2026-12-04）。
+    try:
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        (ROOT / "logs" / "xhs_alert.txt").write_text(
+            f"ok {ts} 扫码向导登录成功（cookie 已校验）\n", encoding="utf-8")
+    except OSError as e:
+        print(f"[xhs-login] 登录态状态文件写入失败（不影响采集）：{e}")
     try:
         import risk_control as rc
         import collect_social as cs
@@ -239,6 +248,7 @@ def main() -> int:
 
     t0 = time.time()
     n = 0
+    captcha_told = False
     while time.time() - t0 < args.wait or args.force:
         n += 1
         st = probe_login()
@@ -246,7 +256,18 @@ def main() -> int:
             print(f"[xhs-login] 检测到已登录（{st.get('nick') or '未知昵称'}，"
                   f"第 {n} 次探测 / {int(time.time() - t0)}s）")
             return finish(verify=not args.no_verify)
-        if n % 12 == 1:
+        if st.get("captcha"):
+            # 461 验证页：窗口里是滑块，没有二维码可扫。以前这里只说「等待扫码」，
+            # 用户拖了半天也等不到，最后 15 分钟超时——纯误导（2026-12-04 修）。
+            if not captcha_told:
+                print("[xhs-login] ⚠ 账号在 461 验证页：请在弹出的 Chrome 窗口里**拖动滑块**完成验证"
+                      "（这一步不用扫码）。")
+                print("[xhs-login]   验证通过后脚本会自动接上；一直不过就在窗口里手动打开"
+                      " www.xiaohongshu.com 再试。")
+                captcha_told = True
+            else:
+                print(f"[xhs-login] 仍在 461 验证页，等你在窗口里过滑块 … 已等 {int(time.time() - t0)}s")
+        elif n % 12 == 1:
             state = "未登录（等待扫码）" if st.get("logged_in") is False else \
                     f"页面未就绪（{st.get('error') or st.get('url') or '读取中'}）"
             print(f"[xhs-login] {state} … 已等 {int(time.time() - t0)}s")
