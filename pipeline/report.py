@@ -2274,6 +2274,28 @@ def build_report(conn, day: str, now: datetime | None = None,
                 # 事件级评论聚合分析（2026-11-16）：追踪中的事件也挂，页面追踪弹层可见
                 "cm_analysis": _CM_ANALYSIS.get(str(v.get("eid") or "")) or None,
             } for v in track_items],
+            # 事件台账（2026-12-04）：页面「事件台账」节用。回答「这件事从哪天起、
+            # 现在走到哪一步」——状态沿用 event_lifecycle 三态（active/cooling/closed），
+            # 本表只含未平息的。
+            "ledger": [{
+                "eid": v["eid"],
+                "name": v["name"],
+                "status": v["status"],
+                "first_day": v["first_day"],
+                "first_seen": str(v.get("first_seen") or ""),
+                "day_index": v["day_index"],
+                "cum_posts": v["cum_posts"],
+                "cum_heat": v["cum_heat"],
+                "last_active": v["last_active"],
+                "peak_day": ({"day": v["peak_day"][0], "heat": v["peak_day"][1]}
+                             if v.get("peak_day") else None),
+                "recent": v.get("recent") or [],
+                "sentiment": v.get("sentiment") or "",
+                "risk": v.get("risk") or "",
+                "rep": ({"platform": PLATFORM_NAME.get(v["rep"]["platform"], v["rep"]["platform"]),
+                         "url": v["rep"]["url"] or ""}
+                        if v.get("rep") else None),
+            } for v in ledger_items],
             "insight": insight,
             # 词云（2026-10-28）：文档频率口径，属地帖，三桶
             "wordcloud": wc,

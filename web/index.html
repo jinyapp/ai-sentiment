@@ -290,6 +290,13 @@
   .cw.ok{color:var(--ink-3);border:1px solid var(--line)}
   .cw.no{color:var(--warn);border:1px solid currentColor}
 
+  /* ---------- 事件台账（2026-12-04）：从哪天起、现在什么状态 ---------- */
+  .lg-st{font-size:12px;white-space:nowrap}
+  .lg-st.on{color:var(--neg);font-weight:600}
+  .lg-st.cool{color:var(--ink-3)}
+  .lg-hm{color:var(--ink-3);font-size:11px;font-family:var(--mono)}
+  .lg-rec{font-family:var(--mono);font-size:11.5px;color:var(--ink-3);white-space:nowrap}
+
   /* ---------- 评论摘录 ---------- */
   .cms{margin-top:2px}
   .cm-more{
@@ -888,6 +895,7 @@
     <a href="#trend">近期趋势</a>
     <a href="#neg">负面舆情事件 <em id="c-neg">0</em></a>
     <a href="#hot">热点事件 <em id="c-hot">0</em></a>
+    <a href="#ledger">事件台账 <em id="c-ledger">0</em></a>
     <a href="#insight">风险研判</a>
     <div class="meta" id="side-meta"></div>
   </nav>
@@ -946,15 +954,24 @@
       </div>
     </section>
 
+    <section id="ledger">
+      <div class="sec-h"><span class="num">04</span><h2>事件台账</h2>
+        <span class="cnt" id="ledger-cnt"></span></div>
+      <div class="sec-note">近 7 天出现过、尚未平息的事件：从第一天出现在采集里开始算，「已持续」按自然日计。
+        状态口径 —— 🔥 发酵中＝当日仍有新帖；🌡 降温中＝当日无新帖但 3 天内有。降温不等于了结。
+        「累计帖」= 归入该事件的多帖聚合量，不是全网讨论量，单条散帖不成事件。</div>
+      <div id="ledger-body"></div>
+    </section>
+
     <section id="central">
-      <div class="sec-h"><span class="num">04</span><h2>央媒看太原</h2>
+      <div class="sec-h"><span class="num">05</span><h2>央媒看太原</h2>
         <span class="cnt" id="central-cnt"></span></div>
       <div class="sec-note">口径：央媒驻晋机构（央广网·山西 / 新华网·山西 / 人民网·山西 / 中新网·山西）稿件中，标题或正文命中太原属地词的部分；仅发稿地电头（「新华网太原X月X日电」）不计。与社媒帖综合计入上方事件，本节只做央媒单口径陈列。</div>
       <div id="central-body"></div>
     </section>
 
     <section id="geo">
-      <div class="sec-h"><span class="num">05</span><h2>区域热力</h2>
+      <div class="sec-h"><span class="num">06</span><h2>区域热力</h2>
         <span class="cnt" id="geo-cnt"></span>
         <span class="geo-mode" id="geo-mode" title="切换统计口径"></span></div>
       <div class="sec-note" id="geo-note">滚动 7 天窗口（与顶部 KPI 的当日口径不同）· 区县词直接命中 &gt; 地标折算；未定位帖不硬归，比例见脚注。颜色越深 = 负面帖越多，点击区县看事件与相关帖。</div>
@@ -969,7 +986,7 @@
     </section>
 
     <section id="insight">
-      <div class="sec-h"><span class="num">06</span><h2>网友观点与风险研判</h2></div>
+      <div class="sec-h"><span class="num">07</span><h2>网友观点与风险研判</h2></div>
       <div class="md" id="insight-body"></div>
     </section>
 
@@ -1954,6 +1971,56 @@
     }
   }
 
+  /* ================= 事件台账（2026-12-04） ================= */
+  // 回答「这件事从哪天起、现在走到哪一步」。状态沿用 event_lifecycle 三态：
+  // active=当日仍有新帖 / cooling=当日无新帖但 3 天内有；closed（已平息）不进表。
+  // 数据来自 report.py payload.ledger；历史日期没有这个字段，整节隐藏。
+  function renderLedger(items){
+    items = items || [];
+    var $sec = $("#ledger"), $c = $("#c-ledger"), $b = $("#ledger-body");
+    var $nav = document.querySelector('nav.side a[href="#ledger"]');
+    if(!items.length){
+      // 历史日期没有 ledger 字段：整节和目录项一起隐藏，避免点了跳到不存在的地方
+      $sec.hidden = true;
+      if($nav) $nav.hidden = true;
+      $c.textContent = "";
+      $b.innerHTML = "";
+      return;
+    }
+    $sec.hidden = false;
+    if($nav) $nav.hidden = false;
+    var act = items.filter(function(x){ return x.status === "active"; }).length;
+    var cool = items.length - act;
+    $c.textContent = (act ? "发酵中 " + act : "") +
+      (act && cool ? " · " : "") + (cool ? "降温中 " + cool : "");
+    $b.innerHTML = '<div class="tbl-wrap"><table><thead><tr>' +
+      "<th>事件</th><th>状态</th><th>首现</th><th>已持续</th><th>累计帖</th>" +
+      "<th>累计热度</th><th>峰值日</th><th>近 5 日新帖</th><th>代表帖</th>" +
+      "</tr></thead><tbody>" +
+      items.map(function(v){
+        var st = v.status === "active"
+          ? '<span class="lg-st on">🔥 发酵中</span>'
+          : '<span class="lg-st cool">🌡 降温中</span>';
+        var fs = (v.first_seen || "").slice(11, 16);
+        var first = esc(v.first_day || "") +
+          (fs ? ' <span class="lg-hm">' + esc(fs) + "</span>" : "");
+        var recent = (v.recent || []).slice().reverse().map(function(r){
+          return esc(String(r.day || "").slice(5)) + ":" + r.n;
+        }).join(" · ") || "-";
+        var pk = v.peak_day
+          ? esc(String(v.peak_day.day || "").slice(5)) + "（" + num(v.peak_day.heat) + "）"
+          : "-";
+        var rep = (v.rep && v.rep.url)
+          ? '<a href="' + esc(v.rep.url) + '" target="_blank" rel="noopener">' +
+            esc(v.rep.platform || "原文") + "</a>"
+          : "-";
+        return "<tr><td class='name'>" + esc(v.name || "") + "</td><td>" + st +
+          "</td><td>" + first + "</td><td class='n'>" + (v.day_index || 1) + " 天</td>" +
+          "<td class='n'>" + num(v.cum_posts) + "</td><td class='n'>" + num(v.cum_heat) +
+          "</td><td>" + pk + "</td><td class='lg-rec'>" + recent + "</td><td>" + rep + "</td></tr>";
+      }).join("") + "</tbody></table></div>";
+  }
+
   function renderReport(day){
     var d = DAYS[day];
     var ov = d.overview || {}, ng = d.negative || {},
@@ -2080,6 +2147,7 @@
 
     renderWordcloud(d.wordcloud);
     renderGeo(d.geo, d.geo_today);
+    renderLedger(d.ledger);
 
     // 央媒看太原：有 official_media 字段才显示（历史日期无此字段 → 整节隐藏）
     $("#central").hidden = !om;
