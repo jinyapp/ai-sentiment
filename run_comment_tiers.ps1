@@ -50,14 +50,9 @@ $jobName = if ($Tiers -eq "full") { "comment_full" } else { "comment_tiers_18" }
 $ctl     = Join-Path $root "pipeline\jobctl.py"
 
 if (-not $Plan) {
-    # 等待预算按批次给：凌晨全量评论批可以等全量采集批收尾（2h），
-    # 19:00 这批必须赶 20:30 晚报，只能等 15 分钟依赖 + 30 分钟锁
-    if ($jobName -eq "comment_full") {
-        $waitAfter = 7200; $waitLock = 2400
-    } else {
-        $waitAfter = 900;  $waitLock = 1800
-    }
-    & $py $ctl --job $jobName --check --wait-lock $waitLock --wait-after $waitAfter 2>&1 |
+    # 等待预算由 config\jobs.yaml 的 wait_after_sec / wait_lock_sec 决定，
+    # 这里不再硬编码，避免两处口径打
+    & $py $ctl --job $jobName --check 2>&1 |
         Out-File -Append -FilePath $logFile -Encoding utf8
     $gate = $LASTEXITCODE
     "=== 闸门 gate=$gate $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" |

@@ -260,6 +260,10 @@ def cmd_check(args) -> int:
         return 2
     cfg = jobs[args.job]
     day = args.day or datetime.now().strftime("%Y-%m-%d")
+    if args.wait_after == 0:
+        args.wait_after = int(cfg.get("wait_after_sec") or 0)
+    if args.wait_lock is None:
+        args.wait_lock = int(cfg.get("wait_lock_sec") or 0)
     conn = get_conn()
     init_db(conn)
 
@@ -468,8 +472,6 @@ def main() -> int:
         ap.error("必须指定 --job，或使用 --status/--reconcile/--list")
 
     jobs = load_jobs()
-    if args.wait_lock is None:
-        args.wait_lock = int((jobs.get(args.job) or {}).get("wait_lock_sec") or 0)
     if args.check:
         return cmd_check(args)
     if args.finish:

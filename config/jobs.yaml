@@ -50,6 +50,8 @@ jobs:
     after: [crawl_full]      # 全量批把热帖采进来之后才有意义
     window: ["03:10", "09:30"]
     deadline: "09:30"
+    wait_after_sec: 10800    # 等全量批收尾最多 3h（它软停在 06:30）
+    wait_lock_sec: 1800
     retry: 1
     required: true
     platforms: [dy, wb]      # xhs 已排除出评论补采
@@ -59,6 +61,8 @@ jobs:
     after: [crawl_inc_18]    # 18:00 增量批结束才跑，撞锁就排队
     window: ["19:00", "20:20"]
     deadline: "20:20"        # 必须赶在 20:30 晚报前
+    wait_after_sec: 4200     # 12-03 实测增量批跑到 19:56，得等 70 分钟
+    wait_lock_sec: 600       # 依赖完成时锁已释放，只留余量
     retry: 1
     required: true
     platforms: [dy, wb]
