@@ -1,0 +1,80 @@
+# 定时任务编排定义（2026-12-04 档一：依赖 + 时限 + 重试 + 风控豁免）
+#
+# 背景：以前 17 个计划任务只靠「时间错开 + 文件锁撞上就让」互相避让，
+#   12-03 的 18:00 增量批实际跑到 19:56，19:00 的评论批撞锁直接丢掉，且无人知晓。
+#
+# 本文件把原来藏在人脑里的依赖关系写成配置，由 pipeline/jobctl.py 执行：
+#   - 依赖：after 里的任务当天没 completed，就不开跑（可 --wait-after 等）
+#   - 时限：window 外不开跑；deadline 前必须完成，超时由 health 对账告警
+#   - 等锁：lock 被占则排队等（最多 wait_lock_sec），不再「撞上就放弃」
+#   - 风控：平台在冷却中就跳过，不做无效重试（risk_skip）
+#   - 幂等：当天已 completed 的任务再触发直接跳过
+#
+# 字段说明：
+#   after          依赖任务名（同一自然日内必须 completed）
+#   window         [起, 止] 允许开跑的时段，HH:MM，同日
+#   deadline       必须完成的时刻；对账用
+#   retry          基础设施类失败的可重试次数（风控失败不计）
+#   required       true = 当天没完成要告警
+#   lock           需要排队的锁文件（相对项目根）
+#   wait_lock_sec  等锁上限
+#   platforms      涉及平台，用于风控冷却判定
+#   risk_skip      true = 任一平台在冷却中就直接跳过
+
+defaults:
+  lock: logs/.crawl.lock
+  wait_lock_sec: 3000        # 50 分钟；够等一个增量批收尾
+  risk_skip: true
+  retry: 1
+
+jobs:
+
+  crawl_full:
+    window: ["00:00", "08:00"]
+    deadline: "08:00"
+    wait_lock_sec: 600       # 等 10 分钟：多半是 03:10 评论批的残留锁
+    retry: 0                 # 全量批重跑会与次日批重叠，不做自动重试
+    required: true
+    platforms: [wb, dy, xhs, tt]
+    runlog: {kind: crawl_full}   # job_runs 无记录时回查 run_log，避免上线首日假告警
+
+  crawl_inc_18:
+    window: ["18:00", "20:15"]
+    deadline: "20:15"
+    retry: 1
+    required: true
+    platforms: [wb, dy, xhs, tt]
+    runlog: {kind: crawl_inc}
+
+  comment_full:
+    after: [crawl_full]      # 全量批把热帖采进来之后才有意义
+    window: ["03:10", "09:30"]
+    deadline: "09:30"
+    retry: 1
+    required: true
+    platforms: [dy, wb]      # xhs 已排除出评论补采
+    runlog: {kind: comment_tiers, match: "tier=full"}
+
+  comment_tiers_18:
+    after: [crawl_inc_18]    # 18:00 增量批结束才跑，撞锁就排队
+    window: ["19:00", "20:20"]
+    deadline: "20:20"        # 必须赶在 20:30 晚报前
+    retry: 1
+    required: true
+    platforms: [dy, wb]
+    runlog: {kind: comment_tiers, not_match: "tier=full"}
+
+  site_collect:
+    window: ["07:00", "23:00"]
+    deadline: "23:00"
+    retry: 1
+    required: false
+    platforms: [site]
+    runlog: {kind: site_collect}
+
+  wb_city_hot:
+    window: ["07:00", "23:00"]
+    deadline: "23:00"
+    retry: 1
+    required: false
+    platforms: [wb, dy]

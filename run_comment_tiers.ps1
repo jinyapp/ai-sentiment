@@ -42,10 +42,57 @@ $pyArgs = @((Join-Path $root "pipeline\comment_tiers.py"), "--tiers", $Tiers)
 if ($Date) { $pyArgs += @("--date", $Date) }
 if ($Plan) { $pyArgs += "--plan" } else { $pyArgs += "--run" }
 
-& $py @pyArgs 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
+# ---- 编排闸门（2026-12-04 档一）----
+# 以前 19:00 这批撞上 18:00 增量批的 .crawl.lock 就直接丢弃、当天不再补。
+# 现在改为：等项目里定义的前置任务完成（最多 30 分钟）、再排队等锁（最多 50 分钟），
+# 只有真的等不到才放弃，并记一笔 skipped 让 health 能看见。
+$jobName = if ($Tiers -eq "full") { "comment_full" } else { "comment_tiers_18" }
+$ctl     = Join-Path $root "pipeline\jobctl.py"
+
+if (-not $Plan) {
+    # 等待预算按批次给：凌晨全量评论批可以等全量采集批收尾（2h），
+    # 19:00 这批必须赶 20:30 晚报，只能等 15 分钟依赖 + 30 分钟锁
+    if ($jobName -eq "comment_full") {
+        $waitAfter = 7200; $waitLock = 2400
+    } else {
+        $waitAfter = 900;  $waitLock = 1800
+    }
+    & $py $ctl --job $jobName --check --wait-lock $waitLock --wait-after $waitAfter 2>&1 |
+        Out-File -Append -FilePath $logFile -Encoding utf8
+    $gate = $LASTEXITCODE
+    "=== 闸门 gate=$gate $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" |
+        Out-File -Append -FilePath $logFile -Encoding utf8
+    if ($gate -ne 0) {
+        # 10 依赖未完成 / 11 超时段 / 12 今日已完成 / 13 风控冷却 / 14 等锁超时
+        # 都算「正常跳过」，不标失败，避免计划任务天天红
+        exit 0
+    }
+}
+
+# ---- 执行（失败按类型决定是否重试）----
+# 风控类失败（461/216/CAPTCHA/blocked）重试只会加重处罚，直接放弃；
+# 网络抖动、超时、临时缺文件这类才值得再试一次。
+$code    = 0
+$maxTry  = if ($Plan) { 1 } else { 2 }
+for ($i = 1; $i -le $maxTry; $i++) {
+    "=== 第 $i/$maxTry 次执行 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" |
+        Out-File -Append -FilePath $logFile -Encoding utf8
+    & $py @pyArgs 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
+    $code = $LASTEXITCODE
+    if ($code -eq 0) { break }
+    & $py $ctl --job $jobName --classify --rc $code --log $logFile 2>&1 |
+        Out-File -Append -FilePath $logFile -Encoding utf8
+    if ($LASTEXITCODE -eq 3) { break }          # 风控：不重试
+    if ($i -lt $maxTry) { Start-Sleep -Seconds 300 }
+}
+
+# ---- 收尾对账 ----
+if (-not $Plan) {
+    & $py $ctl --job $jobName --finish --rc $code --log $logFile 2>&1 |
+        Out-File -Append -FilePath $logFile -Encoding utf8
+}
 
 # wscript 不管子进程成败都返回 0：真实退出码必须写进日志，否则又是「静默失败」
-$code = $LASTEXITCODE
 if ($code -ne 0) {
     "=== 失败 exit=$code $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" |
         Out-File -Append -FilePath $logFile -Encoding utf8

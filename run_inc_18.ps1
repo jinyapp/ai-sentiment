@@ -16,6 +16,16 @@ $logFile = Join-Path ($root + "\logs") "inc_18_$stamp.log"
 
 "=== 高频增量(18:00)开始 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Out-File -FilePath $logFile -Encoding utf8
 
+# ---- 编排闸门（2026-12-04 档一）：不在时段 / 今日已跑过 / 平台全冷却 → 直接跳过 ----
+$jobName = "crawl_inc_18"
+$ctl     = Join-Path $root "pipeline\jobctl.py"
+& $py $ctl --job $jobName --check 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
+$gate = $LASTEXITCODE
+"=== 闸门 gate=$gate $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" |
+    Out-File -Append -FilePath $logFile -Encoding utf8
+if ($gate -ne 0) { exit 0 }
+
+$code = 0
 $egressOk = $false
 try {
     . (Join-Path $root "scripts\egress_lib.ps1")
@@ -32,9 +42,14 @@ try {
 
     # 高频增量：窗口 [今日00:00, 今日18:00)（WINDOW_HOURS["18"]=18）四大主题专项抓取（入口：顶层 crawl_incremental.py）
     & $py (Join-Path $root "crawl_incremental.py") --batch 18 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
+    $code = $LASTEXITCODE
 } finally {
     if ($egressOk) {
         try { Exit-CrawlerEgress -Job "inc18" -LogFile $logFile } catch { }
     }
     "=== 高频增量(18:00)结束 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Out-File -Append -FilePath $logFile -Encoding utf8
 }
+
+# 收尾对账：风控类失败标 failed_risk（不再重试），供 health 与日报「采集完整度」用
+& $py $ctl --job $jobName --finish --rc $code --log $logFile 2>&1 |
+    Out-File -Append -FilePath $logFile -Encoding utf8

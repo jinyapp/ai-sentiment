@@ -395,6 +395,44 @@ def _weekly_state() -> dict:
             "age_log_h": age_log, "age_file_h": age_file}
 
 
+def _job_reconcile_msgs() -> list[str]:
+    """任务对账（2026-12-04 档一）：超过 deadline 仍未完成的必需任务。
+
+    以前只检查「进程活没活 / 日志新不新」，抓不到「任务跑了但撞锁丢了」「失败后
+    没人补」这类静默缺件（12-03 19:00 评论批就是这么没的）。证据在 job_runs 表。
+    """
+    try:
+        import jobctl
+    except Exception as exc:  # noqa: BLE001
+        return [f"任务编排对账不可用（{exc}）：档一闸门可能未生效，查 pipeline/jobctl.py"]
+    try:
+        jobs = jobctl.load_jobs()
+        conn = get_conn()
+        jobctl.init_db(conn)
+        day = datetime.now().strftime("%Y-%m-%d")
+        now = jobctl._now_hm()
+        out = []
+        for name, cfg in jobs.items():
+            if not cfg.get("required"):
+                continue
+            dl = cfg.get("deadline")
+            if not dl or now <= jobctl._parse_hm(dl):
+                continue
+            last = jobctl.latest_run(conn, name, day)
+            if last and last["status"] == "done":
+                continue
+            st = (last or {}).get("status", "未运行")
+            why = (last or {}).get("reason") or ""
+            out.append(
+                f"任务未按时完成：{name} 应在 {dl} 前完成，现在状态 {st}"
+                f"{'（' + why + '）' if why else ''}"
+                f"——查 logs 里对应批次日志；风控类（461/216/blocked）不要重试，"
+                f"等冷却后随下一批补，其余失败可手动重跑一遍")
+        return out
+    except Exception as exc:  # noqa: BLE001
+        return [f"任务对账失败（{exc}）"]
+
+
 def _missed_days_state(lookback: int = MISSED_DAYS_LOOKBACK) -> dict:
     """按日缺口检测（2026-12-03）：查出最近 N 个完整自然日里，哪几天晚间流水线没跑。
 
@@ -1033,6 +1071,9 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
             f"用 PowerShell 清（Remove-Item 正常）："
             f"Remove-Item .tmp\\* -Recurse -Force -ErrorAction SilentlyContinue")
 
+    # 任务对账（2026-12-04 档一）：必需任务过 deadline 还没 done 就告警
+    for msg in _job_reconcile_msgs():
+        alerts.append(msg)
     if s["backlog"] > BACKLOG_ALERT:
         alerts.append(f"分析积压 {s['backlog']} 帖（阈值 {BACKLOG_ALERT}），覆盖不足，报告情感口径失真")
     if not vllm:

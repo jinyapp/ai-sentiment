@@ -2343,3 +2343,24 @@ xhs 会话 24–25h 过期（**08-31 方案 A cookie 登录已落地，见运维
 全天预期：18 词 × 2 批 ≤ 72 次（原 276–380），入库上限 36 条/天（日常真实新增 6–15 条，够）。
 待观察：今晚 00:00 批自然跑后，核对 comment_crawl_log 与日报帖数是否下降；若某属地词长期 0 合格卡，
         说明该词在 xhs 已无当日内容，可考虑换词。
+
+【2026-12-04 定时任务编排改造·档一：闸门 + 对账】（用户拍板"先做档一"）
+问题（实测，非假设）：12-03 18:00 增量批跑到 19:56，19:00 评论批撞 .crawl.lock 直接丢弃、当天无补跑
+  且无人知晓；03:10 评论批整段落在 00:00 全量批 6.5h 窗口内同样撞锁；失败不重试，07:00 日报照发但数据是残的。
+新增 config\jobs.yaml：把依赖/时限/重试/风控前置/锁排队写成配置（after / window / deadline / retry /
+  required / lock / wait_lock_sec / platforms / risk_skip / runlog）。
+新增 pipeline\jobctl.py（闸门，退出码即语义）：
+  --check 0可跑 10依赖未完成 11超时段 12今日已完成 13平台冷却 14等锁超时
+  --finish 写结果，风控类（461/216/CAPTCHA/blocked）标 failed_risk
+  --classify 0可重试 3风控不重试（wrapper 据此提前放弃，避免加重处罚）
+  --status 当日对账表 / --reconcile --json 给 health 用
+  job_runs 表（job/day/attempt/status/reason/rc）落在 data\sentiment.db。
+  上线首日历史缺失：job_runs 无记录时回查 run_log（runlog 字段），回填只用于对账、不阻断当天正式开跑。
+接入 3 个入口：run_full_crawl.ps1 / run_inc_18.ps1（crawl_full、crawl_inc_18）、
+  run_comment_tiers.ps1（-Tiers full→comment_full，否则 comment_tiers_18）。
+  评论批改为：等依赖（凌晨 2h / 19 点 15 分钟）→ 排队等锁（凌晨 40 分钟 / 19 点 30 分钟）→ 失败按类型重试或无重试。
+  run_comment_tiers.ps1 的 -Plan 模式跳过闸门（不产生副作用）。
+health_check.py 新增 _job_reconcile_msgs()：必需任务过 deadline 仍非 done → 告警（含"风控类不要重试"提示）。
+实测：时段拦截 gate=11、依赖缺失 gate=10、依赖通过开跑 gate=0、4h 内重复触发 gate=12、风控日志 classify=3、
+  reconcile 在回填生效后返回"必需任务全部完成"。
+待观察一周：job_runs 里 skipped/lock_timeout/failed_risk 的真实分布，再决定是否上档二（ready 标记）与档三（平台并行）。
