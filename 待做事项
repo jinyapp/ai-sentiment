@@ -2364,3 +2364,22 @@ health_check.py 新增 _job_reconcile_msgs()：必需任务过 deadline 仍非 d
 实测：时段拦截 gate=11、依赖缺失 gate=10、依赖通过开跑 gate=0、4h 内重复触发 gate=12、风控日志 classify=3、
   reconcile 在回填生效后返回"必需任务全部完成"。
 待观察一周：job_runs 里 skipped/lock_timeout/failed_risk 的真实分布，再决定是否上档二（ready 标记）与档三（平台并行）。
+
+【2026-12-04 报告新增「事件台账」：起于何时 · 现在什么状态】
+需求（用户）：报告里想看某个事件从什么时候开始、现在到什么状态。
+数据本就齐（events.first_seen / event_days 逐日 new_posts·day_heat / as_of 算 active·cooling·closed），
+  缺的是报告里的视图：原来只有事件详情块标题一句「首现 X（第N天）」，以及只收冷却事件的
+  「事件延续追踪」表——正在发酵的事件反而没有统一视角。
+改动：
+  event_lifecycle.py 新增 ledger()：近 7 天在册、未平息（active/cooling）；
+    active 收「≥2 天 或 当日≥10 帖」，cooling 收「≥3 帖」（2 帖碎片会淹没真事件）；
+    分组限额 active 6 / cooling 8（统一限额时高热度 active 会把 cooling 全挤掉）；
+    cooling 按「风险优先、热度次之」排（纯热度会把「天价包子」「环境监测造假」挤出表）；
+    同名相似（bigram≥0.6）且首现日相差 ≤1 天视为同一事件，留帖数多的（实测存在
+    「平遥丸子黑作坊」与「平遥丸子黑作坊曝光」两个 eid 并排）。
+  report.py：把「事件延续追踪」整段替换为「事件台账」，列＝事件|状态|首现(含时刻)|已持续|
+    累计帖|累计热度|峰值日|近5日新帖|代表帖，并注明三态口径与「降温≠了结」。
+    原 tracking 仍算、仍进 payload（页面暂未消费），只不再单独出表，避免同一件事两处出现。
+实测：12-03 终版 389 行，台账 14 条（6 发酵中 + 8 降温中），原追踪 8 条 cooling 全部保留；
+  12-04 快报口径 8 条正常。
+待定：页面端（web/index.html）尚未渲染台账，如需与 md 同步再改前端。

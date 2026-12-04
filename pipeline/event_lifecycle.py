@@ -806,6 +806,87 @@ def tracking(conn: sqlite3.Connection, day: str, lookback: int = 7,
     return out
 
 
+def ledger(conn: sqlite3.Connection, day: str, lookback: int = 7,
+           active_limit: int = 6, cooling_limit: int = 8) -> list[dict]:
+    """在册事件台账：近 lookback 天出现过、截至 day 尚未平息（active / cooling）。
+
+    与 tracking() 的分工（2026-12-04 用户要「事件从什么时候开始、现在什么状态」）：
+      tracking 只挑「本期无新帖」的，用途是提醒「昨天那件事今天没动静」；
+      ledger 是全量，用途是回答「这件事起于哪天、已经到第几天、现在走到哪一步」。
+
+    入选条件（2026-12-04 实测调过）：全收 cooling；active 只收「已持续 ≥2 天」或
+    「当日成型的大事件（≥10 帖）」。否则台账会变成 TOP20 的复制——当日新冒出来的
+    两帖小事件既不需要问「从哪天起」，榜上也已经有一行。
+    """
+    day = day[:10]
+    since = (date.fromisoformat(day) - timedelta(days=lookback)).isoformat()
+    life = as_of(conn, day)
+    picked = [v for v in life.values()
+              if v["first_day"] >= since
+              and v["status"] in ("active", "cooling")
+              and (v["status"] == "cooling"
+                   or int(v["day_index"]) >= 2
+                   or int(v["cum_posts"]) >= 10)]
+    # cooling 至少 3 帖（2026-12-04）：2 帖的碎片进台账只会淹没真事件（实测：「平遥
+    # 丸子黑作坊」2 帖那条顶掉了「中学生获国际金奖」）
+    picked = [v for v in picked
+              if v["status"] != "cooling" or int(v["cum_posts"]) >= 3]
+    # 同事件去重（2026-12-04）：台账里存在同一件事两个 eid 的情况（「平遥丸子黑作坊」
+    # 与「平遥丸子黑作坊曝光」），报告里并排出现读者会当两件事。名称相似 + 首现日
+    # 相差 ≤1 天即视为同一事件，留帖数多的那条。正式合并仍走 event_lifecycle.merge。
+    _dedup: list[dict] = []
+    for v in sorted(picked, key=lambda x: -int(x["cum_posts"])):
+        _dup = None
+        for x in _dedup:
+            if name_sim(x["name"], v["name"]) >= 0.6:
+                _gap = abs((date.fromisoformat(x["first_day"])
+                            - date.fromisoformat(v["first_day"])).days)
+                if _gap <= 1:
+                    _dup = x
+                    break
+        if _dup is None:
+            _dedup.append(v)
+    picked = _dedup
+    # active 在前，组内按累计热度降序——读者先看「今天还在动的」。
+    # 分组限额（2026-12-04）：统一 limit 时高热度 active 会把 cooling 全挤掉，
+    # 而 cooling 恰恰回答「前天那件事今天怎么样了」，必须保证席位。
+    picked.sort(key=lambda v: (0 if v["status"] == "active" else 1,
+                               -v["cum_heat"], v["last_active"]))
+    _act = [v for v in picked if v["status"] == "active"][:active_limit]
+    # cooling 里先排风险高的（2026-12-04）：纯按热度排会把「天价包子」「环境监测
+    # 造假」这类低热度但中等风险的事件挤出表，读者反而看不到需要跟进的
+    _RISK_RANK = {"高": 0, "中": 1, "低": 2}
+    _cool = sorted([v for v in picked if v["status"] == "cooling"],
+                   key=lambda v: (_RISK_RANK.get(v.get("risk"), 3), -v["cum_heat"])
+                   )[:cooling_limit]
+    picked = _act + _cool
+    out = []
+    for v in picked:
+        eid = v["eid"]
+        rep = conn.execute(
+            """SELECT p.id, p.platform, p.url, p.published_at, p.content,
+                      (COALESCE(p.liked_count,0)+COALESCE(p.comment_count,0)
+                       +COALESCE(p.share_count,0)) h
+                 FROM event_posts ep JOIN posts p ON p.id = ep.post_id
+                WHERE ep.event_id = ? ORDER BY h DESC LIMIT 1""", (eid,)).fetchone()
+        first_seen = conn.execute(
+            "SELECT first_seen FROM events WHERE id=?", (eid,)).fetchone()
+        rows = conn.execute(
+            """SELECT day, new_posts FROM event_days WHERE event_id=? AND day<=?
+                ORDER BY day DESC LIMIT 5""", (eid, day)).fetchall()
+        v = dict(v)
+        v["rep"] = dict(rep) if rep else None
+        v["first_seen"] = (first_seen[0] if first_seen else None)
+        v["recent"] = [{"day": r["day"], "n": r["new_posts"]} for r in rows]
+        v["peak_day"] = max(
+            ((r["day"], r["day_heat"]) for r in conn.execute(
+                "SELECT day, day_heat FROM event_days WHERE event_id=? AND day<=?",
+                (eid, day))),
+            key=lambda x: x[1], default=None)
+        out.append(v)
+    return out
+
+
 # --------------------------------------------------------------------------- CLI
 
 def _drop_orphans(conn: sqlite3.Connection) -> list[int]:

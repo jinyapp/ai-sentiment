@@ -1801,8 +1801,10 @@ def build_report(conn, day: str, now: datetime | None = None,
     # 可辨认；同时把「近 7 天仍在延续、本期无新帖」的事件单独捞出来（track_items），
     # 这才是回答「前天那件事今天怎么样了」的地方。台账不可用不影响报告生成。
     track_items: list[dict] = []
+    ledger_items: list[dict] = []
     try:
-        from event_lifecycle import annotate as _lc_annotate, tracking as _lc_tracking
+        from event_lifecycle import (annotate as _lc_annotate, tracking as _lc_tracking,
+                                     ledger as _lc_ledger)
         _lc_annotate(conn, day, llm_evs)
         _apply_stable_name(llm_evs)
         # 热搜话题行也接台账（2026-10-27）：榜上话题常常就是某件持续事件的当日发酵
@@ -1824,6 +1826,7 @@ def build_report(conn, day: str, now: datetime | None = None,
         topic_evs = _kept_topics
         pool = llm_evs + topic_evs + singles_all
         track_items = _lc_tracking(conn, day)
+        ledger_items = _lc_ledger(conn, day)
     except Exception as exc:  # noqa: BLE001 —— 台账缺失/未回填的日期照常出报告
         print(f"[report] 事件生命周期标注不可用: {type(exc).__name__}: {exc}")
 
@@ -1991,51 +1994,40 @@ def build_report(conn, day: str, now: datetime | None = None,
             e["_cms"] = _event_comments(conn, e)
             lines += _event_block(i, e, e["_cms"])
 
-        # 事件延续追踪（2026-10-27）：近 7 天出现过、本期没有新帖、但还没平息的事件。
-        # 旧口径下这批事件直接从报告里消失（「前天还是热点，昨天就没影了」），读者会
-        # 误判为「事情过去了」。事实是降温≠了结，舆情事件常持续数天到数周。
-        if track_items:
-            # 措辞（2026-12-03 改）：旧表述「本期无新帖」在快报口径下会被读成「昨天也没动静」，
-            # 而快报窗口从**前一日 20:00** 起——昨夜 20:00 前的一大批帖既不在本窗口内，
-            # 又已计入上一期，于是「昨夜 19 帖」的事件被写成「无新帖、降温」，自相矛盾。
-            # 改为按口径分开说：滚动窗口说「本窗口内」，终版说「当日」。
-            _scope = "本窗口（前一日 20:00 起）" if window != "day" else "当日（00:00~24:00）"
-            _short = "窗口内" if window != "day" else "当日"
-            # 说明文字按口径分流（2026-12-03）：终版窗口与自然日同口径，不存在
-            # 「20:00 前算上一期」的错位，不能照抄快报那句话。
-            if window == "day":
-                _note = (f"> 下列事件此前已进入报告，{_scope}没有新帖，因此未进榜。"
-                         "「近三日新帖」与报告同为**自然日**口径：出现「昨天 N 帖」说明"
-                         "昨天有动静、当日暂时没有，不是「事情已经了结」。")
-            else:
-                _note = (f"> 下列事件此前已进入报告，{_scope}没有新帖，因此未进榜。"
-                         "注意「近三日新帖」是**自然日**口径：前一日 20:00 之前的帖已计入上一期，"
-                         "所以这里出现「昨夜 N 帖」并不矛盾——它说明的是「昨天有动静、今天暂时没有」，"
-                         "不是「事情已经了结」。")
-            lines += ["", f"### 事件延续追踪（近 7 天出现过、{_short}无新帖，尚未平息 · "
-                          f"{len(track_items)} 条）", "", _note, "",
-                      "| 事件 | 首现 | 已持续 | 累计帖数 | 累计热度 | 最近活跃 | 近三日新帖<br>（自然日） | 代表帖 |",
-                      "|---|---|---|---|---|---|---|---|"]
-            for v in track_items:
-                # 变量名不能用 cov：外层 cov 是分析覆盖率（float），复用成字符串会让
-                # 后面 payload 的 round(cov,3) 直接 TypeError（2026-10-27 踩到）。
+        # 事件台账（2026-12-04）：回答「这件事从哪天起、现在走到哪一步」。
+        # 原「事件延续追踪」只列本期没新帖的（提醒用），读者看不到正在发酵事件的全貌；
+        # 合并成一张台账，用「状态」列区分，避免同一件事在两张表里各出现一次。
+        if ledger_items:
+            _STATUS_CN = {"active": "🔥发酵中", "cooling": "🌡降温中"}
+            _cooling_n = sum(1 for v in ledger_items if v["status"] == "cooling")
+            lines += ["", f"### 事件台账（近 7 天在册 · 起于何时、现在什么状态 · "
+                          f"{len(ledger_items)} 条）", "",
+                      "> 只列尚未平息的事件。状态口径：🔥发酵中＝当日仍有新帖；"
+                      "🌡降温中＝当日无新帖但近 3 天内有。已平息（超 3 天无新帖）的不进本表。"
+                      "「首现」为首次采集到该事件的日期与时刻，「持续」按自然日计。", "",
+                      "| 事件 | 状态 | 首现 | 已持续 | 累计帖 | 累计热度 | 峰值日 | 近 5 日新帖 | 代表帖 |",
+                      "|---|---|---|---|---|---|---|---|---|"]
+            for v in ledger_items:
                 recent_txt = (" · ".join(f"{r['day'][5:]}:{r['n']}"
                                          for r in reversed(v.get("recent") or [])) or "-")
                 rep = v.get("rep")
                 link = (f"[{PLATFORM_NAME.get(rep['platform'], rep['platform'])}]"
                         f"({rep['url']})") if rep and rep.get("url") else "-"
-                gap = (datetime.fromisoformat(day).date()
-                       - datetime.fromisoformat(v["last_active"]).date()).days
+                _pd = v.get("peak_day")
+                peak = f"{_pd[0][5:]}（{_pd[1]}）" if _pd else "-"
+                _fs = (v.get("first_seen") or "")[11:16]
+                first = f"{v['first_day']}" + (f" {_fs}" if _fs else "")
                 lines.append(
-                    f"| {_esc(v['name'])} | {v['first_day']} | {v['day_index']} 天 "
-                    f"| {v['cum_posts']} | {v['cum_heat']} "
-                    f"| {v['last_active'][5:]}（{gap} 天前） | {recent_txt} | {link} |")
-            # 口径注（2026-12-03）：读者会把「累计帖数」当全网讨论量。实测 12-01 当日
-            # 属地 531 帖，归进事件的只有 95 帖（17.9%）——事件是多帖聚合，单条散帖
-            # 不成事件。不写清，覆盖率低会被当成漏采。
-            lines.append("")
-            lines.append("> 「累计帖数」= 归入该事件的多帖聚合量，不是全网讨论量；"
-                         "单条零散帖不成事件，不计入。")
+                    f"| {_esc(v['name'])} | {_STATUS_CN.get(v['status'], v['status'])} "
+                    f"| {first} | {v['day_index']} 天 | {v['cum_posts']} | {v['cum_heat']} "
+                    f"| {peak} | {recent_txt} | {link} |")
+            # 口径注（2026-12-03 起保留）：读者会把「累计帖数」当全网讨论量。实测 12-01
+            # 当日属地 531 帖，归进事件的只有 95 帖（17.9%）——事件是多帖聚合，散帖不成事件。
+            lines += ["", "> 「累计帖数」= 归入该事件的多帖聚合量，不是全网讨论量；"
+                          "单条散帖不成事件，不计入。"]
+            if _cooling_n:
+                lines += [f"> 其中 {_cooling_n} 条当日无新帖、但尚未平息（降温中）："
+                          "降温≠了结，留意后续二次发酵。"]
             lines.append("")
         # 同城热搜独立板块已移除（2026-11-16 用户拍板）：榜单对照表与「榜上热议 /
         # 未转采集 / 域外流量池」脚注不再输出。热搜话题仍照常并入热点事件、
