@@ -56,7 +56,7 @@ PAGE_SIZE = {"dy": 20, "wb": 20, "xhs": 10, "tt": 20}
 DEFAULT_PAGE_SIZE = 20
 # 每帖的固定开销（打开详情页、签名、首屏），秒
 PER_POST_OVERHEAD_S = 3.0
-TIER_ORDER = ("full", "deep", "base", "rand")
+TIER_ORDER = ("full", "full2", "deep", "base", "rand")
 
 
 # ---------------------------------------------------------------- 配置 / 选帖
@@ -120,12 +120,15 @@ def select_tiers(conn, day: str, platforms: list[str] | None = None) -> dict:
 
     out: dict[str, list[dict]] = {t: [] for t in TIER_ORDER}
     f0, f1 = _rank_cfg("full")
+    f2_0, f2_1 = _rank_cfg("full2")
     d0, d1 = _rank_cfg("deep")
     b0, b1 = _rank_cfg("base")
     for r in rows:
         i = r["_rank"] - 1
         if f0 <= i <= f1:
             out["full"].append({**r, "_cap": _cap_of("full")})
+        elif f2_0 <= i <= f2_1:
+            out["full2"].append({**r, "_cap": _cap_of("full2")})
         elif d0 <= i <= d1:
             out["deep"].append({**r, "_cap": _cap_of("deep")})
         elif b0 <= i <= b1:
@@ -203,7 +206,14 @@ def _pages_est(platform: str, n: int) -> int:
 
 
 def estimate(sel: dict) -> dict:
-    """按档估算：帖数 / 标称 / 预计抓 / 页数 / 预计分钟。"""
+    """按档估算：帖数 / 标称 / 预计抓 / 页数 / 预计分钟。
+
+    翻页耗时取 paging.sec_per_page（默认 18s/页，12-04 实测）。开着楼中楼的档
+    按 ×3 估——每个带回复的主楼都要单独发请求，实测 24 页≈35 分钟就是这么来的。
+    干跑用这个数判断「今晚跑不跑得完」，别拿 1.5 秒/页的假数自我安慰。
+    """
+    paging = tiers_cfg().get("paging") or {}
+    sec_page = float(paging.get("sec_per_page", 18) or 18)
     out = {}
     for tier in TIER_ORDER:
         rows = sel.get(tier) or []
@@ -212,8 +222,9 @@ def estimate(sel: dict) -> dict:
         ex = sum(r["cc"] for r in rows)
         plan_n = sum(min(r["cc"], r["_cap"]) for r in rows)
         pages = sum(_pages_est(r["platform"], min(r["cc"], r["_cap"])) for r in rows)
-        gap = float((tiers_cfg().get("paging") or {}).get("interval_ms", 1500)) / 1000.0
-        minutes = (pages * gap + len(rows) * PER_POST_OVERHEAD_S) / 60.0
+        sub = bool((tiers_cfg().get(tier) or {}).get("sub_comments", False))
+        per_page = sec_page * (3.0 if sub else 1.0)
+        minutes = (pages * per_page + len(rows) * PER_POST_OVERHEAD_S) / 60.0
         out[tier] = {"posts": len(rows), "expected": ex, "planned": plan_n,
                      "pages": pages, "minutes": minutes,
                      "by_platform": _by_platform(rows)}
@@ -248,12 +259,14 @@ def print_plan(day: str, sel: dict, est: dict) -> None:
     print(f"{'合计':<6}{total_posts:<6}{total_expected:<8}{planned:<8}{pages:<7}{minutes:>6.1f} 分")
     print(f"           覆盖率 {planned}/{total_expected} = {pct:.0f}%（旧口径 12-03 为 12%）")
 
-    full = sel.get("full") or []
-    if full:
-        print("\n全量档明细（含楼中楼）：")
-        for r in full:
-            print(f"  #{r['_rank']:<3}{r['platform']:>3}  标称 {r['cc']:<6}"
-                  f"约 {_pages_est(r['platform'], r['cc']):>4} 页  score {r['_score']}  {r['id']}")
+    for head_tier in ("full", "full2"):
+        head = sel.get(head_tier) or []
+        if head:
+            print(f"\n{head_tier} 档明细（含楼中楼，单帖≤{head[0]['_cap']}）：")
+            for r in head:
+                print(f"  #{r['_rank']:<3}{r['platform']:>3}  标称 {r['cc']:<6}"
+                      f"约 {_pages_est(r['platform'], min(r['cc'], r['_cap'])):>4} 页  "
+                      f"score {r['_score']}  {r['id']}")
 
 
 # ---------------------------------------------------------------- 执行
@@ -265,18 +278,25 @@ def run(conn, day: str, tiers: list[str] | None = None,
     if not cfg.get("enabled", True):
         print("[tiers] comments.tiers.enabled=false，跳过分层采集")
         return {}
-    # 夜间闸（2026-12-04）：全量档单帖上百页连续翻页，白天跑必吃 216。
+    # 夜间闸（2026-12-04）：深挖档单帖上百页连续翻页，白天跑必吃 216。
     # 12-04 09:00 实测：40 分钟触发 dy 账号级风控，detail 停跑到次日 00:00。
-    h0, h1 = (cfg.get("full") or {}).get("only_hours") or [0, 6]
+    # 逐档读自己的 only_hours（full / full2 都是夜间档），没配的档不受限。
     hour = datetime.now().hour
-    if tiers and "full" in tiers and not (int(h0) <= hour < int(h1)):
-        print(f"[tiers] full 档只在 {h0:02d}:00~{h1:02d}:00 跑（现在 {hour:02d} 点），已跳过")
-        tiers = [t for t in tiers if t != "full"]
+    if tiers is None:
+        tiers = ["full", "full2", "deep", "base", "rand"]
+    gated = []
+    for t in list(tiers):
+        oh = (cfg.get(t) or {}).get("only_hours")
+        if oh and not (int(oh[0]) <= hour < int(oh[1])):
+            gated.append(f"{t}（只跑 {oh[0]:02d}:00~{oh[1]:02d}:00，现在 {hour:02d} 点）")
+            tiers = [x for x in tiers if x != t]
+    if gated:
+        print("[tiers] 夜间闸跳过：" + "、".join(gated))
     sel = select_tiers(conn, day, platforms)
     # 注意：tiers 为 None 才取默认全部档；空列表必须视为「没有要跑的档」并直接返回，
     # 否则会退回默认值把 full 档也跑起来（2026-12-04 踩过：夜间闸跳过 full 后
     # 传进来空列表，反而把 10 帖全量又跑了一遍）。
-    want = [t for t in (["full", "deep", "base", "rand"] if tiers is None else tiers)
+    want = [t for t in (["full", "full2", "deep", "base", "rand"] if tiers is None else tiers)
             if t in sel]
     if not want:
         print("[tiers] 本次没有要执行的档位（夜间闸/平台过滤后为空），退出")
