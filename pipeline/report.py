@@ -2092,8 +2092,9 @@ def build_report(conn, day: str, now: datetime | None = None,
                 lines += ["#### 重点事件时间线", "",
                           "> 时刻均为**本系统采集到的时间**，不等于事件真实发生时间"
                           "（旧案被央媒重提时，首现日往往是报道日；帖文正文写到的"
-                          "事发日单列为「事发时间」节点）。「官方口径」一行指采集到的"
-                          "最早一条含通报/回应/查处表述的帖，官方处置与媒体转述已分别标注。", ""]
+                          "事发日单列为「事发时间」节点）。「官方口径」按演进顺序出节点："
+                          "首次发声之后，每出现新的处置措辞（立案/查封/刑拘/问责/整改）"
+                          "就单列一行，官方处置与媒体转述分别标注。", ""]
                 for v in _tl_pick:
                     _tl = v["tl"]
                     _st = {"active": "发酵中", "cooling": "降温中",
@@ -2101,7 +2102,7 @@ def build_report(conn, day: str, now: datetime | None = None,
                     lines += [f"**{_esc(_tl['name'])}**（{_st} · 累计 {v['cum_posts']} 帖）", ""]
                     if _tl.get("summary"):
                         lines += [f"> {_esc(_tl['summary'])}", ""]
-                    for n in _tl_nodes(_tl["nodes"], 7):
+                    for n in _tl_nodes(_tl["nodes"], 9):
                         _when = n["date"][5:] + (f" {n['time']}" if n["time"] else "")
                         _tail = f"（[原文]({n['url']})）" if n.get("url") else ""
                         lines.append(f"- `{_when}` **{_esc(n['title'])}** — {_esc(n['text'])}{_tail}")

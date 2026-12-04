@@ -36,6 +36,11 @@ sys.path.insert(0, str(Path(__file__).parent))
 from llm import chat
 import gbk_guard  # noqa: F401  (计划任务 GBK 控制台守卫；原内联 reconfigure 块固化为模板，待做事项#3 收口)
 
+try:
+    from textnorm import normalize_name as _norm_name
+except ImportError:  # 以包方式导入时
+    from .textnorm import normalize_name as _norm_name
+
 ROOT = Path(__file__).parent.parent
 DB_PATH = ROOT / "data" / "sentiment.db"
 
@@ -131,6 +136,10 @@ def build_prompt(chunk, idx: int, total: int) -> list[dict]:
         "主导情感(正面/中性/负面/争议)、风险等级(高/中/低)、一句话事件摘要、一条处置建议、"
         "责任主体（该事件指向的职能单位/企业/机构，如 市住建局/迎泽区政府/太原地铁/涉事公交公司；"
         "跨单位或看不出主体时给空字符串，不要猜）。\n"
+        "事件名的写法：「属地/主体 + 事件」的名词短语，例如「太原金屋大厦火灾」「平遥丸子黑作坊曝光」"
+        "「太原小区物业费纠纷」。不要写成评论句——「引发热议」「引发担忧」「持续发酵」「最新进展」"
+        "「网友直呼离谱」这类尾巴一律不要；不要用问号、感叹号、引号；"
+        "不要在名字里带上「山西」和「太原」重复（属地只留一个）。\n"
         "只输出一个 JSON 对象，不要输出任何其他文字，格式：\n"
         '{"events": [{"name": "事件名", "post_ids": ["id1","id2"], '
         '"post_count": 2, "total_comments": 123, "sentiment": "负面", '
@@ -210,7 +219,7 @@ def _normalize(evs, valid_ids: set) -> list[dict]:
         if len(pids) < 2:  # 单帖不归组（规格要求）
             continue
         out.append({
-            "name": name[:30],
+            "name": _norm_name(name)[:30],
             "post_ids": pids,
             "post_count": len(pids),
             "total_comments": int(ev.get("total_comments") or 0),
@@ -356,7 +365,7 @@ def reduce_events(evs: list[dict], posts_by_id: dict) -> list[dict]:
                         seen.add(pid)
                         pids.append(pid)
             out.append({
-                "name": (str(item.get("name") or "").strip() or base["name"])[:30],
+                "name": _norm_name(str(item.get("name") or "").strip() or base["name"])[:30],
                 "post_ids": pids,
                 "post_count": len(pids),
                 "total_comments": sum(posts_by_id.get(pid, {}).get("comment_count", 0) for pid in pids),

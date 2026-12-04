@@ -108,17 +108,20 @@ def name_sim(a: str, b: str) -> float:
 
 
 def _keywords(ev: dict) -> list[str]:
-    """事件主题词（弱用途：给 LLM 判定时补一点上下文，不参与匹配打分）。"""
-    text = f"{ev.get('name', '')} {ev.get('summary', '')}"
-    seen, out = set(), []
-    for w in re.findall(r"[\u4e00-\u9fff]{2,6}", text):
-        if w in seen:
-            continue
-        seen.add(w)
-        out.append(w)
-        if len(out) >= 12:
-            break
-    return out
+    """事件主题词：从成员帖标题里抽专名短语（2026-12-04 改）。
+
+    旧实现从 name+summary 按 2-6 字盲切，切出来全是「引发公众对城」这种半句残片，
+    拿去检索整片误命中。新实现见 textnorm.extract_keywords：jieba 名词短语合并 +
+    文档频率，留被多条帖共同提到的真专名（「金屋大厦」「丸子黑作坊」）。
+    """
+    try:
+        from textnorm import extract_keywords
+    except ImportError:                       # 以包方式导入时
+        from .textnorm import extract_keywords
+    texts = [str(p.get("content") or "")[:80] for p in (ev.get("posts") or [])][:60]
+    if not texts:
+        texts = [f"{ev.get('name', '')} {ev.get('summary', '')}"]
+    return extract_keywords(texts, str(ev.get("name") or ""))
 
 
 # --------------------------------------------------------------------------- 读候选
@@ -294,7 +297,7 @@ def _recompute(conn: sqlite3.Connection, eid: int, run_day: str,
                       suggestion=COALESCE(NULLIF(?,''), suggestion),
                       platforms=COALESCE(?, platforms)
                 WHERE id=?""",
-            (str(ev.get("name") or "")[:30], str(ev.get("sentiment") or ""),
+            (_norm_event_name(ev.get("name") or "")[:30], str(ev.get("sentiment") or ""),
              str(ev.get("risk") or ""), str(ev.get("summary") or ""),
              str(ev.get("summary") or ""), str(ev.get("suggestion") or ""),
              str(ev.get("platforms") or "") or None, eid))
@@ -338,6 +341,15 @@ def _recompute(conn: sqlite3.Connection, eid: int, run_day: str,
     conn.commit()
 
 
+def _norm_event_name(name) -> str:
+    """事件名统一规范化（2026-12-04）：见 textnorm.normalize_name。"""
+    try:
+        from textnorm import normalize_name
+    except ImportError:
+        from .textnorm import normalize_name
+    return normalize_name(name) or str(name or "")[:30]
+
+
 def _insert_event(conn: sqlite3.Connection, day: str, ev: dict,
                   members: list[sqlite3.Row]) -> int:
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -345,13 +357,14 @@ def _insert_event(conn: sqlite3.Connection, day: str, ev: dict,
     days = sorted({_day_of(r["published_at"], day) for r in members})
     heat = sum(_heat(r) for r in members)
     platforms = "·".join(sorted({str(r["platform"] or "") for r in members if r["platform"]}))
+    _nm = _norm_event_name(ev.get("name") or "未命名事件")
     cur = conn.execute(
         """INSERT INTO events(name, name_latest, sentiment, risk, summary, suggestion,
                               keywords, platforms, first_seen, last_seen, first_day, last_day,
                               active_days, posts_total, heat_total, heat_peak, status,
                               owner, created_at, updated_at)
            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (str(ev.get("name") or "未命名事件")[:30], str(ev.get("name") or "")[:30],
+        (_nm[:30], _nm[:30],
          str(ev.get("sentiment") or ""), str(ev.get("risk") or ""),
          str(ev.get("summary") or ""), str(ev.get("suggestion") or ""),
          json.dumps(_keywords(ev), ensure_ascii=False), platforms,

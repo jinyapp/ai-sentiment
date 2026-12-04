@@ -150,24 +150,31 @@ def _tier(ct: str, nick: str) -> str:
     return "relay"
 
 
-def official_hit(conn: sqlite3.Connection, eid: int,
-                 ents: list[str] | None = None,
-                 since: str | None = None, until: str | None = None) -> dict | None:
-    """官方/权威发声的最早一条。
+def official_track(conn: sqlite3.Connection, eid: int,
+                   ents: list[str] | None = None,
+                   since: str | None = None, until: str | None = None,
+                   limit: int = 4) -> list[dict]:
+    """官方口径的演进链（2026-12-04 加）：首次回应 → 立案 → 处置 → 结论。
 
-    两路检索（2026-12-04 扩）：
-      ① 事件成员帖：正文含官方短语（快速、精确，但官方通报措辞常与事件帖不同）；
-      ② 全量帖：事件实体 + 官方短语同现（捞成员帖漏掉的官方通报——
-         实测「央视曝光后山西调查结果公布/4 人被刑拘」不在成员帖却全量可查）。
-    两路合并取最早；只返回一条，档位由 _tier 判定。
+    原来只取最早一条，等于把「已查封、立案调查」和「正在核实」压成同一个节点，
+    看不出事态是往严里走还是往软里收。这里按「新出现的官方措辞」分条：
+    后续帖子只要带来上次没出现过的新短语（已查封/立案调查/刑事拘留/整改完成…）
+    就单列一条，重复措辞不重复出节点。
     """
     cands: list[dict] = []
+    # 截止日约束（2026-12-04）：回看历史日期时不能把之后才发生的帖算进来，
+    # 否则「12-01 的时间线」会显示 12-03 才发出的官方通报。成员关系是当前快照，
+    # 只有按发布时间截断才谈得上可复现。
+    _cut = (until or "") + " 23:59:59" if until else None
     try:
-        rows = conn.execute(
-            """SELECT p.published_at, p.platform, p.nickname, p.url,
-                      substr(p.content, 1, 200) AS ct
-                 FROM event_posts ep JOIN posts p ON p.id = ep.post_id
-                WHERE ep.event_id = ? ORDER BY p.published_at""", (eid,)).fetchall()
+        sql_m = ("""SELECT p.published_at, p.platform, p.nickname, p.url,
+                           substr(p.content, 1, 200) AS ct
+                      FROM event_posts ep JOIN posts p ON p.id = ep.post_id
+                     WHERE ep.event_id = ?"""
+                 + (" AND p.published_at <= ?" if _cut else "")
+                 + " ORDER BY p.published_at")
+        args_m = (eid, _cut) if _cut else (eid,)
+        rows = conn.execute(sql_m, args_m).fetchall()
         for r in rows:
             cands.append(dict(r))
     except sqlite3.OperationalError:
@@ -182,7 +189,7 @@ def official_hit(conn: sqlite3.Connection, eid: int,
                      FROM posts p
                     WHERE p.is_local = 1 AND p.published_at BETWEEN ? AND ?
                       AND ({ent_sql}) AND ({ph_sql})
-                    ORDER BY p.published_at LIMIT 40""")
+                    ORDER BY p.published_at LIMIT 60""")
         args = ([since + " 00:00:00", (until or since) + " 23:59:59"]
                 + [f"%{e}%" for e in ents] + [f"%{p}%" for p in OFFICIAL_PHRASES])
         try:
@@ -191,19 +198,57 @@ def official_hit(conn: sqlite3.Connection, eid: int,
             pass
 
     cands.sort(key=lambda r: r["published_at"] or "")
-    relay = None
+    seen_url = set()
+    seen_nick: dict[str, str] = {}
+    seen_ph: set[str] = set()
+    out: list[dict] = []
     for r in cands:
         ct = r["ct"] or ""
-        if not any(x in ct for x in OFFICIAL_PHRASES):
+        # 营销号蹭话题：正文只有话题词 + 「来智搜看看/网页链接」，不算官方口径推进
+        if any(x in ct for x in ("智搜", "网页链接", "戳链接", "看更多",
+                                 "抖音小助手", "媒体人精选", "@所有人")):
             continue
-        item = {"at": r["published_at"], "platform": r["platform"],
-                "nick": r["nickname"], "url": r["url"], "text": ct,
-                "tier": _tier(ct, r["nickname"])}
-        if item["tier"] == "official":
-            return item
-        if relay is None:
-            relay = item
-    return relay
+        if len(re.sub(r"[#\s@]+", "", ct)) < 30:
+            continue                   # 去掉话题词后没剩几个字，就是蹭 tag
+        ph = [x for x in RESOLVE_PHRASES if x in ct] or [x for x in RELAY_PHRASES if x in ct]
+        if not ph:
+            continue
+        url = r["url"] or ""
+        if url and url in seen_url:
+            continue
+        new = [x for x in ph if x not in seen_ph]
+        if out and not new:            # 措辞没有推进，不重复记节点
+            continue
+        _tier_v = _tier(ct, r["nickname"])
+        _nk = str(r["nickname"] or "")
+        # 同一账号的重复转述只留最早一条（实测同一家媒体 17 分钟内连发两条，
+        # 内容同义），除非档位从转述升到了官方处置
+        if _nk in seen_nick and seen_nick[_nk] == _tier_v:
+            continue
+        seen_nick[_nk] = _tier_v
+        seen_ph.update(ph)
+        if url:
+            seen_url.add(url)
+        out.append({"at": r["published_at"], "platform": r["platform"],
+                    "nick": r["nickname"], "url": r["url"], "text": ct,
+                    "tier": _tier_v,
+                    "phrases": [x for x in ph if x in new][:3] or ph[:2]})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def official_hit(conn: sqlite3.Connection, eid: int,
+                 ents: list[str] | None = None,
+                 since: str | None = None, until: str | None = None) -> dict | None:
+    """官方/权威发声的最早一条（兼容旧调用，内部走 official_track）。"""
+    tr = official_track(conn, eid, ents, since, until, limit=4)
+    if not tr:
+        return None
+    for x in tr:                      # 有处置表述的优先，没有就给最早那条转述
+        if x["tier"] == "official":
+            return x
+    return tr[0]
 
 
 def media_hit(conn: sqlite3.Connection, ents: list[str],
@@ -243,7 +288,7 @@ _CN_DATE = re.compile(r"(?:(20\d{2})\s*年)?\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日
 
 
 def background_date(conn: sqlite3.Connection, eid: int, first_ct: str,
-                    first_day: str) -> tuple[str, int] | None:
+                    first_day: str, until: str | None = None) -> tuple[str, int] | None:
     """旧案事发日候选：返回 (日期, 距首现天数)。
 
     首帖正文优先；首帖没有日期时（实测「金屋大厦火灾」首帖只有 160 字摘要），
@@ -256,8 +301,9 @@ def background_date(conn: sqlite3.Connection, eid: int, first_ct: str,
         try:
             rows = conn.execute(
                 """SELECT substr(p.content, 1, 400) AS ct FROM event_posts ep
-                     JOIN posts p ON p.id = ep.post_id WHERE ep.event_id = ?""",
-                (eid,)).fetchall()
+                     JOIN posts p ON p.id = ep.post_id
+                    WHERE ep.event_id = ? AND p.published_at <= ?""",
+                (eid, (until or first_day) + " 23:59:59")).fetchall()
         except sqlite3.OperationalError:
             rows = []
         for r in rows:
@@ -349,17 +395,22 @@ def timeline(conn: sqlite3.Connection, eid: int, day: str | None = None,
     except sqlite3.OperationalError:
         drow = []
     days = [{"day": r["day"], "new_posts": int(r["new_posts"] or 0),
-             "day_heat": int(r["day_heat"] or 0)} for r in drow]
+             "day_heat": int(r["day_heat"] or 0),
+             "cum_posts": int(r["cum_posts"] or 0)} for r in drow]
     if not days:
         return None
 
     peak_posts = max(days, key=lambda d: d["new_posts"])
     peak_heat = max(days, key=lambda d: d["day_heat"])
+    # 首帖也按截止日截断：回看 11-27 时，若首帖是 11-26 的仍应取 11-26，
+    # 但后期补挂进来的更早帖不能越过截止日
     first = conn.execute(
         """SELECT p.published_at, p.platform, p.nickname, p.url,
                   substr(p.content, 1, 400) AS ct
              FROM event_posts ep JOIN posts p ON p.id = ep.post_id
-            WHERE ep.event_id = ? ORDER BY p.published_at LIMIT 1""", (eid,)).fetchone()
+            WHERE ep.event_id = ? AND p.published_at <= ?
+            ORDER BY p.published_at LIMIT 1""",
+        (eid, day + " 23:59:59")).fetchone()
 
     # 回落：新帖量跌到峰值 30% 以下，且此后不再回到峰值 50% 以上。
     # 只在事件已转 cooling 时才算——发酵中的事件说「此后未再反弹」是错的
@@ -385,7 +436,10 @@ def timeline(conn: sqlite3.Connection, eid: int, day: str | None = None,
         return None
 
     ents = official_cores(ev["name"], ev["keywords"])
-    off = official_hit(conn, eid, ents, _since, _until)
+    track = official_track(conn, eid, ents, _since, _until)
+    off = None
+    if track:
+        off = next((x for x in track if x["tier"] == "official"), track[0])
     med = media_hit(conn, ents, _since, _until)
     if off and med and _fmt_day(med["at"]) <= _fmt_day(off["at"]):
         med = None                                   # 官媒稿早于官方口径时才有独立价值
@@ -402,7 +456,7 @@ def timeline(conn: sqlite3.Connection, eid: int, day: str | None = None,
     }]
     # 旧案背景：正文写到的事发日，比进入采集早 7 天以上才单列
     _first_day = _fmt_day(first["published_at"] if first else ev["first_seen"])
-    _bkg = background_date(conn, eid, (first["ct"] if first else "") or "", _first_day)
+    _bkg = background_date(conn, eid, (first["ct"] if first else "") or "", _first_day, day)
     if _bkg:
         bkg, gap = _bkg
         nodes.insert(0, {
@@ -442,15 +496,26 @@ def timeline(conn: sqlite3.Connection, eid: int, day: str | None = None,
             "kind": "media", "title": f"官媒报道（{med['nick']}）",
             "text": _clip(med["text"], 80), "url": med["url"],
         })
-    if off and not (first and off["url"] and off["url"] == first["url"]):
-        label = ("官方发声（处置/结论）" if off["tier"] == "official"
-                 else "官方口径出现（媒体或账号转述）")
+    # 官方口径按演进链出节点：第一条「首次回应」，之后每有措辞推进就单列一条
+    first_url = first["url"] if first else None
+    for i, o in enumerate(track):
+        if first and o["url"] and o["url"] == first_url:
+            continue
+        if i == 0:
+            label = ("官方首次发声（处置/结论）" if o["tier"] == "official"
+                     else "官方口径首次出现（媒体转述）")
+        else:
+            ph = "、".join(o.get("phrases") or [])
+            if o["tier"] == "official":
+                label = f"官方处置推进（{ph}）" if ph else "官方处置推进"
+            else:
+                label = f"媒体跟进转述（{ph}）" if ph else "媒体跟进转述"
         nodes.append({
-            "date": _fmt_day(off["at"]), "time": (off["at"] or "")[11:16],
-            "kind": "official" if off["tier"] == "official" else "relay",
+            "date": _fmt_day(o["at"]), "time": (o["at"] or "")[11:16],
+            "kind": "official" if o["tier"] == "official" else "relay",
             "title": label,
-            "text": f"{off['platform']} @{off['nick']}：{_clip(off['text'], 80)}",
-            "url": off["url"],
+            "text": f"{o['platform']} @{o['nick']}：{_clip(o['text'], 80)}",
+            "url": o["url"],
         })
     if fall:
         nodes.append({
@@ -459,14 +524,21 @@ def timeline(conn: sqlite3.Connection, eid: int, day: str | None = None,
             "text": f"当日新帖 {fall['n']} 帖，降至峰值的 {fall['pct']}%，此后未再反弹",
             "url": None,
         })
+    # 累计数与最近一条都按截止日重算：回看 11-27 时不能报「累计 229 帖（含 12-01 的帖）」
+    _cum = days[-1]["cum_posts"] or sum(d["new_posts"] for d in days)
+    _last = conn.execute(
+        """SELECT p.published_at FROM event_posts ep JOIN posts p ON p.id = ep.post_id
+            WHERE ep.event_id = ? AND p.published_at <= ?
+            ORDER BY p.published_at DESC LIMIT 1""",
+        (eid, day + " 23:59:59")).fetchone()
+    _last_at = (_last["published_at"] if _last else ev["last_seen"]) or ""
     nodes.append({
-        "date": _fmt_day(ev["last_seen"]) or day,
-        "time": (ev["last_seen"] or "")[11:16],
+        "date": _fmt_day(_last_at) or day,
+        "time": _last_at[11:16],
         "kind": "now",
         "title": "当前状态：" + {"active": "发酵中", "cooling": "降温中",
                                 "closed": "已平息"}.get(ev["status"], ev["status"]),
-        "text": f"累计 {ev['posts_total']} 帖，最近一条 {_fmt_day(ev['last_seen'])} "
-                f"{(ev['last_seen'] or '')[11:16]}",
+        "text": f"累计 {_cum} 帖，最近一条 {_fmt_day(_last_at)} {_last_at[11:16]}",
         "url": None,
     })
     nodes.sort(key=lambda n: (n["date"], n["time"] or "12:00"))
@@ -476,25 +548,30 @@ def timeline(conn: sqlite3.Connection, eid: int, day: str | None = None,
     return {"eid": eid, "name": ev["name"], "status": ev["status"],
             "summary": _clip(ev["summary"], 60),
             "days": days, "nodes": nodes, "hot": hot, "official": off,
-            "media": med, "fall": fall,
+            "official_track": track, "media": med, "fall": fall,
             "peak": {"posts_day": peak_posts["day"], "posts": peak_posts["new_posts"],
                      "heat_day": peak_heat["day"], "heat": peak_heat["day_heat"]}}
 
 
-# 节点保留优先级（2026-12-04）：节点多于上限时按这个顺序砍。峰值与回落必须留——
-# 用户要的就是「哪天量掉下来」，先砍掉 fall 只留热搜等于答非所问。
-NODE_PRIORITY = ("background", "first", "hot", "media", "official", "relay",
-                 "peak", "fall", "now")
+# 节点保留优先级（2026-12-04 二次调整）：官方演进链会一次挂出 3-4 条节点，
+# 若官方排在峰值/回落之前，超限时会先把「哪天量掉下来」砍掉，答非所问。
+# 现在的顺序 = 用户问题的先后：什么时候起 → 什么时候上热搜 → 峰在哪 → 哪天掉 → 官方怎么变。
+NODE_PRIORITY = ("background", "first", "hot", "peak", "fall",
+                 "official", "relay", "media", "now")
 
 
 def trim_nodes(nodes: list[dict], n: int = 8) -> list[dict]:
-    """节点超限时按优先级保留，再按时间排回去（now 收尾）。"""
+    """节点超限时按优先级保留，再按时间排回去（now 收尾）。now 永远保留。"""
     if len(nodes) <= n:
         return nodes
+    tail = [x for x in nodes if x["kind"] == "now"]
+    body = [x for x in nodes if x["kind"] != "now"]
     keep: list[dict] = []
     for k in NODE_PRIORITY:
-        keep += [x for x in nodes if x["kind"] == k]
-    out = keep[:n]
+        if k == "now":
+            continue
+        keep += [x for x in body if x["kind"] == k]
+    out = keep[:max(1, n - len(tail))] + tail
     out.sort(key=lambda x: (x["date"], x["time"] or "12:00"))
     out.sort(key=lambda x: 1 if x["kind"] == "now" else 0)
     return out
