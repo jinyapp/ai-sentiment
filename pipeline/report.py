@@ -1827,6 +1827,16 @@ def build_report(conn, day: str, now: datetime | None = None,
         pool = llm_evs + topic_evs + singles_all
         track_items = _lc_tracking(conn, day)
         ledger_items = _lc_ledger(conn, day)
+        # 事件时间线（2026-12-04）：点进一条事件应能看到「哪天起、哪天上的热搜、
+        # 官方什么时候表态、哪天量掉下来」。抽不到就不出现，不推断补位。
+        try:
+            from event_timeline import timeline as _tl_build, brief as _tl_brief
+            for _v in ledger_items:
+                _tl = _tl_build(conn, _v["eid"], day)
+                _v["tl"] = _tl
+                _v["tl_brief"] = _tl_brief(_tl) if _tl else {}
+        except Exception as exc:  # noqa: BLE001 —— 时间线不可用不影响台账
+            print(f"[report] 事件时间线不可用: {type(exc).__name__}: {exc}")
     except Exception as exc:  # noqa: BLE001 —— 台账缺失/未回填的日期照常出报告
         print(f"[report] 事件生命周期标注不可用: {type(exc).__name__}: {exc}")
 
@@ -2029,6 +2039,32 @@ def build_report(conn, day: str, now: datetime | None = None,
                 lines += [f"> 其中 {_cooling_n} 条当日无新帖、但尚未平息（降温中）："
                           "降温≠了结，留意后续二次发酵。"]
             lines.append("")
+            # 重点事件时间线（2026-12-04）：表格只给「现在什么状态」，读者还要问
+            # 「中间发生了什么」。只挑「有过程」的几条——有热搜/官方口径/回落节点的
+            # 优先，其次跨天多的；当日刚冒头的单日事件节点只有「首现+峰值」，放进来
+            # 等于把表格抄一遍（实测 12-03 前 4 条全是单日新事件，无用）。
+            def _tl_rich(v):
+                _k = {n["kind"] for n in ((v.get("tl") or {}).get("nodes") or [])}
+                return (len(_k & {"hot", "official", "relay", "fall"}),
+                        int(v.get("day_index") or 1), int(v.get("cum_posts") or 0))
+
+            _tl_pick = sorted([v for v in ledger_items if v.get("tl")],
+                              key=_tl_rich, reverse=True)[:4]
+            if _tl_pick:
+                lines += ["#### 重点事件时间线", "",
+                          "> 时刻均为**本系统采集到的时间**，不等于事件真实发生时间"
+                          "（旧案被央媒重提时，首现日往往是报道日）。"
+                          "「官方口径」一行指采集到的最早一条含通报/回应/查处表述的帖，"
+                          "官方原发与媒体转述已分别标注。", ""]
+                for v in _tl_pick:
+                    _tl = v["tl"]
+                    _st = {"active": "发酵中", "cooling": "降温中"}.get(_tl["status"], _tl["status"])
+                    lines += [f"**{_esc(_tl['name'])}**（{_st} · 累计 {v['cum_posts']} 帖）", ""]
+                    for n in _tl["nodes"][:6]:
+                        _when = n["date"][5:] + (f" {n['time']}" if n["time"] else "")
+                        _tail = f"（[原文]({n['url']})）" if n.get("url") else ""
+                        lines.append(f"- `{_when}` **{_esc(n['title'])}** — {_esc(n['text'])}{_tail}")
+                    lines.append("")
         # 同城热搜独立板块已移除（2026-11-16 用户拍板）：榜单对照表与「榜上热议 /
         # 未转采集 / 域外流量池」脚注不再输出。热搜话题仍照常并入热点事件、
         # 参与热榜加权与转采集（hot_crawl），只是不再单独展示榜单本身。
@@ -2295,6 +2331,8 @@ def build_report(conn, day: str, now: datetime | None = None,
                 "rep": ({"platform": PLATFORM_NAME.get(v["rep"]["platform"], v["rep"]["platform"]),
                          "url": v["rep"]["url"] or ""}
                         if v.get("rep") else None),
+                # 时间线（2026-12-04）：页面点开一行看「哪天起/上热搜/官方表态/量掉下来」
+                "tl": v.get("tl_brief") or {},
             } for v in ledger_items],
             "insight": insight,
             # 词云（2026-10-28）：文档频率口径，属地帖，三桶
