@@ -311,6 +311,7 @@
   .tl-bar b{font-size:10px;color:var(--ink-3);font-family:var(--mono);font-weight:400}
   .tl-list{flex:1;min-width:0;list-style:none;margin:0;padding:0}
   .tl-main{flex:1;min-width:0}
+  .ev-body .tl-wrap{padding:6px 0 2px;gap:18px}
   .tl-sum{font-size:12px;color:var(--ink-2);line-height:1.5;padding:0 0 8px;
           border-bottom:1px dashed var(--line);margin-bottom:4px}
   .tl-n{display:flex;gap:10px;align-items:baseline;padding:5px 0;border-bottom:1px dashed var(--line);font-size:12.5px}
@@ -1224,6 +1225,11 @@
       "</div>" +
       '<div class="ev-body">' +
         (e.suggestion ? '<div class="lbl">处置建议</div><div class="sugg">' + esc(e.suggestion) + "</div>" : "") +
+        // 关键节点（2026-12-04）：与台账展开同一份时间线，让「点进一个事件」就能看
+        // 哪天起 / 哪天上热搜 / 官方何时处置 / 哪天量掉下来
+        (e.tl && e.tl.nodes && e.tl.nodes.length
+          ? '<div class="lbl">关键节点（本系统采集时间）</div>' + tlHtml(e.tl)
+          : "") +
         // 事件级评论聚合分析（2026-11-16）：event_comments.py 产出，复用大屏弹层的
         // wCmBlock（同 script 块函数声明提升可达）；浅色覆写见 .ev-body .cm-* 样式
         wCmBlock(e.cm_analysis) +
