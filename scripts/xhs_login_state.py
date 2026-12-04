@@ -7,8 +7,14 @@
 判据：`window.__INITIAL_STATE__.user.loggedIn`（Vue ref，取 .value）+ userInfo.nickname。
 必须用 MediaCrawler venv 跑（依赖 playwright）：
   vendor\\MediaCrawler\\.venv\\Scripts\\python.exe scripts\\xhs_login_state.py --json
-输出：{"logged_in": true|false|null, "nick": "...", "url": "...", "error": null}
+输出：{"logged_in": true|false|null, "captcha": bool, "nick": "...", "url": "...", "error": null}
   null = 页面未就绪/读不到（导航中、标签被关），调用方应按「未知」处理而不是「已登录」。
+  captcha=true = 落到了 xiaohongshu.com/website-login/captcha（verifyBiz=461）验证页。
+
+2026-12-04：区分「会话过期」与「461 验证页」。两者表现都是 logged_in 读不到，
+但处理方式不同——验证页是**账号级风控**，重新扫码也没用（扫完照样弹验证），
+只能人工过滑块 + 静默一段时间。以前全被记成 loggedIn=None/未知，保活每 3 小时
+继续打开页面、还在「已登录」时自动清冷却，等于自己把保护解开了。
 """
 from __future__ import annotations
 
@@ -26,6 +32,17 @@ JS_NICK = ("() => String((((((window.__INITIAL_STATE__||{}).user||{}).userInfo||
            ".nickname) || '')")
 
 
+def _is_captcha(url: str | None) -> bool:
+    """是不是 461 验证页（滑块/验证码）。
+
+    实测 URL 形态（2026-12-04）：
+      /website-login/captcha?redirectPath=...&verifyType=217&verifyBiz=461&verifyUuid=...
+    另外登录失效时的跳转也带 /website-login/，那种要算「未登录」而不是「验证页」。
+    """
+    u = (url or "").lower()
+    return "captcha" in u or "verifybiz=461" in u
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--json", action="store_true")
@@ -35,9 +52,12 @@ def main() -> int:
     ap.add_argument("--reload", action="store_true",
                     help="读状态前先刷新页面（2026-12-03：常开标签的 __INITIAL_STATE__ 是登录前的旧快照，"
                          "刚扫码完不刷新会一直读到 false，把采集闸误判成未登录）")
+    ap.add_argument("--reload-on-unknown", action="store_true",
+                    help="只在读不到状态时补刷一次再读（2026-12-04 默认走这个：常态下省掉一次完整页面请求，"
+                         "验证态下也不会反复刷）")
     args = ap.parse_args()
 
-    out = {"logged_in": None, "nick": "", "url": None, "error": None}
+    out = {"logged_in": None, "captcha": False, "nick": "", "url": None, "error": None}
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
@@ -87,9 +107,28 @@ def main() -> int:
                     except Exception as e:  # noqa: BLE001
                         out["error"] = f"reload failed: {str(e)[:120]}"
                 raw = page.evaluate(JS_LOGGED)
-                out["logged_in"] = (raw == "true") if raw in ("true", "false") else None
-                if out["logged_in"]:
-                    out["nick"] = page.evaluate(JS_NICK)
+                # 落到验证页时 __INITIAL_STATE__ 里根本没有 user，读出来是 null
+                if not (raw in ("true", "false")) and args.reload_on_unknown and not args.reload:
+                    try:
+                        page.reload(wait_until="domcontentloaded", timeout=30000)
+                        page.wait_for_timeout(3500)
+                        raw = page.evaluate(JS_LOGGED)
+                    except Exception as e:  # noqa: BLE001
+                        out["error"] = f"reload failed: {str(e)[:120]}"
+                out["url"] = page.url
+                out["captcha"] = _is_captcha(out["url"])
+                if out["captcha"]:
+                    # 验证页 → 明确判「不可用」，别留 null 让上层当「未知、照跑」
+                    out["logged_in"] = False
+                    out["error"] = "captcha"
+                elif "/website-login" in (out["url"] or "").lower():
+                    # 被踢到登录页（无验证码）→ 会话真过期，需要扫码
+                    out["logged_in"] = False
+                    out["error"] = "login_page"
+                else:
+                    out["logged_in"] = (raw == "true") if raw in ("true", "false") else None
+                    if out["logged_in"]:
+                        out["nick"] = page.evaluate(JS_NICK)
             b.close()
     except Exception as e:  # noqa: BLE001
         out["error"] = str(e)[:200]

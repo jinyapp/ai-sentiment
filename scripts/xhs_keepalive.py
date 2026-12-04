@@ -67,11 +67,11 @@ def _cdp_alive(port: int) -> bool:
         return False
 
 
-def _read_state() -> dict:
+def _read_state(reload_flag: str = "--reload-on-unknown") -> dict:
     env = os.environ.copy()
     env["TEMP"] = env["TMP"] = str(ROOT / ".tmp")
     try:
-        r = subprocess.run([sys.executable, str(STATE_PY), "--json", "--reload"],
+        r = subprocess.run([sys.executable, str(STATE_PY), "--json", reload_flag],
                            cwd=str(ROOT), capture_output=True, text=True,
                            timeout=180, env=env)
     except subprocess.TimeoutExpired:
@@ -85,9 +85,32 @@ def _read_state() -> dict:
         return {"logged_in": None, "error": lines[-1][:160]}
 
 
-def _clear_cooldown() -> str:
-    """清 xhs 的风控冷却 + 熔断闩；返回可读结果（写台账用）。"""
+def _last_trip_age_h() -> float | None:
+    """距 xhs 最近一次熔断（真实被平台挡）多少小时；读不到返回 None。"""
+    try:
+        import risk_control as rc
+        st = rc.breaker()._state  # noqa: SLF001 —— 只读，不写
+        ts = (st.get("xhs:search") or {}).get("last_trip_at") \
+            or (st.get("xhs:detail") or {}).get("last_trip_at")
+        if not ts:
+            return None
+        from datetime import datetime as _dt
+        return (_dt.now() - _dt.strptime(ts, "%Y-%m-%d %H:%M:%S")).total_seconds() / 3600.0
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _clear_cooldown(min_age_h: float = 12.0, force: bool = False) -> str:
+    """清 xhs 的风控冷却 + 熔断闩；返回可读结果（写台账用）。
+
+    2026-12-04 加门槛：以前只要探到「已登录」就无条件清，于是冷却刚拦下、
+    保活 3 小时后又把它解开，下一轮搜索再去撞 461，越撞越重——保护被自己拆了。
+    现在只有「距上次真实熔断 ≥ min_age_h 小时」或显式 --force-clear 才清。
+    """
     out = []
+    age = _last_trip_age_h()
+    if not force and age is not None and age < min_age_h:
+        return f"冷却未满 {min_age_h:.0f}h（上次熔断 {age:.1f}h 前）· 保留"
     try:
         f = ROOT / "logs" / "risk_cooldown.json"
         if f.exists():
@@ -132,9 +155,34 @@ def _last_logged_state(days: int = 1) -> str:
         return ""
 
 
+def _last_run_age_h() -> float | None:
+    """距上一次保活探测多少小时（读 run_log 的最近一条 xhs_keepalive）。"""
+    try:
+        from db import get_conn
+        conn = get_conn()
+        r = conn.execute(
+            "SELECT ts FROM run_log WHERE kind='xhs_keepalive' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        conn.close()
+        if not r or not r["ts"]:
+            return None
+        from datetime import datetime as _dt
+        return (_dt.now() - _dt.fromisoformat(str(r["ts"])[:19])).total_seconds() / 3600.0
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--force-clear", action="store_true",
+                    help="无视 12h 门槛，立即清 xhs 冷却/熔断（人工过完滑块、确认能用时再用）")
+    ap.add_argument("--silence-h", type=float, default=12.0,
+                    help="命中 461 验证页后静默多少小时内不再探测（默认 12h）")
+    ap.add_argument("--min-interval-h", type=float, default=6.0,
+                    help="两次探测的最小间隔（默认 6h）。计划任务每 3h 叫一次，"
+                         "靠这个自己降到 6h——改任务触发器要管理员，改这里不用")
+    ap.add_argument("--force", action="store_true", help="无视最小间隔，立即探测")
     args = ap.parse_args()
     port = _port()
 
@@ -143,14 +191,46 @@ def main() -> int:
         print("[xhs-keepalive] CDP Chrome 未在线（端口 %d）→ 跳过" % port)
         return 0
 
+    # 最小间隔：计划任务是 3h 一次，但每次探测都是一次真实页面请求。健康态下没必要
+    # 这么勤，6h 足够发现掉线；401/461 之后再加下面的 12h 静默。
+    if not (args.force or args.force_clear):
+        age = _last_run_age_h()
+        if age is not None and age < args.min_interval_h:
+            print(f"[xhs-keepalive] 距上次探测 {age:.1f}h < {args.min_interval_h:.0f}h → 跳过")
+            return 0
+
+    # 验证态静默：461 验证页上每 3 小时开一次页面只是继续喂风控
+    try:
+        last = ALERT_FILE.read_text(encoding="utf-8").splitlines()[0] if ALERT_FILE.exists() else ""
+    except OSError:
+        last = ""
+    if last.startswith("captcha ") and not args.force_clear:
+        try:
+            ts = datetime.strptime(last[8:27], "%Y-%m-%d %H:%M:%S")
+            age_h = (datetime.now() - ts).total_seconds() / 3600.0
+            if age_h < args.silence_h:
+                print(f"[xhs-keepalive] 验证页静默中（{age_h:.1f}h / {args.silence_h:.0f}h）→ 本轮不探测")
+                return 0
+        except ValueError:
+            pass
+
     st = _read_state()
     li = st.get("logged_in")
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+    if st.get("captcha"):
+        msg = ("小红书账号处于 461 验证页（滑块/验证码），重新扫码无效——"
+               "需在专用 Chrome 窗口里人工过验证，之后跑 scripts\\xhs_keepalive.py --force-clear")
+        _write_state("captcha", msg)
+        _log(f"captcha {now} url={st.get('url')}")
+        print(f"[xhs-keepalive] {now} 461 验证页 → 静默 {args.silence_h:.0f}h，不清冷却")
+        return 0
+
     if li is True:
         _write_state("ok", f"nick={st.get('nick') or '-'}")
         # 登录态有效 → 清掉该平台的风控冷却/熔断闩，否则扫码恢复了也要白等到冷却结束
-        cleared = _clear_cooldown()
+        # （2026-12-04：加 12h 门槛 / --force-clear，见 _clear_cooldown 注释）
+        cleared = _clear_cooldown(force=args.force_clear)
         # 同步 cookie：CDP 里 web_session 会被平台周期轮换，文件版不能落后太多
         synced = ""
         try:

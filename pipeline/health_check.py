@@ -686,9 +686,12 @@ def _xhs_keepalive_state() -> dict:
     except Exception:  # noqa: BLE001 —— 告警自身绝不打断体检
         return out
     first = txt.split(" ", 1)[0] if txt else ""
-    if first in ("ok", "alert"):
+    if first in ("ok", "alert", "captcha"):
         rest = txt[len(first):].strip()
-        out.update(state=first, ts=rest[:19] or None, msg=rest[19:].strip()[:120])
+        # captcha（2026-12-04：461 验证页）= 账号级风控，比「未登录」更该告警，
+        # 统一按 alert 输出，msg 里保留「需人工过滑块」的原话。
+        out.update(state=("alert" if first == "captcha" else first),
+                   ts=rest[:19] or None, msg=rest[19:].strip()[:120])
         return out
     # 旧格式（无状态词）：含「需扫码」按告警处理，否则忽略
     out.update(state=("alert" if "需扫码" in txt else None), ts=None, msg=txt[:120])

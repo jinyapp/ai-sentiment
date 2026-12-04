@@ -113,6 +113,18 @@ def select_tiers(conn, day: str, platforms: list[str] | None = None) -> dict:
     rows = [dict(r) for r in rows]
     if platforms:
         rows = [r for r in rows if r["platform"] in platforms]
+    # 2026-12-04：整平台豁免评论采集。xhs 的评论接口与搜索共用同一账号风控池，
+    # 而它的帖量极小（12-03 仅 14 帖属地），为 100 多条评论去撞 461 不值。
+    # 想恢复：把这个平台从 comments.exclude_platforms 里删掉即可。
+    _ex = set(cfg.get("exclude_platforms") or [])
+    if _ex:
+        dropped = [r for r in rows if r["platform"] in _ex]
+        rows = [r for r in rows if r["platform"] not in _ex]
+        if dropped:
+            by_pf: dict[str, int] = {}
+            for r in dropped:
+                by_pf[r["platform"]] = by_pf.get(r["platform"], 0) + 1
+            print(f"[tiers] 豁免评论采集：{by_pf}（comments.exclude_platforms）")
     rows.sort(key=lambda r: score(r["cc"], r["lk"], r["sh"], w), reverse=True)
     for i, r in enumerate(rows):
         r["_rank"] = i + 1
@@ -271,6 +283,25 @@ def print_plan(day: str, sel: dict, est: dict) -> None:
 
 # ---------------------------------------------------------------- 执行
 
+def expand_tiers(tiers: list[str]) -> list[str]:
+    """档位别名展开（2026-12-04）。
+
+    full  = 「全量档」这一组，包含 full(1~3 名) + full2(4~10 名) 两段。
+    计划任务里写的是 `-Tiers full`，而改任务动作需要管理员（当前进程没有权限），
+    所以在代码里展开——否则 4~10 名会掉回 deep 的 100 条上限，方案乙等于白做。
+    想只跑前 3 名写 `-Tiers full1`。
+    """
+    out: list[str] = []
+    for t in tiers or []:
+        if t == "full":
+            out += ["full", "full2"]
+        elif t == "full1":
+            out.append("full")
+        else:
+            out.append(t)
+    return list(dict.fromkeys(out))
+
+
 def run(conn, day: str, tiers: list[str] | None = None,
         platforms: list[str] | None = None, budget_min: float | None = None) -> dict:
     """按档采集。tiers 缺省 = full,deep,base（rand 随 base 一起）。"""
@@ -284,6 +315,8 @@ def run(conn, day: str, tiers: list[str] | None = None,
     hour = datetime.now().hour
     if tiers is None:
         tiers = ["full", "full2", "deep", "base", "rand"]
+    else:
+        tiers = expand_tiers(tiers)
     gated = []
     for t in list(tiers):
         oh = (cfg.get(t) or {}).get("only_hours")
@@ -354,6 +387,10 @@ def main() -> int:
     tiers = [x.strip() for x in a.tiers.split(",")] if a.tiers else None
     conn = get_conn()
     sel = select_tiers(conn, day, pfs)
+    if tiers:
+        # 干跑也要跟执行同口径（full 展开成 full+full2），否则表里永远显示全部档，
+        # 看不出「今晚实际会抓哪几档」。
+        sel = {t: v for t, v in sel.items() if t in expand_tiers(tiers)}
     print_plan(day, sel, estimate(sel))
     if a.run:
         run(conn, day, tiers=tiers, platforms=pfs, budget_min=a.budget_min)

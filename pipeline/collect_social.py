@@ -112,7 +112,7 @@ def xhs_logged_in() -> bool | None:
     if not (MC_PY.exists() and state_py.exists()):
         return None
     try:
-        r = subprocess.run([str(MC_PY), str(state_py), "--json", "--reload"],
+        r = subprocess.run([str(MC_PY), str(state_py), "--json", "--reload-on-unknown"],
                            cwd=str(ROOT), capture_output=True, text=True,
                            timeout=120, env={**os.environ, **_tmp_env()})
     except (subprocess.TimeoutExpired, OSError) as e:
@@ -125,6 +125,11 @@ def xhs_logged_in() -> bool | None:
         d = json.loads(line[-1])
     except json.JSONDecodeError:
         return None
+    if d.get("captcha"):
+        # 461 验证页 = 账号级风控。别再重试、别重扫（扫完照样弹），留给人工过滑块。
+        print("[xhs] 账号处于 461 验证页（滑块/验证码）→ 跳过本平台；"
+              "在专用 Chrome 里人工过验证后跑 scripts\\xhs_keepalive.py --force-clear")
+        return False
     v = d.get("logged_in")
     if v is True or v is False:
         return v
@@ -560,7 +565,10 @@ _RISK_MARKERS = ("461", "216", "blocked", "captcha", "登录已过期", "datafet
 # 冷却时长按平台分级：xhs 461/216 最重（216=账号级→当日停跑到次日 00:00）；
 # wb blocked 常为评论端点软封/空帖误报 → 短冷却；dy 中。
 RISK_COOLDOWN_FILE = ROOT / "logs" / "risk_cooldown.json"
-_COOLDOWN_H = {"xhs": 4.0, "wb": 2.0, "dy": 4.0}
+_COOLDOWN_H = {"xhs": 24.0, "wb": 2.0, "dy": 4.0}
+# xhs 2026-12-04 由 4h 提到 24h：461 落的是**验证页**（verifyBiz=461），属账号级风控，
+# 4 小时连滑块都没人过就自动解冻，第二天接着撞——实测 12-03/12-04 连续两天同一枚会话被拦。
+# 账号恢复只能靠人工过验证，冷却的职责是「别在坏号上继续打」，所以给足 24h。
 
 
 def _next_midnight(now: datetime) -> datetime:
