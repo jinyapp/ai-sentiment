@@ -25,6 +25,6 @@ if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir -Forc
 $logFile = Join-Path $logDir "comment_analyze.log"
 
 "=== 开始 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Out-File -Append -FilePath $logFile -Encoding utf8
-& $py (Join-Path $root "pipeline\comment_analyze.py") --budget 1500 2>&1 |
+& $py (Join-Path $root "pipeline\comment_analyze.py") --budget 3000 2>&1 |
     Out-File -Append -FilePath $logFile -Encoding utf8
 "=== 结束 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Out-File -Append -FilePath $logFile -Encoding utf8

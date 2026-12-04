@@ -1669,14 +1669,22 @@ def build_report(conn, day: str, now: datetime | None = None,
                "- 采集渠道：本窗口无「本地定向词」采集（全部来自通用主题词/热榜），"
                "定向命中率不可计算"),
               f"- 窗口内相关评论 **{comments_n}** 条（仅属地相关帖子；平台侧标称 "
-              f"{plat_cm} 条，差额为未补采/平台折叠部分，非「无人讨论」）"]
+              f"{plat_cm} 条，**采集覆盖 {comments_n * 100 // max(plat_cm, 1)}%**，"
+              f"差额为平台折叠/未补采部分，非「无人讨论」）"]
     if comments_n and cm_judged:
         # P2-2：抽样估计。绝不把「已判 M 条」的分布写成「评论区 X%」——分母是全量评论
         # 时那是造假，分母是样本时必须标出抽样方式。两档差 <15pp 合并报（实测两档无
         # 显著差异，分开列只是噪音）；≥15pp 才拆开并以随机档为准。
         n_j = max(cm_judged, 1)
-        head = (f"- 评论情绪（**抽样估计**，非全量；属地域内共 {comments_n} 条评论，"
+        # 全量判定档（2026-12-04）：分层采集 + 全量判后，'all' 档就是全部评论，
+        # 再写「抽样估计」是低估口径。判据：'all' 档已判条数≥已判总数 90%。
+        _all_n = sum((by_kind := cm_sample["by_kind"]).get("all", {}).values())
+        full_judged = bool(_all_n) and _all_n >= cm_judged * 0.9
+        head = (f"- 评论情绪（**全量判定**；属地域内共 {comments_n} 条评论，"
                 f"已判 {cm_judged} 条 = {cm_judged / max(comments_n, 1):.0%}）："
+                if full_judged else
+                f"- 评论情绪（**抽样估计**，非全量；属地域内共 {comments_n} 条评论，"
+                f"已判 {cm_judged} 条 = {cm_judged / max(comments_n, 1):.0%}）：") + (
                 f"🟢 正面 {cm_dist['pos'] * 100 // n_j}%"
                 f" · ⚪ 中性 {cm_dist['neu'] * 100 // n_j}%"
                 f" · 🔴 负面 {cm_dist['neg'] * 100 // n_j}%")

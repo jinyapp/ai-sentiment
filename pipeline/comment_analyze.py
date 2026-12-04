@@ -59,6 +59,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gbk_guard  # noqa: F401  (计划任务 GBK 控制台守卫)
 import llm  # noqa: E402
+import risk_control as rc_ctl  # noqa: E402  (读 comments.judge.mode)
 from db import get_conn, log_run, now_iso  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -76,6 +77,12 @@ RAND_N_RISKY = 5
 RISK_THRESHOLD = 0.5   # analyses.risk 达到此值视为高风险帖
 MIN_CM_LEN = 4         # 太短的评论（表情/"哈哈"）没有判定价值，省 token
 BATCH = 12             # 一次 LLM 调用打包多少条评论
+# 全量判定档（2026-12-04）：分层采集把前 10 帖的评论采全（单帖可达 2000+ 条），
+# 若仍按 hot5/rand2 抽样，就是「采了不判」——报告里 4000 条只判了 200 条，
+# 负面率还是建立在 5% 样本上，采集白花钱。--all / comments.judge.mode=all 时
+# 该帖**全部**评论送判，sample_kind 记 'all'（报告据此把「抽样估计」改成「全量判定」）。
+ALL_BATCH = 20         # 全量档一次打包条数：20 条/次时单条评论仍只占 ~40 token，
+                       # 再高则一批 JSON 解析失败会连带丢 30+ 条
 MAX_CM_CHARS = 110     # 单条评论截断长度
 DEFAULT_BUDGET = 4000  # 单轮最多判多少条评论（≈ 340 次调用 ≈ 20 分钟）
 INCREMENTAL_DAYS = 7   # 增量模式只看近 N 天的属地帖
@@ -122,12 +129,13 @@ def _h(key: str) -> str:
 
 
 def sample_comments(conn, post_id: str, hot_n: int, rand_n: int,
-                    skip_judged: bool = True) -> list[dict]:
+                    skip_judged: bool = True, all_mode: bool = False) -> list[dict]:
     """从一条帖子的评论里抽样本 → [{'id','content','liked_count','sample_kind'}]。
 
     高赞档：liked_count DESC 前 hot_n 条。
     随机档：**排除已选中的高赞条**后，按 md5(comment_id) 排序取前 rand_n 条。
     两档合并去重；任一条只出现一次（同一条不会被算两次情绪）。
+    all_mode=True：不抽样，全部未判评论送判，sample_kind='all'（全量判定档）。
     """
     rows = conn.execute(
         """SELECT c.id, c.content, c.liked_count, cs.sentiment
@@ -140,6 +148,9 @@ def sample_comments(conn, post_id: str, hot_n: int, rand_n: int,
         rows = [r for r in rows if not r["sentiment"]]
     if not rows:
         return []
+    if all_mode:
+        rows = sorted(rows, key=lambda r: (-(r["liked_count"] or 0), r["id"]))
+        return [{**dict(r), "sample_kind": "all"} for r in rows]
     hot = sorted(rows, key=lambda r: (-(r["liked_count"] or 0), r["id"]))[:hot_n]
     hot_ids = {r["id"] for r in hot}
     rest = [r for r in rows if r["id"] not in hot_ids]
@@ -242,7 +253,8 @@ def judge_batch(items: list[dict], topic: str = "") -> dict[str, dict] | None:
 
 
 def run(backfill: bool = False, budget: int = DEFAULT_BUDGET, limit: int | None = None,
-        dry_run: bool = False, redo: bool = False, post_ids: list[str] | None = None) -> dict:
+        dry_run: bool = False, redo: bool = False, post_ids: list[str] | None = None,
+        all_mode: bool = False) -> dict:
     """主流程：选帖 → 逐帖抽样 → 批量判 → 落库。返回统计。"""
     h_lo, h_hi = QUIET_HOURS
     if not backfill and not dry_run and h_lo <= datetime.now().hour < h_hi:
@@ -300,18 +312,20 @@ def run(backfill: bool = False, budget: int = DEFAULT_BUDGET, limit: int | None 
                 conn, p["id"],
                 HOT_N_RISKY if risky else HOT_N,
                 RAND_N_RISKY if risky else RAND_N,
-                skip_judged=not redo)
+                skip_judged=not redo, all_mode=all_mode)
             if not picked:
                 continue
             if dry_run:
+                kind_txt = ("全量档" if all_mode else
+                            f"hot {sum(1 for x in picked if x['sample_kind'] == 'hot')} / "
+                            f"rand {sum(1 for x in picked if x['sample_kind'] == 'rand')}")
                 print(f"  · [{n}/{len(posts)}] {p['id']} 抽 {len(picked)} 条"
-                      f"（{'风险帖' if risky else '普通帖'}："
-                      f"hot {sum(1 for x in picked if x['sample_kind'] == 'hot')} / "
-                      f"rand {sum(1 for x in picked if x['sample_kind'] == 'rand')}）")
+                      f"（{'风险帖' if risky else '普通帖'}：{kind_txt}）")
                 continue
+            batch_n = ALL_BATCH if all_mode else BATCH
             for it in picked:
                 pending.append(it)
-                if len(pending) >= BATCH:
+                if len(pending) >= batch_n:
                     flush()
             if judged >= budget:
                 print(f"[cm] 达到预算 {budget} 条，本轮提前收尾")
@@ -359,11 +373,14 @@ def coverage(conn=None) -> dict:
 def main() -> None:
     ap = argparse.ArgumentParser(description="评论抽样分析（P2-2）")
     ap.add_argument("--backfill", action="store_true", help="全量回填（不限时间）")
-    ap.add_argument("--budget", type=int, default=DEFAULT_BUDGET, help="本轮最多判多少条评论")
+    ap.add_argument("--budget", type=int, default=None,
+                    help="本轮最多判多少条评论（默认取 comments.judge.budget，兜底 4000）")
     ap.add_argument("--limit", type=int, default=None, help="最多处理多少条帖子（调试用）")
     ap.add_argument("--post", action="append", default=None, help="只处理指定 post_id（可多次）")
     ap.add_argument("--redo", action="store_true", help="已判过的也重判")
     ap.add_argument("--dry-run", action="store_true", help="只打印抽样计划，不调模型")
+    ap.add_argument("--all", action="store_true",
+                    help="全量判定：不抽样，每帖全部未判评论送判（配合分层采集）")
     ap.add_argument("--coverage", action="store_true", help="只打印覆盖度")
     args = ap.parse_args()
     if args.coverage:
@@ -374,8 +391,11 @@ def main() -> None:
             n = sum(v.values())
             print(f"  {k:<5} {n:>6} 条  " + "  ".join(f"{s} {v.get(s,0)}" for s in ("pos", "neg", "neu")))
         return
-    run(backfill=args.backfill, budget=args.budget, limit=args.limit,
-        dry_run=args.dry_run, redo=args.redo, post_ids=args.post)
+    all_mode = args.all or (rc_ctl.section("comments").get("judge") or {}).get("mode") == "all"
+    budget = args.budget or int((rc_ctl.section("comments").get("judge") or {})
+                               .get("budget", DEFAULT_BUDGET) or DEFAULT_BUDGET)
+    run(backfill=args.backfill, budget=budget, limit=args.limit,
+        dry_run=args.dry_run, redo=args.redo, post_ids=args.post, all_mode=all_mode)
 
 
 if __name__ == "__main__":
