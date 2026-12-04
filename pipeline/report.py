@@ -717,10 +717,11 @@ def _ev_json(e: dict) -> dict:
         "summary": re.sub(r"\s+", " ", str(e.get("summary") or ""))[:300],
         "suggestion": re.sub(r"\s+", " ", str(e.get("suggestion") or ""))[:300],
         "owner": str(e.get("owner") or ""),
-        "first_ts": str(e.get("first_ts") or ""),
-        # 生命周期（2026-10-27）：页面据此显示「新增 / 第N天」，与 markdown 同口径
+        "first_ts": str(e.get("first_ts") or ""),        # 生命周期（2026-10-27）：页面据此显示「新增 / 第N天」，与 markdown 同口径
         "life": _life_cell(e),
         "eid": e.get("eid"),
+        # 关键节点时间线（2026-12-04）：页面事件弹层里展开，与台账节同源
+        "tl": e.get("tl") or {},
         # 事件级评论聚合分析（2026-11-16）：event_comments.py 产出，页面事件弹层渲染；
         # 无记录（未跑批/单帖冷事件）为 None，前端不渲染该块
         "cm_analysis": _CM_ANALYSIS.get(str(e.get("eid") or "")) or None,
@@ -1827,14 +1828,51 @@ def build_report(conn, day: str, now: datetime | None = None,
         pool = llm_evs + topic_evs + singles_all
         track_items = _lc_tracking(conn, day)
         ledger_items = _lc_ledger(conn, day)
+        # 事件时间线缓存（2026-12-04）：台账、负面、热点、关注四个板块共用一份，
+        # 同一条事件只算一次（timeline 要扫成员帖正文抽日期，重复算会拖慢出报）。
+        _TL_FULL: dict = {}
+
+        def _tl_full(eid, status=None):
+            if not eid:
+                return None
+            key = (eid, status)
+            if key not in _TL_FULL:
+                try:
+                    from event_timeline import timeline as _tb
+                    _TL_FULL[key] = _tb(conn, int(eid), day, status)
+                except Exception as exc:  # noqa: BLE001 —— 时间线不可用不影响出报
+                    print(f"[report] 事件时间线不可用({eid}): {type(exc).__name__}: {exc}")
+                    _TL_FULL[key] = None
+            return _TL_FULL[key]
+
+        def _tl_br(t):
+            try:
+                from event_timeline import brief as _tbr
+                return _tbr(t) if t else {}
+            except Exception:
+                return {}
+
+        def _tl_nodes(nodes, n):
+            try:
+                from event_timeline import trim_nodes
+                return trim_nodes(nodes, n)
+            except Exception:
+                return nodes[:n]
+
+        def _with_tl(e: dict) -> dict:
+            """事件卡挂时间线：页面弹层里展开「关键节点」。"""
+            e = dict(e)
+            _t = _tl_full(e.get("eid"), e.get("status") or None)
+            if _t:
+                e["tl"] = _tl_br(_t)
+            return e
         # 事件时间线（2026-12-04）：点进一条事件应能看到「哪天起、哪天上的热搜、
         # 官方什么时候表态、哪天量掉下来」。抽不到就不出现，不推断补位。
         try:
-            from event_timeline import timeline as _tl_build, brief as _tl_brief
             for _v in ledger_items:
-                _tl = _tl_build(conn, _v["eid"], day)
-                _v["tl"] = _tl
-                _v["tl_brief"] = _tl_brief(_tl) if _tl else {}
+                _t = _tl_full(_v["eid"], _v.get("status"))
+                _v["tl"] = _t
+                _v["tl_brief"] = _tl_br(_t) if _t else {}
         except Exception as exc:  # noqa: BLE001 —— 时间线不可用不影响台账
             print(f"[report] 事件时间线不可用: {type(exc).__name__}: {exc}")
     except Exception as exc:  # noqa: BLE001 —— 台账缺失/未回填的日期照常出报告
@@ -2045,7 +2083,7 @@ def build_report(conn, day: str, now: datetime | None = None,
             # 等于把表格抄一遍（实测 12-03 前 4 条全是单日新事件，无用）。
             def _tl_rich(v):
                 _k = {n["kind"] for n in ((v.get("tl") or {}).get("nodes") or [])}
-                return (len(_k & {"hot", "official", "relay", "fall"}),
+                return (len(_k & {"background", "hot", "official", "media", "relay", "fall"}),
                         int(v.get("day_index") or 1), int(v.get("cum_posts") or 0))
 
             _tl_pick = sorted([v for v in ledger_items if v.get("tl")],
@@ -2053,14 +2091,17 @@ def build_report(conn, day: str, now: datetime | None = None,
             if _tl_pick:
                 lines += ["#### 重点事件时间线", "",
                           "> 时刻均为**本系统采集到的时间**，不等于事件真实发生时间"
-                          "（旧案被央媒重提时，首现日往往是报道日）。"
-                          "「官方口径」一行指采集到的最早一条含通报/回应/查处表述的帖，"
-                          "官方原发与媒体转述已分别标注。", ""]
+                          "（旧案被央媒重提时，首现日往往是报道日；帖文正文写到的"
+                          "事发日单列为「事发时间」节点）。「官方口径」一行指采集到的"
+                          "最早一条含通报/回应/查处表述的帖，官方处置与媒体转述已分别标注。", ""]
                 for v in _tl_pick:
                     _tl = v["tl"]
-                    _st = {"active": "发酵中", "cooling": "降温中"}.get(_tl["status"], _tl["status"])
+                    _st = {"active": "发酵中", "cooling": "降温中",
+                           "closed": "已平息"}.get(_tl["status"], _tl["status"])
                     lines += [f"**{_esc(_tl['name'])}**（{_st} · 累计 {v['cum_posts']} 帖）", ""]
-                    for n in _tl["nodes"][:6]:
+                    if _tl.get("summary"):
+                        lines += [f"> {_esc(_tl['summary'])}", ""]
+                    for n in _tl_nodes(_tl["nodes"], 7):
                         _when = n["date"][5:] + (f" {n['time']}" if n["time"] else "")
                         _tail = f"（[原文]({n['url']})）" if n.get("url") else ""
                         lines.append(f"- `{_when}` **{_esc(n['title'])}** — {_esc(n['text'])}{_tail}")
@@ -2277,11 +2318,11 @@ def build_report(conn, day: str, now: datetime | None = None,
                                  if str(e.get("risk") or "").startswith("高")),
                 "risk_mid": sum(1 for e in warn_evs
                                 if str(e.get("risk") or "").startswith("中")),
-                "items": [_ev_json(e) for e in warn_evs[:10]],
+                "items": [_ev_json(_with_tl(e)) for e in warn_evs[:10]],
             },
             "watch": {
                 "count": len(watch_evs),
-                "items": [_ev_json(e) for e in watch_evs[:10]],
+                "items": [_ev_json(_with_tl(e)) for e in watch_evs[:10]],
             },
             "hot": {
                 "count": len(hot_items),
@@ -2289,7 +2330,7 @@ def build_report(conn, day: str, now: datetime | None = None,
                 "topic": len(topic_evs),
                 "single": len(singles_all),
                 "single_quota": SINGLE_QUOTA,
-                "items": [_ev_json(e) for e in hot_items[:TOP_N]],
+                "items": [_ev_json(_with_tl(e)) for e in hot_items[:TOP_N]],
             },
             # 事件延续追踪（2026-10-27）：近 7 天出现过、本期无新帖、尚未平息的事件。
             "tracking": [{
