@@ -655,7 +655,8 @@ def last_risk_marker(platform: str, prefix: str = "crawl") -> str | None:
 
 def crawl_by_ids(platform: str, id_or_urls: list[str],
                  max_comments: int | None = None,
-                 stats_out: dict | None = None, budget_min: float | None = None) -> int:
+                 stats_out: dict | None = None, budget_min: float | None = None,
+                 sub_comments: bool = False) -> int:
     """detail 模式按指定 ID 直采帖子+评论：**评论补齐批 / 7 天热帖刷新的唯一通道**。
 
     wb/dy 传裸帖子 ID（posts.id 去掉平台前缀）；xhs 必须传完整笔记 URL（posts.url）。
@@ -729,6 +730,11 @@ def crawl_by_ids(platform: str, id_or_urls: list[str],
             if px_env:
                 env.update(px_env)
             env.update(rc_ctl.mc_env(enable_comments=True, profile=DETAIL_PROFILE))  # 本通道就是来抓评论的
+            # 楼中楼下钻（2026-12-04）：只有分层采集的 full 档会传 True。
+            # MediaCrawler 侧 base_config.ENABLE_GET_SUB_COMMENTS 默认 0，这里显式置 1；
+            # 不置时子进程继承不到该变量，行为与改造前完全一致。
+            if sub_comments:
+                env["MC_ENABLE_GET_SUB_COMMENTS"] = "1"
             try:
                 r = subprocess.run(cmd, cwd=MC_DIR, stdout=lf, stderr=subprocess.STDOUT,
                                    timeout=t_s, env=env)

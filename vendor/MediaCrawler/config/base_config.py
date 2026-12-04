@@ -153,7 +153,10 @@ CRAWLER_MAX_COMMENTS_COUNT_SINGLENOTES = 10
 
 # Whether to enable the mode of crawling second-level comments. By default, crawling of second-level comments is not enabled.
 # If the old version of the project uses db, you need to refer to schema/tables.sql line 287 to add table fields.
-ENABLE_GET_SUB_COMMENTS = False
+# ai-sentiment（2026-12-04 分层评论）：改为环境变量驱动，默认仍关。
+# 抖音 comment_count 含回复，热点帖主楼:回复 ≈ 1:3~1:5，只有 comment_tiers 的 full 档
+# 才置 MC_ENABLE_GET_SUB_COMMENTS=1；其余档保持 0，避免长尾帖白翻回复页。
+ENABLE_GET_SUB_COMMENTS = os.getenv("MC_ENABLE_GET_SUB_COMMENTS", "0") == "1"
 
 # word cloud related
 # Whether to enable generating comment word clouds

@@ -1,0 +1,323 @@
+"""评论分层采集（2026-12-04）：按热度把当日属地帖分成 full / deep / base 三档采集。
+
+## 为什么要有这个模块
+
+旧口径只看「重点帖（risk≥0.6 或互动≥1000）→ 50 条；其余 → 10 条」。12-03 实测：
+属地帖 627 条，标称评论 >0 的 195 帖，真正有评论行的只有 82 帖、632 行，
+对平台标称 5099 条覆盖 **12.4%**，平均每帖 7.7 条。报告里「632/5099」那一行
+看着像系统残废，实际不是过滤问题（`report._comment_sample` 只按 post_id 聚合，
+不筛评论者属地/内容），而是**采得太浅**。
+
+再往下拆，三个收窄环节：① 搜索批 max_comments=0（评论全走独立补齐批）；
+② 补齐批只覆盖剪枝后的部分帖；③ 单帖 10 条天花板。
+
+改法：按当日热度分档，热点帖吃全量，长尾帖保底 10 条。
+
+## 排序分
+
+score = Σ w·log10(1+n)，n 取 评论 / 赞 / 转。三项量纲差一个数量级（赞常是评论的 20 倍），
+直接相加会退化成「按赞排序」，热点帖的争议量被点赞数掩盖。
+
+12-03 实测：Top10 占标称评论 68%、Top30 占 82%；分档后合计覆盖 95%（原 12.4%）。
+
+## 全量档的两个坑（都在这处理）
+
+1. **楼中楼**：抖音 comment_count 含回复，`ENABLE_GET_SUB_COMMENTS` 默认关，
+   过去「全量」实际只拿主楼（12-03 的 2103 条帖实采 98 条，parent_id 全是 "0"）。
+   故 full 档传 `sub_comments=True`，其余档不开（长尾帖白翻回复页）。
+2. **翻页终止**：只靠 has_more 会被置顶热评反复返回卡到天亮。三个条件：
+   has_more=false / 连续 zero_gain_stop 页零新增 / 达 max_pages。
+
+## 对账
+
+每帖跑完写 `comment_crawl_log`（expected / fetched / main / sub / stop_reason）。
+没有这张表，「全量」就是一句无法证伪的话；报告要靠它印「前 10 实采率」。
+
+CLI:
+    python pipeline\\comment_tiers.py --date 2026-12-03 --plan          # 只算不抓
+    python pipeline\\comment_tiers.py --date 2026-12-03 --run --tiers full
+    python pipeline\\comment_tiers.py --date 2026-12-03 --run --tiers deep,base --platforms dy,wb
+"""
+from __future__ import annotations
+
+import argparse
+import random
+import sys
+from datetime import date as _date, datetime, timedelta
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import risk_control as rc_ctl  # noqa: E402
+from db import get_conn, log_run, now_iso  # noqa: E402
+from collect_social import crawl_by_ids  # noqa: E402
+
+# detail 通道的评论页码大小（估算请求量用；实际由平台接口决定）
+PAGE_SIZE = {"dy": 20, "wb": 20, "xhs": 10, "tt": 20}
+DEFAULT_PAGE_SIZE = 20
+# 每帖的固定开销（打开详情页、签名、首屏），秒
+PER_POST_OVERHEAD_S = 3.0
+TIER_ORDER = ("full", "deep", "base", "rand")
+
+
+# ---------------------------------------------------------------- 配置 / 选帖
+
+def _cfg() -> dict:
+    return rc_ctl.section("comments")
+
+
+def tiers_cfg() -> dict:
+    return _cfg().get("tiers") or {}
+
+
+def score(cc: int, lk: int, sh: int, w: dict) -> float:
+    import math
+    return (float(w.get("comment", 1.0)) * math.log10(1 + max(cc, 0))
+            + float(w.get("like", 1.0)) * math.log10(1 + max(lk, 0))
+            + float(w.get("share", 1.0)) * math.log10(1 + max(sh, 0)))
+
+
+def _rank_cfg(name: str) -> tuple[int, int]:
+    t = tiers_cfg().get(name) or {}
+    rk = t.get("rank") or [1, 10]
+    return int(rk[0]) - 1, int(rk[1]) - 1      # 转成 0 起下标，右开
+
+
+def _cap_of(tier: str) -> int:
+    """档位单帖上限；0 表示全量（这里折算成 max_pages×page_size 的硬顶）。"""
+    cap = int((tiers_cfg().get(tier) or {}).get("cap", 0) or 0)
+    if cap > 0:
+        return cap
+    pages = int((tiers_cfg().get("paging") or {}).get("max_pages", 120))
+    return pages * 40          # 40 是各平台单页上限取大，防 hash 上限被低估
+
+
+def select_tiers(conn, day: str, platforms: list[str] | None = None) -> dict:
+    """返回 {tier: [post rows]}，每条带 _rank / _score / _cap。
+
+    排序范围是**当日全部属地帖**（跨平台统一排名，不按平台各取 Top10）——
+    「前 10 热点」应该是全市的 10 条，不是每平台 10 条。
+    候选只取标称评论 ≥1 的帖：标称 0 的帖采了也是空，12-03 有 432 个这样的帖。
+    """
+    cfg = tiers_cfg()
+    w = cfg.get("score_weights") or {}
+    min_cc = int(_cfg().get("backfill_min_comment_count", 1))
+    rows = conn.execute(
+        """SELECT p.id, p.platform, p.url, p.comment_count AS cc,
+                  COALESCE(p.liked_count, 0) AS lk, COALESCE(p.share_count, 0) AS sh
+             FROM posts p
+            WHERE substr(p.published_at, 1, 10) = ?
+              AND p.is_local = 1
+              AND COALESCE(p.comment_count, 0) >= ?""",
+        (day, max(min_cc, 1)),
+    ).fetchall()
+    rows = [dict(r) for r in rows]
+    if platforms:
+        rows = [r for r in rows if r["platform"] in platforms]
+    rows.sort(key=lambda r: score(r["cc"], r["lk"], r["sh"], w), reverse=True)
+    for i, r in enumerate(rows):
+        r["_rank"] = i + 1
+        r["_score"] = round(score(r["cc"], r["lk"], r["sh"], w), 3)
+
+    out: dict[str, list[dict]] = {t: [] for t in TIER_ORDER}
+    f0, f1 = _rank_cfg("full")
+    d0, d1 = _rank_cfg("deep")
+    b0, b1 = _rank_cfg("base")
+    for r in rows:
+        i = r["_rank"] - 1
+        if f0 <= i <= f1:
+            out["full"].append({**r, "_cap": _cap_of("full")})
+        elif d0 <= i <= d1:
+            out["deep"].append({**r, "_cap": _cap_of("deep")})
+        elif b0 <= i <= b1:
+            out["base"].append({**r, "_cap": _cap_of("base")})
+
+    # base 超上限：按分截断，超出的部分随机补少量，保证长尾没被「按分静默丢弃」
+    base_max = int((cfg.get("base") or {}).get("max_posts_per_day", 200) or 0)
+    if base_max and len(out["base"]) > base_max:
+        head, tail = out["base"][:base_max], out["base"][base_max:]
+        rnd = cfg.get("random") or {}
+        n = int(rnd.get("size", 20) or 0) if rnd.get("enabled", True) else 0
+        pick = random.Random(day).sample(tail, min(n, len(tail))) if n else []
+        cap_rand = int(rnd.get("cap", 10) or 10)
+        out["base"] = head
+        out["rand"] = [{**r, "_cap": cap_rand} for r in pick]
+
+    for t in out:
+        out[t].sort(key=lambda r: r["_rank"])
+    return out
+
+
+# ---------------------------------------------------------------- 对账表
+
+def ensure_log_table(conn) -> None:
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS comment_crawl_log (
+             day         TEXT NOT NULL,
+             post_id     TEXT NOT NULL,
+             platform    TEXT,
+             tier        TEXT,            -- full / deep / base / rand
+             tier_rank   INTEGER,         -- 当日在属地帖热度榜的名次
+             expected    INTEGER,         -- 平台标称评论数（含回复）
+             fetched     INTEGER,         -- 跑完后该帖在库里的评论行数
+             main_cnt    INTEGER,         -- parent_id 为空/"0" 的主楼数
+             sub_cnt     INTEGER,         -- parent_id 非零的楼中楼数
+             pages_est   INTEGER,         -- 估算翻页数
+             stop_reason TEXT,            -- done / capped / breaker / budget / skipped
+             crawled_at  TEXT,
+             PRIMARY KEY (day, post_id)
+           )""")
+    conn.commit()
+
+
+def _counts(conn, post_id: str) -> tuple[int, int]:
+    main = conn.execute(
+        "SELECT COUNT(*) FROM comments WHERE post_id = ?"
+        " AND (parent_id IS NULL OR parent_id = '' OR parent_id = '0')",
+        (post_id,)).fetchone()[0]
+    sub = conn.execute(
+        "SELECT COUNT(*) FROM comments WHERE post_id = ?"
+        " AND parent_id IS NOT NULL AND parent_id <> '' AND parent_id <> '0'",
+        (post_id,)).fetchone()[0]
+    return main, sub
+
+
+def write_log(conn, day: str, rows: list[dict], tier: str, stop_reason: str) -> None:
+    ts = now_iso()
+    for r in rows:
+        main, sub = _counts(conn, r["id"])
+        conn.execute(
+            "INSERT OR REPLACE INTO comment_crawl_log"
+            " (day, post_id, platform, tier, tier_rank, expected, fetched,"
+            "  main_cnt, sub_cnt, pages_est, stop_reason, crawled_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (day, r["id"], r["platform"], tier, r.get("_rank"), r["cc"], main + sub,
+             main, sub, _pages_est(r["platform"], min(r["cc"], r["_cap"])), stop_reason, ts))
+    conn.commit()
+
+
+# ---------------------------------------------------------------- 估算
+
+def _pages_est(platform: str, n: int) -> int:
+    ps = PAGE_SIZE.get(platform, DEFAULT_PAGE_SIZE)
+    return max(1, -(-max(n, 0) // ps))
+
+
+def estimate(sel: dict) -> dict:
+    """按档估算：帖数 / 标称 / 预计抓 / 页数 / 预计分钟。"""
+    out = {}
+    for tier in TIER_ORDER:
+        rows = sel.get(tier) or []
+        if not rows:
+            continue
+        ex = sum(r["cc"] for r in rows)
+        plan_n = sum(min(r["cc"], r["_cap"]) for r in rows)
+        pages = sum(_pages_est(r["platform"], min(r["cc"], r["_cap"])) for r in rows)
+        gap = float((tiers_cfg().get("paging") or {}).get("interval_ms", 1500)) / 1000.0
+        minutes = (pages * gap + len(rows) * PER_POST_OVERHEAD_S) / 60.0
+        out[tier] = {"posts": len(rows), "expected": ex, "planned": plan_n,
+                     "pages": pages, "minutes": minutes,
+                     "by_platform": _by_platform(rows)}
+    return out
+
+
+def _by_platform(rows: list[dict]) -> dict:
+    d: dict[str, int] = {}
+    for r in rows:
+        d[r["platform"]] = d.get(r["platform"], 0) + 1
+    return d
+
+
+def print_plan(day: str, sel: dict, est: dict) -> None:
+    total_posts = sum(r["posts"] for r in est.values())
+    all_rows = [r for t in TIER_ORDER for r in (sel.get(t) or [])]
+    total_expected = sum(r["cc"] for r in all_rows)
+    planned = sum(r["planned"] for r in est.values())
+    pages = sum(r["pages"] for r in est.values())
+    minutes = sum(r["minutes"] for r in est.values())
+    print(f"\n===== 评论分层计划 {day} =====")
+    print(f"候选帖（属地·标称评论≥1）：{len(all_rows)}　标称评论合计：{total_expected}")
+    print(f"{'档位':<6}{'帖数':<6}{'标称':<8}{'预计抓':<8}{'页数':<7}{'预计耗时':<10}平台分布")
+    for tier in TIER_ORDER:
+        e = est.get(tier)
+        if not e:
+            continue
+        print(f"{tier:<6}{e['posts']:<6}{e['expected']:<8}{e['planned']:<8}"
+              f"{e['pages']:<7}{e['minutes']:>6.1f} 分   "
+              + " ".join(f"{k}:{v}" for k, v in sorted(e["by_platform"].items())))
+    pct = planned * 100.0 / max(total_expected, 1)
+    print(f"{'合计':<6}{total_posts:<6}{total_expected:<8}{planned:<8}{pages:<7}{minutes:>6.1f} 分")
+    print(f"           覆盖率 {planned}/{total_expected} = {pct:.0f}%（旧口径 12-03 为 12%）")
+
+    full = sel.get("full") or []
+    if full:
+        print("\n全量档明细（含楼中楼）：")
+        for r in full:
+            print(f"  #{r['_rank']:<3}{r['platform']:>3}  标称 {r['cc']:<6}"
+                  f"约 {_pages_est(r['platform'], r['cc']):>4} 页  score {r['_score']}  {r['id']}")
+
+
+# ---------------------------------------------------------------- 执行
+
+def run(conn, day: str, tiers: list[str] | None = None,
+        platforms: list[str] | None = None, budget_min: float | None = None) -> dict:
+    """按档采集。tiers 缺省 = full,deep,base（rand 随 base 一起）。"""
+    cfg = tiers_cfg()
+    if not cfg.get("enabled", True):
+        print("[tiers] comments.tiers.enabled=false，跳过分层采集")
+        return {}
+    sel = select_tiers(conn, day, platforms)
+    want = [t for t in (tiers or ["full", "deep", "base", "rand"]) if t in sel]
+    ensure_log_table(conn)
+    stats: dict[str, dict] = {}
+    for tier in want:
+        rows = sel.get(tier) or []
+        if not rows:
+            continue
+        cap = rows[0]["_cap"]
+        sub = bool((cfg.get(tier) or {}).get("sub_comments", False))
+        # 全量档按平台拆开跑（crawl_by_ids 一次只服务一个平台）
+        for pf in sorted({r["platform"] for r in rows}):
+            sub_rows = [r for r in rows if r["platform"] == pf]
+            ids = [r["url"] if pf == "xhs" and r.get("url") else r["id"].split(":", 1)[-1]
+                   for r in sub_rows]
+            st: dict = {}
+            print(f"[tiers] {tier} · {pf} · {len(ids)} 帖 · 单帖≤{cap} · "
+                  f"楼中楼{'开' if sub else '关'}")
+            crawl_by_ids(pf, ids, max_comments=cap, stats_out=st,
+                         budget_min=budget_min, sub_comments=sub)
+            stop = "breaker" if st.get("breaker_tripped") else (
+                "budget" if st.get("budget_hit") else "done")
+            write_log(conn, day, sub_rows, tier, stop)
+            stats.setdefault(tier, {})[pf] = {
+                "posts": len(ids), "new_comments": st.get("new_comments", 0),
+                "stop_reason": stop}
+        log_run(conn, "comment_tiers", f"day={day} tier={tier} stats={stats.get(tier)}")
+    return stats
+
+
+# ---------------------------------------------------------------- CLI
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="评论分层采集（full/deep/base）")
+    ap.add_argument("--date", help="按帖子发布日分层，默认昨天")
+    ap.add_argument("--plan", action="store_true", help="只出计划，不抓")
+    ap.add_argument("--run", action="store_true", help="执行采集")
+    ap.add_argument("--tiers", help="限定档位，逗号分隔：full,deep,base,rand")
+    ap.add_argument("--platforms", help="限定平台，逗号分隔：dy,wb,xhs")
+    ap.add_argument("--budget-min", type=float, help="本档预算（分钟），到点放弃剩余")
+    a = ap.parse_args()
+    day = a.date or (_date.today() - timedelta(days=1)).isoformat()
+    pfs = [x.strip() for x in a.platforms.split(",")] if a.platforms else None
+    tiers = [x.strip() for x in a.tiers.split(",")] if a.tiers else None
+    conn = get_conn()
+    sel = select_tiers(conn, day, pfs)
+    print_plan(day, sel, estimate(sel))
+    if a.run:
+        run(conn, day, tiers=tiers, platforms=pfs, budget_min=a.budget_min)
+    elif not a.plan:
+        print("\n（只出计划未采集；加 --run 执行）")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
