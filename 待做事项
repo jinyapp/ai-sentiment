@@ -2295,3 +2295,34 @@ xhs 会话 24–25h 过期（**08-31 方案 A cookie 登录已落地，见运维
 - 小红书：今日 46 帖（历史区间 20-35，正常）；但 **11-23~12-01 连续 9 天 0 帖**（11-22 还有 29），健康检查没抓到（只查 keepalive 状态与 crawl 日志新鲜度，不查「某平台当日 0 帖」）。今日 00:00 批仍硬熔断一次（登录过期→冷却 4h），靠 18:00/20:30 批补回。
 - 改：_drop_orphans() 抽出，attach_day 末尾也清空壳事件（原来只在 --rebuild 清，重跑会攒壳）；本次清 12 个。
 - 重渲：11-27、12-01 按生产参数（events.py limit 600 + report --window day --no-send）重跑，两份日报已与台账对齐。
+
+【2026-12-04 评论分层采集 + 全量判定 已上线】
+- 参数唯一真源：config\risk.yaml 的 comments.tiers / comments.judge（不新建 comments.yaml，
+  避免重蹈 themes/topics 两处各写一份的坑）。tiers.enabled=false / judge.mode=sample 一键回滚。
+- 入口：pipeline\comment_tiers.py（--plan 出计划 / --run 执行；对账表 comment_crawl_log）。
+- 计划任务：ai-sentiment-comment-tiers-18 每日19:00（deep,base,rand）；ai-sentiment-comment-full
+  每日03:10（full，含 MC_ENABLE_GET_SUB_COMMENTS=1 下钻楼中楼）。
+- 12-03 计划实测：195 帖 / full10 贴 3475 条（106+18+13…页，约180页）/ deep20 707 / base165 690
+  = 4872/5099 = 96%，约 389 页 19.5 分钟（旧口径 632 条 12%）。
+- 楼中楼实测（dy:7714751675428882843）：抓 20 条主楼即带出 37 条回复（1:1.85），确认过去
+  “全量”只拿到主楼三成。
+- 判定：comments.judge.mode=all 时该帖全部未判评论送判（sample_kind='all'），
+  run_comment_analyze.ps1 每轮预算 1500→3000；报告口径在 all 档下写“全量判定”，否则“抽样估计”。
+- 遗留：全量档单帖 max_pages=120（12-03 榜首标称 2103 条 ≈106 页，贴着顶跑，看 03:10 批实际
+  跑了多少页再决定要不要提到 160）；xhs 无楼中楼接口（parent_id 恒空），xhs 帖的“全量”只到主楼。
+
+【2026-12-04 小红书 461 治理（提交 b5f2a40）】
+根因不是「每天会话过期」：搜索短时高频 → 落到 /website-login/captcha?verifyBiz=461 验证页，
+验证页上 __INITIAL_STATE__ 无 user，老代码记成 loggedIn=None（未知）→ 上层当没事继续跑。
+更糟的是 xhs_keepalive 探到「已登录」就 _clear_cooldown()，把刚拦下的风控冷却清掉，下一轮接着撞。
+改动：
+  scripts\xhs_login_state.py  captcha / login_page 识别；默认 --reload-on-unknown
+  scripts\xhs_keepalive.py    验证页→alert+静默12h；清冷却需 ≥12h 或 --force-clear；探测最小间隔 6h
+  pipeline\health_check.py    captcha 首词按 alert 上报（原来被静默忽略）
+  pipeline\collect_social.py  xhs 冷却 4h→24h
+  config\risk.yaml            comments.exclude_platforms: ["xhs"]（评论接口与搜索共用账号配额）
+  config\platforms.yaml       xhs 每词 20→10（搜索页数减半）
+  pipeline\comment_tiers.py   full 展开为 full+full2（03:10 任务写的是 -Tiers full，改任务需管理员）
+未完成：ai-sentiment-xhs-keepalive 触发器仍是 PT3H（Set-ScheduledTask 拒绝访问，需管理员），
+        已用脚本内 --min-interval-h 6 兜住；人工过完滑块后跑
+        vendor\MediaCrawler\.venv\Scripts\python.exe scripts\xhs_keepalive.py --force-clear
