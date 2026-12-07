@@ -53,7 +53,8 @@ from db import get_conn, log_run  # noqa: E402
 from event_comments import select_events  # noqa: E402  (同一套选事件口径)
 from event_lifecycle import _norm, _recompute, name_sim  # noqa: E402
 
-# 名称相似度直挂阈值：与 event_lifecycle.NAME_MATCH 同档（0.55）。
+# 名称相似度直挂阈值：这里只决定「帖子挂到哪个已有事件」，不写事件台账，故比
+# event_lifecycle 的合并阈值（NAME_WEAK 0.60 + 第二证据）松一档，取 0.55。
 # 低于它的走 LLM 语义判定兜底，LLM 挂了就不挂——「宁可少挂，不可错挂」，
 # 错帖混进事件会把评论聚合的观点带偏（比少挂几条严重得多）。
 DIRECT_MATCH = 0.55

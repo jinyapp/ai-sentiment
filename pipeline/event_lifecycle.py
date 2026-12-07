@@ -62,7 +62,11 @@ DB_PATH = ROOT / "data" / "sentiment.db"
 
 COOL_DAYS = 3        # 超过 N 天无新帖判 closed（不进报告）
 LOOKBACK_DAYS = 7    # 只与近 N 天有过动静的事件比对（更老的靠 LLM 也难判，且易错合并）
-NAME_MATCH = 0.55    # 名称相似度直接匹配阈值（0~1）
+NAME_STRONG = 0.92   # 名称几乎相同 → 直接认定同一事件
+NAME_WEAK = 0.60     # 名称部分相似 → 必须再过一道证据（同 owner，或字符二元组高度重合）
+NAME_MATCH = NAME_WEAK   # 兼容旧引用
+NAME_DISPLAY = 0.55  # 仅用于出报时把当天事件挂到生命周期账上（只影响展示，不写库）
+WEAK_BIGRAM = 0.55   # 弱档第二证据：二元组 Jaccard 下限
 LLM_MAX_NEW = 25     # LLM 判定时每侧最多送多少条（控 token）
 LLM_MAX_CAND = 30
 
@@ -100,6 +104,8 @@ def name_sim(a: str, b: str) -> float:
     na, nb = _norm(a), _norm(b)
     if not na or not nb:
         return 0.0
+    if na == nb:                  # 完全相同先给 1.0，不能被子串规则压到 0.85
+        return 1.0
     if na in nb or nb in na:      # 一方是另一方的子串（「晋祠银杏」⊂「晋祠银杏观赏热潮」）
         return 0.85
     ba, bb = _bigrams(na), _bigrams(nb)
@@ -134,7 +140,7 @@ def candidates(conn: sqlite3.Connection, day: str) -> list[dict]:
     """
     since = (date.fromisoformat(day) - timedelta(days=LOOKBACK_DAYS)).isoformat()
     rows = conn.execute(
-        """SELECT id, name, summary, first_day, last_day, active_days, status
+        """SELECT id, name, summary, owner, first_day, last_day, active_days, status
              FROM events
             WHERE last_day >= ? AND first_day <= ?
             ORDER BY last_day DESC, id DESC""",
@@ -161,13 +167,52 @@ def _match_by_posts(conn: sqlite3.Connection, post_ids: list[str],
     return None
 
 
-def _match_by_name(name: str, cands: list[dict]) -> int | None:
-    best, best_sim = None, 0.0
+def _bigram_jac(na: str, nb: str) -> float:
+    ba, bb = _bigrams(na), _bigrams(nb)
+    return len(ba & bb) / max(len(ba | bb), 1)
+
+
+def _second_evidence(ev: dict | None, cand: dict, na: str, day: str | None) -> bool:
+    """弱档第二证据：同一个责任主体，或名称二元组高度重合；且时间上要接得上。
+
+    单独一条都不够——「山西发布沙尘蓝色预警」和「山西9市发布大风蓝色预警」同属省气象台，
+    名称也有「山西…发布…蓝色预警」的影子，但那是两场不同的天气。所以弱档只用来接住
+    「同一件事换了个说法」（长治博物馆胡人陶俑文创 / 长治胡人陶俑文创），
+    并且要求候选事件在该日之前一天内还在延续，跨太久的一律交给 LLM 或另建。
+    """
+    if day:
+        try:
+            gap = (date.fromisoformat(day[:10]) - date.fromisoformat(cand["last_day"])).days
+        except (ValueError, KeyError, TypeError):
+            gap = 0
+        if gap > 1:
+            return False
+    o1 = str((ev or {}).get("owner") or "").strip()
+    o2 = str(cand.get("owner") or "").strip()
+    if o1 and o2 and o1 == o2:
+        return True
+    return _bigram_jac(na, _norm(cand.get("name"))) >= WEAK_BIGRAM
+
+
+def _match_by_name(name: str, cands: list[dict], ev: dict | None = None,
+                   day: str | None = None) -> int | None:
+    """名称匹配，两档：≥0.92 直接认定；0.60~0.92 需要第二证据。低于 0.60 不碰。
+
+    2026-12-07 改：原来单一阈值 0.55，比同批内去重的 0.92 松一倍——同一次归组里
+    「长治博物馆胡人陶俑文创走红」和「长治胡人陶俑文创」被判不合并、双双入库，
+    换个批次重跑却会被 0.55 合并，行为不可预测。现在两处用同一套分档。
+    """
+    na = _norm(name)
+    best_weak, best_sim = None, 0.0
     for c in cands:
         s = name_sim(name, c["name"])
-        if s > best_sim:
-            best, best_sim = int(c["id"]), s
-    return best if best_sim >= NAME_MATCH else None
+        if s >= NAME_STRONG:
+            return int(c["id"])
+        if s >= NAME_WEAK and s > best_sim:
+            best_weak, best_sim = c, s
+    if best_weak is not None and _second_evidence(ev, best_weak, na, day):
+        return int(best_weak["id"])
+    return None
 
 
 def _llm_judge(new_events: list[dict], cands: list[dict]) -> dict[int, int]:
@@ -383,13 +428,12 @@ def _norm_name(s) -> str:
     return re.sub(r"\s+", "", str(s or ""))
 
 
-def premerge_batch(events: list[dict]) -> list[dict]:
-    """同批内去重（2026-11-16）：三级匹配只对台账查重，同批两个条目彼此不查——
-    LLM 块产出的事件与单帖/散帖兜底产出的同名事件会双双 `_insert_event`，
+def premerge_batch(events: list[dict], day: str | None = None) -> list[dict]:
+    """同批内去重（2026-11-16，2026-12-07 改分档）：三级匹配只对台账查重，同批两个条目
+    彼此不查——LLM 块产出的事件与单帖/散帖兜底产出的同名事件会双双 `_insert_event`，
     台账里同一天出现两条「太原降租通知」（206/222）就是这里漏的。
-    规则：成员帖重叠 ≥1（最强证据，与 _match_by_posts 同口径）或归一化名称
-    difflib ≥ 0.92（拦完全/近同名；0.92 不误伤「太原初雪美景/太原初雪将至」≈0.73）
-    → 并入先出现者（保 post_ids 并集、摘要取更长、评论取 max 防共享帖双计）。
+    规则与跨批一致：成员帖重叠 ≥1 或名称 ≥0.92 → 合并；名称 0.60~0.92 且同 owner → 合并；
+    其余不碰。合并保留先出现者（post_ids 并集、摘要取更长、评论取 max 防共享帖双计）。
     """
     out: list[dict] = []
     for ev in events:
@@ -397,9 +441,10 @@ def premerge_batch(events: list[dict]) -> list[dict]:
         name = _norm_name(ev.get("name"))
         for keep in out:
             ov = len(set(ev.get("post_ids") or []) & set(keep.get("post_ids") or []))
-            ratio = difflib.SequenceMatcher(
-                None, name, _norm_name(keep.get("name"))).ratio()
-            if ov >= 1 or ratio >= 0.92:
+            sim = name_sim(ev.get("name") or "", keep.get("name") or "")
+            same_owner = (str(ev.get("owner") or "").strip() != "" and
+                          str(ev.get("owner") or "").strip() == str(keep.get("owner") or "").strip())
+            if ov >= 1 or sim >= NAME_STRONG or (sim >= NAME_WEAK and same_owner):
                 target = keep
                 break
         if target is None:
@@ -445,7 +490,7 @@ def attach_day(conn: sqlite3.Connection, day: str, events: list[dict],
     for i, ev in enumerate(events):
         if i in assigned:
             continue
-        eid = _match_by_name(str(ev.get("name") or ""), cands)
+        eid = _match_by_name(str(ev.get("name") or ""), cands, ev, day)
         if eid and eid not in assigned.values():
             assigned[i] = eid
     # LLM 语义判定（兜底）
@@ -771,7 +816,7 @@ def annotate(conn: sqlite3.Connection, day: str, evs: list[dict]) -> None:
                     s = name_sim(nm, v["name"])
                     if s > sim:
                         best, sim = k, s
-                eid = best if sim >= NAME_MATCH else None
+                eid = best if sim >= NAME_DISPLAY else None
         if eid and eid in life:
             info = life[eid]
             ev["eid"] = eid
