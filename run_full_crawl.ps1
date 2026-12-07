@@ -36,6 +36,11 @@ try {
 }
 
 try {
+    # 跑批期间钉住电源：交流电空闲 5 分钟就会睡，唤醒后跑到一半睡过去等同于没跑
+    . (Join-Path $root "scripts\power_keepawake.ps1")
+    $awakeOk = Start-KeepAwake
+    "[power] 已申请阻止待机: $awakeOk" | Out-File -Append -FilePath $logFile -Encoding utf8
+
     # 批次前空转基线（2026-10-22 流量治理）：把「后台流量」与「爬虫流量」分开计量。
     # 之前 280MB/批 里含 ~4MB/s 的残留抖音标签视频流（CDP 复用模式不关页导致）。
     & $py (Join-Path $root "pipeline\traffic_meter.py") --idle 45 --batch full 2>&1 |
@@ -48,6 +53,12 @@ try {
     if ($egressOk) {
         try { Exit-CrawlerEgress -Job "full" -LogFile $logFile } catch { }
     }
+    try {
+        if (Get-Command Stop-KeepAwake -ErrorAction SilentlyContinue) {
+            [void](Stop-KeepAwake)
+            "[power] 已释放阻止待机" | Out-File -Append -FilePath $logFile -Encoding utf8
+        }
+    } catch { }
     "=== 全量爬取结束 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Out-File -Append -FilePath $logFile -Encoding utf8
 }
 

@@ -26,6 +26,11 @@ $logFile = Join-Path $logDir "daily_final_$stamp.log"
 
 "=== ai-sentiment 日报终版开始 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Out-File -FilePath $logFile -Encoding utf8
 
+# 跑批期间钉住电源：终版包含事件归组（LLM，可能跑十几分钟），中途待机会让 reports.js 写一半
+. (Join-Path $root "scripts\power_keepawake.ps1")
+$awakeOk = Start-KeepAwake
+"[power] 已申请阻止待机: $awakeOk" | Out-File -Append -FilePath $logFile -Encoding utf8
+
 # 事件归组必须先按「完整自然日」跑一遍（2026-12-03 补）：report 用的是 events.json，
 # 而 20:30 快报那份 events.json 的窗口是 [前一日20:00, 当日20:30]，与终版窗口
 # [当日00:00, 次日00:00) 差 4 小时 → 超出 90 分钟容差 → 终版每次都判定「产物不可用」
@@ -49,6 +54,7 @@ if ($NoPush)  { $pyArgs += "--no-send" }
 
 # wscript 不管子进程成败都返回 0：真实退出码必须写进日志，否则又是「静默失败」
 $code = $LASTEXITCODE
+try { [void](Stop-KeepAwake) } catch { }
 if ($code -ne 0) {
     "=== 失败 exit=$code $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Out-File -Append -FilePath $logFile -Encoding utf8
     exit $code

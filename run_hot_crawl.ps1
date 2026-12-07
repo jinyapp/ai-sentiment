@@ -22,6 +22,14 @@ if ((Test-Path $logFile) -and ((Get-Item $logFile).Length -gt 5MB)) {
 
 "=== 热榜转采集 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Add-Content -Path $logFile -Encoding utf8
 
-& $py (Join-Path $root "pipeline\hot_crawl.py") 2>&1 | Add-Content -Path $logFile -Encoding utf8
+# 跑批期间钉住电源（交流电空闲 5 分钟即待机，睡过去等同没跑）
+. (Join-Path $root "scripts\power_keepawake.ps1")
+$awakeOk = Start-KeepAwake
+"[power] 已申请阻止待机: $awakeOk" | Add-Content -Path $logFile -Encoding utf8
+try {
+    & $py (Join-Path $root "pipeline\hot_crawl.py") 2>&1 | Add-Content -Path $logFile -Encoding utf8
+} finally {
+    try { [void](Stop-KeepAwake) } catch { }
+}
 
 "=== 结束 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Add-Content -Path $logFile -Encoding utf8

@@ -36,6 +36,11 @@ try {
 }
 
 try {
+    # 跑批期间钉住电源：交流电空闲 5 分钟就会睡，唤醒后跑到一半睡过去等同于没跑
+    . (Join-Path $root "scripts\power_keepawake.ps1")
+    $awakeOk = Start-KeepAwake
+    "[power] 已申请阻止待机: $awakeOk" | Out-File -Append -FilePath $logFile -Encoding utf8
+
     # 批次前空转基线（2026-10-22 流量治理）：区分「后台流量」与「爬虫流量」
     & $py (Join-Path $root "pipeline\traffic_meter.py") --idle 45 --batch inc18 2>&1 |
         Out-File -Append -FilePath $logFile -Encoding utf8
@@ -47,6 +52,12 @@ try {
     if ($egressOk) {
         try { Exit-CrawlerEgress -Job "inc18" -LogFile $logFile } catch { }
     }
+    try {
+        if (Get-Command Stop-KeepAwake -ErrorAction SilentlyContinue) {
+            [void](Stop-KeepAwake)
+            "[power] 已释放阻止待机" | Out-File -Append -FilePath $logFile -Encoding utf8
+        }
+    } catch { }
     "=== 高频增量(18:00)结束 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Out-File -Append -FilePath $logFile -Encoding utf8
 }
 
