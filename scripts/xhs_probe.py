@@ -121,10 +121,14 @@ def _cookie_meta() -> str:
         txt = p.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return "文件缺失（会回落 qrcode 扫码）"
-    for line in txt.splitlines():
-        line = line.strip()
-        if line.startswith("web_session="):
-            v = line.split("=", 1)[1]
+    # cookie 既可能是「一行 web_session=xxx」，也可能是浏览器整段复制来的
+    # 「a=1; b=2; web_session=xxx; c=3」单行串，两种都要认（2026-12-07 修）。
+    for part in re.split(r"[;\n]", txt):
+        part = part.strip()
+        if part.startswith("web_session="):
+            v = part.split("=", 1)[1]
+            if not v:
+                continue
             fp = hashlib.md5(v.encode()).hexdigest()[:8]
             return f"web_session 长度 {len(v)} / 指纹 {fp} / 写入 {mtime:%Y-%m-%d %H:%M}"
     return "未填 web_session（会回落 qrcode 扫码）"
