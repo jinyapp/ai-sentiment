@@ -325,6 +325,16 @@ function Enter-CrawlerEgress {
 
         $r = Set-EgressMode -Mode "phone"
         Start-Sleep -Seconds 2
+        # 非管理员会话改不了路由（Set-NetRoute 报「拒绝访问」），改由 egress-guard（管理员，
+        # 5 分钟一跳）接管。所以这里不能立刻判失败并发告警——2026-12-07 补采时就因为抢在
+        # guard 之前判定，误发了一封「切手机失败」。改为最多等 150 秒让 guard 生效。
+        if ($r.error) {
+            Write-EgressLog ("切换异常（等 guard 接管）: " + $r.error) $LogFile
+            for ($i = 1; $i -le 15; $i++) {
+                Start-Sleep -Seconds 10
+                if ((Get-EgressStatus).routeMode -eq "phone") { break }
+            }
+        }
         $st = Get-EgressStatus
         $info = Get-PublicInfo
 
