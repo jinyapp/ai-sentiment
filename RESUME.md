@@ -14,6 +14,7 @@
 | 全量批 `crawl_full.py` | ✅ 每日 00:00 | 属地词半量（约 53 词）+ T3 同城热搜 + 评论补齐 + 7 天热帖刷新；窗口 `[前日 00:00, 今日 00:00)`；近期实测 1~2.5h（最快 7min，最慢 2h14m），软停 6.5h / 硬顶 8h |
 | 增量批 `crawl_incremental.py --batch 18` | ✅ 每日 18:00 | T1/T2/T4 共 44 词 + 属地/热度剪枝；窗口 `[今日 00:00, 18:00)` |
 | 舆情晚报 `report.py` | ✅ 每日 20:30 | 纯报告不采集；四节（概览 / 负面事件 + 关注事件 / 热点 TOP20 / 研判） |
+| 日报终版 `run_final_report.ps1` | ✅ 每日 07:00 | `events.py` 先按完整自然日归组，再 `report.py --window day`；同时刷新 `web/data/reports.js`、`drill.js` |
 | 周复盘 `weekly_review.py` | ✅ 周一 09:00 | 指标 + 词库建议，落盘后自动推送 |
 | 积压分析 `analyze.py --mode backlog` | ✅ 每 30 分钟 | 全库未分析帖，`--max-run 400 --workers 6` |
 | 健康检查 `health_check.py` | ✅ 每 30 分钟 | 12 项 + 告警去重（会话类 12h / 常规 3h）+ 恢复通知 |
@@ -21,10 +22,25 @@
 | TrendRadar 热榜 | ✅ 容器常驻 | 每 2h 奇数点采集，07:00 晨报 / 21:00 晚报推送 |
 | CDP Chrome 保活 | ✅ 登录时 + 每 15 分钟 | 专用 profile 常开 9222 |
 | 出口自动切换 | ✅ 批次内 | 批次切手机热点、结束归还；`egress-guard` 每 5 分钟兜底 |
-| 采集平台 | ⚠️ 微博 / 抖音 / 头条启用，小红书停采 | `config/platforms.yaml` 的 `disabled: [xhs]` |
-| 官媒直采 `site_collect.py` | ✅ 可手动跑（计划任务待注册） | 太原新闻网 + 太原广电网 + 央广网·山西 + 新华网·山西，`platform='site'`、`source_class='官媒'`；央媒 `tier='央媒'`，报告第四节/页面 04 节「央媒看太原」单列；信源表 `config/sites.yaml`，每 2 小时 |
+| 任务唤醒 | ✅ 已开 | 5 个关键任务 `WakeToRun=True`；跑批期间 `SetThreadExecutionState` 阻止待机（`scripts\power_keepawake.ps1`） |
+| 采集平台 | ✅ 微博 / 抖音 / 头条 / 小红书（`disabled: []`） | 小红书 12-04 掉到 10 条，登录态不稳，见待办 |
+| 官媒直采 `site_collect.py` | ✅ 每日 08:00（`ai-sentiment-site`） | 7 家站点已注册：太原新闻网、太原广电网、央广网·山西、新华网·山西、人民网·山西、中新网·山西、山西新闻网；`platform='site'`、`source_class='官媒'`；12-03 起才真正出数 |
 
-**数据基线（2026-10-23）**：`posts` 14995 · `comments` 51409 · `analyses` 14882 · `warnings` 287；`analyses.is_local_issue` 有 3034 条 NULL（保守按属地保留）。
+**数据基线（2026-12-07）**：`posts` 110,888 · `comments` 80,749 · `analyses` 63,257 · `events` 523（active+cooling 118）· `warnings` 5,344 · `hot_topics` 34,359 · `sources` 11 条。`source_class`：自媒体 109,702 / 官媒 1,124 / 未标 62。
+
+---
+
+## 一之二、最近三次改动的结论（2026-12-07，已提交）
+
+| 提交 | 内容 | 关键结论 |
+|---|---|---|
+| `e59b784` | 单日事件也出时间线 + 日报头「采集健康」告警 | 全量 118 条在册事件零空白时间线；告警含出口异常次数、详情/搜索熔断、单平台零产出 |
+| `e1b2079` | 二次发酵告警 `pipeline/resurgence.py` | 判据＝静默≥3天（且静默期有采集）＋回流≥3帖且≥峰值10%＋事件负面或高风险。回测 9 月至今 9 次回流，过滤后仅 1 条，周期性话题（大风预警 38 帖）被挡掉；报告头只在命中日出，时间线常驻 `resurge` 节点 |
+| `e74eae4` / `418c3e9` | 断档补采结论、趋势图缺日标注、任务唤醒与阻止待机 | 12-05/06 社交平台补不回来（详见 `docs/断档补采可行性-2026-12-07.md`）；官媒可补 38 条；趋势图现在点名缺哪天 |
+
+**出口相关**（`scripts/egress_lib.ps1`、`net_egress.ps1`）两处坑已修：`Get-CurlPath` 兜底 System32 的 curl；`bind/office` 改读 `.egress_lease.json`（原来读 `.egress_state.json` 会抛 `pin cannot be found`）。非管理员会话改路由会报「拒绝访问」属正常——写租约后由 guard 接管，`Enter-CrawlerEgress` 会等最多 150 秒再判定，不再误发告警。
+
+**手机出口实测是「中国联通」**（218.26.81.17），不是移动。判断是否已切换到手机只能看路由模式，不能看 ISP 字符串。
 
 ---
 
@@ -84,6 +100,20 @@ wsl.exe -d Ubuntu-22.04 -u root -- systemctl start vllm
 
 ---
 
+## 三之二、待优化清单（2026-12-07 实测口径，按影响排序）
+
+1. **详情正文缺失**：近 14 天抖音 37%（912/2465）、微博 19%（1632/8561）的正文不足 40 字，源于 `dy:detail`／`wb:detail` 风控熔断（累计 51／50 次）。出口已修好，历史正文未回补——需重跑 detail 阶段，先小批试，别一次全推。
+2. **分析覆盖率 75%**：近 14 天 13,751 帖里 10,288 帖已分析，1/4 未判，直接影响负面占比口径。先看 `analyses` 缺口落在哪些日期、`analyze_failures` 有无堆积。
+3. **官媒样本仅两天**：7 站 12-03 才出数，且产出极不均（山西日报每轮 ~140 条，其余站窗口内个位数）。任何「官媒覆盖」结论都要等满一周。
+4. **事件自动归并未做**：523 条事件里有 6 对重复候选（关键词重叠≥2 且首日相差≤3 天）。缺归并还会让「同主题新一波」被建成新事件，事件级二次发酵检测看不见。
+5. **流量计量报错**：`[traffic] 快照失败（忽略）: [WinError 2]` 反复出现，单批实际消耗（常 280MB 级）没有入账。
+6. **小红书登录态不稳**：12-03 采到 174 条、12-04 只剩 10 条，`disabled: []` 但近似半瘫；需重新填 `config/xhs_cookies.txt` 的 `web_session` 并 `scripts/xhs_probe.py` 验证。
+7. **抖音详情通道**：即使出口正常，仍是最脆弱的一环，正文短、评论浅。
+8. **网页端 `single` 未展示**：`brief()` 已带 `single` 字段（10 条事件），页面还没用，单日事件在页面上看不出「只有一天」。
+9. **快代理未续**：`config/proxy.yaml` 仍 `enabled: false`，长期依赖手机热点，流量成本与稳定性无人监控。
+
+---
+
 ## 四、关键提醒
 
 **模型调用**
@@ -100,7 +130,7 @@ wsl.exe -d Ubuntu-22.04 -u root -- systemctl start vllm
 **采集与风控**
 - 461 CAPTCHA / 216 账号级风控：触发即熔断并写冷却（xhs 4h / wb 2h / dy 4h，216 停到次日 00:00）。冷却期内**不要重试**，重试只会延长封禁。
 - 判定风控只扫日志里的 WARNING/ERROR 段；正文 JSON 的 `creator_hash '461b…'` 含 "461" 子串，会假命中。
-- xhs 停采中：会话寿命约 24h，恢复需 `config/xhs_cookies.txt` 填 `web_session`（`scripts/xhs_check_cookie.py` 验证）或扫码，然后从 `platforms.yaml` 的 `disabled` 删掉。
+- xhs 登录态寿命短：12-03 采到 174 条、12-04 只剩 10 条，属会话失效而非词表问题。恢复需 `config/xhs_cookies.txt` 填 `web_session`（`scripts/xhs_check_cookie.py` 验证）或扫码；`platforms.yaml` 的 `disabled` 现为空。
 - jsonl 永不删除、不轮转，`--ingest-only` 重跑幂等，可用于抢救。
 
 **数据**
@@ -118,3 +148,21 @@ wsl.exe -d Ubuntu-22.04 -u root -- systemctl start vllm
   （太原新闻网转载全国稿，不能整站标属地）。加信源只改 `config/sites.yaml` + 一个解析函数。
 - 全国热榜命中「太原」偏少属正常，本地内容主力靠社媒关键词采集。
 - vendor 两个子模块：`git submodule update --init --recursive` 恢复。
+
+**出口（2026-12-07 修订）**
+- 出口脚本必须用 Windows PowerShell 5.1 绝对路径调用（pwsh 7 下 `powershell`／`curl.exe` 不在 PATH）：
+  `& "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File scripts\net_egress.ps1 check`
+- 租约文件是 `logs\.egress_lease.json`（`holders` + `pin`），告警状态在 `logs\.egress_state.json`，两者别混。
+- 非管理员进程改不了默认路由，`Enter-CrawlerEgress` 会等 guard（管理员，5 分钟一跳）接管，最多 150 秒；「拒绝访问」是预期日志，不是故障。
+- 手机出口是联通 218.26.81.17；判断是否切到手机看 `routeMode`，不看 ISP。
+
+**时间线与事件**
+- `event_timeline.py` 必须 `cd pipeline` 后直接跑（`-m` 会 `ModuleNotFoundError: db`）：`..\.venv\Scripts\python.exe event_timeline.py 357 522`
+- 单日事件不再返回空：`single=True`，只出「首次进入采集 + 当前状态」；峰值节点仅多日事件输出。
+- `NODE_PRIORITY` 固定保留 `now`；回流节点 kind 是 `resurge`，网页配色 `.tl-resurge`。
+- `report.py` 头部三行类告警：`_wb_city_alert`、`_crawl_health_alerts`（出口/熔断/零产出）、`_resurgence_alerts`（二次发酵，无命中不出行）。
+
+**断档与补采**
+- `crawl_full.py --start/--end` 是后置时间过滤，两天前的日子基本补不到（实测微博 18.7 万条出窗丢弃、只中 1 条）。补采前先看日志里的「出窗丢弃 : 新增」比值。
+- 官媒能补（列表页有归档）：`site_collect.py --hours 60`。
+- 补采脚本 `scripts\backfill_days.ps1`，用完记得确认 `logs\.egress_lease.json` 的 `holders` 已空。
