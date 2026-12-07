@@ -18,6 +18,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import time
 from contextlib import contextmanager
@@ -38,11 +40,27 @@ _PS = (
 )
 
 
+def _ps_exe() -> str:
+    """Windows PowerShell 可执行文件路径。
+
+    2026-12-07 修：原来直接写 "powershell"，靠 PATH 找。计划任务和用户桌面会话里
+    PATH 带 System32 没问题，但 agent 的 pwsh 会话里 PATH 不含 System32，
+    subprocess 抛 `[WinError 2] 系统找不到指定的文件`，计量整批静默变成 total_mb=None
+    （当天 09:55~10:00 两个阶段就是这样丢的）。先 which，找不到就按绝对路径回落。
+    """
+    found = shutil.which("powershell") or shutil.which("powershell.exe")
+    if found:
+        return found
+    root = os.environ.get("SystemRoot") or r"C:\Windows"
+    cand = Path(root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    return str(cand)
+
+
 def snapshot() -> tuple[int, int] | None:
     """所有在线网卡的累计 (received, sent) 字节；读不到返回 None（不阻断批次）。"""
     try:
         r = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", _PS],
+            [_ps_exe(), "-NoProfile", "-NonInteractive", "-Command", _PS],
             capture_output=True, text=True, timeout=20,
             encoding="utf-8", errors="replace")
         parts = (r.stdout or "").strip().split()
@@ -102,7 +120,10 @@ def report(batch: str | None = None, tail: int = 0) -> str:
     if tail:
         rows = rows[-tail:]
     agg: dict[str, list] = {}
+    miss = 0
     for r in rows:
+        if r.get("total_mb") is None:      # 打点失败的行：计入次数，但不计入流量
+            miss += 1
         k = r.get("stage") or "?"
         a = agg.setdefault(k, [0, 0.0, 0.0, 0.0])  # 次数, recv, sent, sec
         a[0] += 1
@@ -115,6 +136,10 @@ def report(batch: str | None = None, tail: int = 0) -> str:
         out.append(f"{k:<28}{n:>4}{rv:>9.1f}{sv:>9.1f}{rv + sv:>9.1f}{sec:>8.0f}")
     tot = sum(v[1] + v[2] for v in agg.values())
     out.append(f"{'总计':<28}{'':>4}{'':>9}{'':>9}{tot:>9.1f}")
+    if miss:
+        # 静默丢数比报错更危险：不写这一行，汇总看起来「流量变小了」而不是「没测到」
+        out.append(f"（其中 {miss} 个阶段没取到网卡计数，未计入流量；"
+                   f"排查见 logs\\traffic_stages.jsonl 里 total_mb=null 的行）")
     return "\n".join(out)
 
 
