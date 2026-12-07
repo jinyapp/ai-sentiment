@@ -21,6 +21,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -71,13 +72,28 @@ def snapshot() -> tuple[int, int] | None:
     return None
 
 
+_APPEND_WARNED = False
+
+
 def _append(row: dict) -> None:
+    """追加一行阶段记录。
+
+    写盘失败只告警、不抛异常（计量绝不影响采集），但**不能静默**：2026-12-07 之前
+    这里是 `except: pass`，磁盘满/目录权限变化时整段计量会无声消失，汇总看上去只是
+    「这批流量小」。现在把原因打到 stderr，且只喊第一声——磁盘坏掉时每阶段一次会
+    把批次日志淹掉，喊一次足够让人去查 `logs/traffic_stages.jsonl`。
+    """
+    global _APPEND_WARNED
     try:
         STAGE_LOG.parent.mkdir(parents=True, exist_ok=True)
         with STAGE_LOG.open("a", encoding="utf-8") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
-    except Exception:  # noqa: BLE001
-        pass
+        _APPEND_WARNED = False
+    except Exception as exc:  # noqa: BLE001
+        if not _APPEND_WARNED:
+            _APPEND_WARNED = True
+            print(f"[traffic] 阶段记录写盘失败（计量数据丢失，采集继续）: "
+                  f"{STAGE_LOG} -> {exc}", file=sys.stderr)
 
 
 @contextmanager
