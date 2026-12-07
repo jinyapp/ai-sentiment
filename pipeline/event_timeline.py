@@ -431,9 +431,11 @@ def timeline(conn: sqlite3.Connection, eid: int, day: str | None = None,
     _until = min(day, (date.fromisoformat(_ld) + timedelta(days=1)).isoformat())
     hot = hot_span(conn, event_cores(ev["name"], ev["keywords"]), _since, _until)
 
-    # 单日事件（且没上过热搜）没有「跨度」可讲，硬拉时间线只是把一条帖复述两遍
-    if len(days) < 2 and not hot:
-        return None
+    # 单日事件（且没上过热搜）：跨度为 0，不做「发酵—回落」叙事，但仍要给出
+    # 「什么时候起、现在什么状态」。原来这里直接 return None，83 条在册事件里 52 条
+    # 点进去是一片空白（2026-12-07 全量对账发现），读者会误以为事件不存在。
+    # 现在照常出节点，只是标记 single，调用方可以据此少说点话。
+    single = len(days) < 2 and not hot
 
     ents = official_cores(ev["name"], ev["keywords"])
     track = official_track(conn, eid, ents, _since, _until)
@@ -480,7 +482,8 @@ def timeline(conn: sqlite3.Connection, eid: int, day: str | None = None,
             "title": f"进入抖音热榜（第 {h['best_rank']} 位）",
             "text": h["topic"], "url": None,
         })
-    if peak_posts["new_posts"] >= 3:
+    if peak_posts["new_posts"] >= 3 and len(days) >= 2:
+        # 单日事件的「峰值」就是全部帖量，写成峰值毫无信息量，跳过
         _htxt = f"当日互动量（赞+评+转）{_heat_txt(peak_heat['day_heat'])}"
         if peak_heat["day"] != peak_posts["day"]:
             _htxt = (f"当日 {peak_posts['new_posts']} 帖；互动量峰值在 {peak_heat['day'][5:]}，"
@@ -547,6 +550,7 @@ def timeline(conn: sqlite3.Connection, eid: int, day: str | None = None,
 
     return {"eid": eid, "name": ev["name"], "status": ev["status"],
             "summary": _clip(ev["summary"], 60),
+            "single": single,
             "days": days, "nodes": nodes, "hot": hot, "official": off,
             "official_track": track, "media": med, "fall": fall,
             "peak": {"posts_day": peak_posts["day"], "posts": peak_posts["new_posts"],
@@ -584,6 +588,7 @@ def brief(tl: dict, max_nodes: int = 8) -> dict:
     nodes = trim_nodes(tl["nodes"], max_nodes)
     return {"sm": tl.get("summary") or "",
             "st": tl.get("status") or "",
+            "single": bool(tl.get("single")),
             "nodes": [{"d": n["date"], "t": n["time"], "k": n["kind"],
                        "ti": n["title"], "x": _clip(n["text"], 80), "u": n["url"]}
                       for n in nodes],

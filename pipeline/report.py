@@ -195,6 +195,84 @@ def _wb_city_alert() -> list[str]:
             f"本期热搜榜单为旧榜兜底、可能遗漏近期热点；请检查专用 Chrome 的微博登录态"]
 
 
+# ---- 采集健康告警（2026-12-07）----
+# 动机：出口失效整整两个月（10-19 起 115 次「未检测到手机网卡」，33/97 个增量批次
+# 走办公固定 IP）在日报里一个字都看不到；抖音/微博详情两路熔断后正文缺失率升到
+# 36%/20%，读者只看到「帖量正常」，不知道为什么事件卡越来越空。
+# 这三类问题都发生在采集侧，报告里必须显式告知，否则数据质量退化是无声的。
+EGRESS_LOG = Path(__file__).resolve().parent.parent / "logs" / "egress.log"
+BREAKER_JSON = Path(__file__).resolve().parent.parent / "logs" / "risk_breaker.json"
+_PHASE_CN = {"search": "搜索", "detail": "详情/正文"}
+_PLAT_CN = {"wb": "微博", "dy": "抖音", "tt": "头条", "xhs": "小红书", "site": "官媒站"}
+
+
+def _egress_fail_count(ws: str, we: str) -> tuple[int, str]:
+    """窗口内「未检测到手机网卡」次数与最近一次时间。"""
+    try:
+        text = EGRESS_LOG.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return 0, ""
+    n, last = 0, ""
+    for line in text.splitlines():
+        if "未检测到手机网卡" not in line or not line.startswith("["):
+            continue
+        ts = line[1:20]
+        if ws[:16] <= ts <= we[:16]:
+            n += 1
+            last = ts
+    return n, last
+
+
+def _breaker_alerts(ws: str, we: str) -> list[str]:
+    """窗口内发生的熔断（含档位与命中标记），只报有实质影响的两类 phase。"""
+    try:
+        st = json.loads(BREAKER_JSON.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    out = []
+    for key, v in st.items():
+        ts = str(v.get("last_trip_at") or "")
+        if not (ws[:16] <= ts <= we[:16]):
+            continue
+        plat, _, phase = key.partition(":")
+        if phase not in _PHASE_CN:
+            continue
+        out.append(f"{_PLAT_CN.get(plat, plat)}{_PHASE_CN[phase]}采集熔断"
+                   f"（{ts[5:16]} 命中 {v.get('last_marker') or '未知'}，"
+                   f"该轮后续分片被跳过，正文可能缺失）")
+    return out
+
+
+def _crawl_health_alerts(conn, ws: str, we: str) -> list[str]:
+    """采集侧健康：出口、熔断、平台零产出。返回要写进报告头的告警行。"""
+    alerts: list[str] = []
+    n_eg, last_eg = _egress_fail_count(ws, we)
+    if n_eg:
+        alerts.append(f"采集出口异常 **{n_eg}** 次（最近 {last_eg[5:16]}）："
+                      f"手机网卡未就绪，批次回落到办公固定 IP，账号被风控的概率明显上升")
+    alerts += _breaker_alerts(ws, we)
+    try:
+        # 零产出按「当日 00:00 到此刻」看，不用批次窗口：头条批常在本期窗口收盘后才跑完
+        # （12-04 头条 18:17 才入库，用窗口判会误报成零产出）。collected_at 带 'T'，
+        # 直接和 'YYYY-MM-DD HH:MM:SS' 比大小会失真，先替换成空格。
+        day_lo = f"{ws[:10]} 00:00:00"
+        day_hi = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        rows = conn.execute(
+            """SELECT platform, count(*) n FROM posts
+                WHERE replace(collected_at,'T',' ') BETWEEN ? AND ? GROUP BY platform""",
+            (day_lo, day_hi)).fetchall()
+        got = {r["platform"]: int(r["n"] or 0) for r in rows}
+    except sqlite3.OperationalError:
+        got = {}
+    # 全天全平台都没数据 = 任务整体没跑（已在「漏日」告警里覆盖），这里只报「别的平台有、
+    # 单个平台空白」这种单通道掉线，避免重复告警。
+    if sum(got.values()) > 0:
+        dead = [f"{_PLAT_CN.get(p, p)}" for p in ("wb", "dy", "tt") if got.get(p, 0) == 0]
+        if dead:
+            alerts.append("、".join(dead) + " 当日零新增帖（该通道采集可能未跑或被风控拦截）")
+    return alerts
+
+
 def _post_hot(p, signals: dict) -> dict | None:
     """单帖的热榜命中：采集搜索词就是话题词（T3 直采），或正文带 #话题# 原样标签。"""
     best = None
@@ -1601,6 +1679,11 @@ def build_report(conn, day: str, now: datetime | None = None,
                  f"互动多与报道多都计入热度")
     for _al in _wb_city_alert():
         lines.append(f"> {_al}")
+    try:
+        for _al in _crawl_health_alerts(conn, ws, we):
+            lines.append(f"> ⚠️ **采集健康**：{_al}")
+    except Exception as exc:  # noqa: BLE001 —— 健康行不可用不影响出报
+        print(f"[report] 采集健康告警不可用: {type(exc).__name__}: {exc}")
     lines.append("")
 
     # ---- 同城热搜话题聚合（2026-10-22）：话题 → 属地帖，供「并入热点事件」使用 ----

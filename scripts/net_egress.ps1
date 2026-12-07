@@ -36,16 +36,19 @@ function Show-Status {
     Write-Host ("  IPv4 默认路由: " + $st.v4)
     Write-Host ("  IPv6 默认路由: " + $st.v6)
     Write-Host ("  实测出口: " + $info.ip + "  " + $info.isp + "  " + $info.region)
-    if (Test-OfficeEgress $info) { Write-Host "  [!] 当前是办公网出口（爬虫在批次窗口内不应停在这里）" -ForegroundColor Yellow }
+    if (Test-OfficeEgress $info $st.routeMode) { Write-Host "  [!] 当前是办公网出口（爬虫在批次窗口内不应停在这里）" -ForegroundColor Yellow }
 }
 
 switch ($Action.ToLower()) {
     "check" { Show-Status }
     "bind" {
         $r = Set-EgressMode -Mode "phone"
-        $st = Read-EgressState
-        $st.pin = "manual"
-        Save-EgressState $st
+        # pin 存在租约文件（.egress_lease.json）里，不是告警状态文件（.egress_state.json）。
+        # 2026-12-07 修正：原实现读 Read-EgressState 再写 $st.pin，那个对象没有 pin 字段，
+        # 直接抛 "The property 'pin' cannot be found"，手动切出口与恢复办公网全废。
+        $lease = Read-EgressLease
+        $lease.pin = "manual"
+        Save-EgressLease $lease
         Start-Sleep -Seconds 2
         Show-Status
         if ($r.error) { Write-Host ("[!] " + $r.error) -ForegroundColor Yellow }
@@ -53,18 +56,18 @@ switch ($Action.ToLower()) {
     }
     "office" {
         [void](Set-EgressMode -Mode "office")
-        $st = Read-EgressState
-        $st.pin = $null
-        Save-EgressState $st
+        $lease = Read-EgressLease
+        $lease.pin = $null
+        Save-EgressLease $lease
         Start-Sleep -Seconds 2
         Show-Status
         Write-Host "已切回办公网并解除 pin。"
     }
     "unbind" {
         [void](Set-EgressMode -Mode "office")
-        $st = Read-EgressState
-        $st.pin = $null
-        Save-EgressState $st
+        $lease = Read-EgressLease
+        $lease.pin = $null
+        Save-EgressLease $lease
         Start-Sleep -Seconds 2
         Show-Status
     }

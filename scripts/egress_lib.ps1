@@ -163,12 +163,24 @@ function Set-EgressMode {
     return $res
 }
 
+function Get-CurlPath {
+    # 2026-12-07：pwsh 会话的 PATH 可能不含 System32，`& curl.exe` 会直接 CommandNotFound，
+    # 表现为「实测出口」整列为空（切换判定因此失去唯一实据）。这里显式落到 System32。
+    $cmd = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $p = Join-Path $env:SystemRoot "System32\curl.exe"
+    if (Test-Path $p) { return $p }
+    return $null
+}
+
 function Get-PublicInfo {
     # 用独立 curl 进程取出口，避开 PowerShell 连接复用导致的误判。
     # 切换路由的瞬间可能失败，故重试 3 轮；取不到返回 ip=$null（调用方不得据此判断"走错出口"）。
+    $curl = Get-CurlPath
+    if (-not $curl) { return @{ ip = $null; isp = $null; region = $null } }
     for ($i = 0; $i -lt 3; $i++) {
         try {
-            $raw = & curl.exe -s --max-time 6 "http://ip-api.com/json/?fields=status,query,isp,regionName" 2>$null
+            $raw = & $curl -s --max-time 6 "http://ip-api.com/json/?fields=status,query,isp,regionName" 2>$null
             if ($raw) {
                 $j = $raw | ConvertFrom-Json
                 if ($j.status -eq "success" -and $j.query) {
@@ -177,7 +189,7 @@ function Get-PublicInfo {
             }
         } catch { }
         try {
-            $t = & curl.exe -s --max-time 6 "http://myip.ipip.net" 2>$null
+            $t = & $curl -s --max-time 6 "http://myip.ipip.net" 2>$null
             if ($t) {
                 $ip = ($t -replace "(?s).*?IP\s*[：:]\s*([0-9]{1,3}(\.[0-9]{1,3}){3}).*", '$1')
                 if ($ip -match "^\d{1,3}(\.\d{1,3}){3}$") {
@@ -191,9 +203,13 @@ function Get-PublicInfo {
 }
 
 function Test-OfficeEgress {
-    param($Info)
+    param($Info, [string]$RouteMode = "")
     if (-not $Info -or -not $Info.ip) { return $false }
     if ($Info.ip -eq $script:OfficeIp) { return $true }
+    # 2026-12-07：手机是太原移动卡、办公网也是太原移动宽带，ISP 字符串完全一样，
+    # 用 isp 判断「切手机失败」会把一次成功的切换误报成失败（并触发告警邮件）。
+    # 路由已经在手机上时，只要出口 IP 不是办公 IP 就是切换成功。
+    if ($RouteMode -eq "phone") { return $false }
     if ($Info.isp -match "China Mobile|中国移动") { return $true }
     return $false
 }
@@ -328,7 +344,7 @@ function Enter-CrawlerEgress {
 
 请检查数据线是否插好、iPhone「个人热点」是否开启。
 "@
-        } elseif (Test-OfficeEgress $info) {
+        } elseif (Test-OfficeEgress $info $st.routeMode) {
             Write-EgressLog "!!! 已切手机但出口仍是办公 IP $($info.ip)，请检查手机热点" $LogFile
             Send-EgressAlert "【舆情告警】采集批次出口切手机失败" @"
 **批次 $Job 已申请手机出口，但实测出口仍是办公网**
