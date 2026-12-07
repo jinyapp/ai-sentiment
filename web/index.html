@@ -558,6 +558,15 @@
   .w-md-badges{display:flex;gap:6px;flex-wrap:wrap;padding:12px 20px 0}
   .w-md-sec{padding:12px 20px 0}
   .w-md-sec i{display:block;font-style:normal;font-size:11px;letter-spacing:2px;color:#5C6B6E;margin-bottom:6px}
+  /* 跨期主题线（2026-12-07）：只关联不合并，热度各自计算，故用"线索"式轻量呈现 */
+  .w-tp{display:flex;flex-direction:column;gap:4px}
+  .w-tp-i{display:flex;gap:8px;align-items:baseline;font-size:12.5px;color:#DCE9E7;
+    padding:4px 0;border-bottom:1px dashed #1A2B30}
+  .w-tp-i:last-child{border-bottom:none}
+  .w-tp-i b{flex:none;font-family:var(--mono);font-weight:400;font-size:11.5px;color:#7C8C8F}
+  .w-tp-n{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .ev-body .w-tp-i{color:var(--ink-2);border-color:var(--line)}
+  .ev-body .w-tp-i b{color:var(--ink-3)}
   /* 事件评论区聚合分析（2026-11-16） */
   .cm-nsrow{display:flex;align-items:center;gap:10px;margin-bottom:8px}
   .cm-bar{flex:1;height:8px;border-radius:4px;background:#1E3236;overflow:hidden;min-width:80px}
@@ -1234,6 +1243,7 @@
         (e.tl && e.tl.nodes && e.tl.nodes.length
           ? '<div class="lbl">关键节点（本系统采集时间）</div>' + tlHtml(e.tl)
           : "") +
+        wTopicBlock(e.topic) +
         // 事件级评论聚合分析（2026-11-16）：event_comments.py 产出，复用大屏弹层的
         // wCmBlock（同 script 块函数声明提升可达）；浅色覆写见 .ev-body .cm-* 样式
         wCmBlock(e.cm_analysis) +
@@ -2628,6 +2638,20 @@
     }
     return h + "</div>";
   }
+  function wTopicBlock(t){
+    // 跨期主题线（2026-12-07）：同一主题下的其它事件，只关联不合并——这里只列「还发生过
+    // 什么、各是哪天」，绝不给合并后的合计，避免读者把几条独立事件的热度加总。
+    if(!t || !t.others || !t.others.length) return "";
+    var rows = t.others.slice(0, 6).map(function(o){
+      return '<div class="w-tp-i"><b>' + esc(String(o.first_day || "-")) + "</b>" +
+             '<span class="w-tp-n">' + esc(o.name) + "</span></div>";
+    }).join("");
+    var more = t.others.length > 6 ? '<div class="w-tp-i"><b>…</b><span class="w-tp-n">另有 ' +
+      (t.others.length - 6) + " 件</span></div>" : "";
+    return '<div class="w-md-sec w-md-topic"><i>同主题「' + esc(t.label) + "」· 另有 " +
+      t.others.length + " 件（只关联不合并，热度各自计算）</i>" +
+      '<div class="w-tp">' + rows + more + "</div></div>";
+  }
   function wModalEvent(e){
     if(!e){ return; }
     var life = String(e.life || "");
@@ -2655,6 +2679,7 @@
         (e.tl && e.tl.nodes && e.tl.nodes.length
           ? '<div class="w-md-sec w-md-tl"><i>关键节点（本系统采集时间）</i>' + tlHtml(e.tl) + "</div>"
           : "") +
+        wTopicBlock(e.topic) +
         wCmBlock(e.cm_analysis) +
         (e.suggestion ? '<div class="w-md-sec"><i>处置建议</i><p class="sug">' + esc(e.suggestion) + "</p></div>" : "") +
         (e.eid ? '<div class="w-md-sec"><i>帖量进度（台账口径）</i><p>' +

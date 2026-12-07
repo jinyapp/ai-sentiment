@@ -856,6 +856,8 @@ def _ev_json(e: dict) -> dict:
         # 事件级评论聚合分析（2026-11-16）：event_comments.py 产出，页面事件弹层渲染；
         # 无记录（未跑批/单帖冷事件）为 None，前端不渲染该块
         "cm_analysis": _CM_ANALYSIS.get(str(e.get("eid") or "")) or None,
+        # 跨期主题线（2026-12-07）：同主题其它事件，已按 as-of 日截断（_load_topic_links）
+        "topic": _TOPIC_LINKS.get(int(e["eid"])) if e.get("eid") else None,
         "first_day": e.get("first_day") or "",
         "day_index": int(e.get("day_index") or 1),
         "cum_posts": int(e.get("cum_posts") or e.get("post_count") or 1),
