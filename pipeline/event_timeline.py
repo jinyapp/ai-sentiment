@@ -527,6 +527,22 @@ def timeline(conn: sqlite3.Connection, eid: int, day: str | None = None,
             "text": f"当日新帖 {fall['n']} 帖，降至峰值的 {fall['pct']}%，此后未再反弹",
             "url": None,
         })
+    # 二次发酵：静默 ≥3 天（采集正常但零新帖）后又冒出来，单列一条，
+    # 否则读者只会看到「量级回落…此后未再反弹」，与次日 30 帖的累计数自相矛盾。
+    try:
+        from resurgence import episodes as _resurge_episodes
+        for ep in _resurge_episodes(conn, eid):
+            if ep["resume_day"] > day or ep["blind_days"]:
+                continue
+            nodes.append({
+                "date": ep["resume_day"], "time": "", "kind": "resurge",
+                "title": f"二次发酵：停 {ep['quiet_days']} 天后重新出现",
+                "text": f"{ep['last_active'][5:]} 之后连续 {ep['quiet_days']} 天零新帖，"
+                        f"{ep['resume_day'][5:]} 又冒出 {ep['resume_posts']} 帖",
+                "url": None,
+            })
+    except Exception as exc:  # noqa: BLE001 —— 回流节点缺失不影响主时间线
+        print(f"[timeline] 二次发酵节点跳过: {type(exc).__name__}: {exc}")
     # 累计数与最近一条都按截止日重算：回看 11-27 时不能报「累计 229 帖（含 12-01 的帖）」
     _cum = days[-1]["cum_posts"] or sum(d["new_posts"] for d in days)
     _last = conn.execute(
@@ -560,7 +576,7 @@ def timeline(conn: sqlite3.Connection, eid: int, day: str | None = None,
 # 节点保留优先级（2026-12-04 二次调整）：官方演进链会一次挂出 3-4 条节点，
 # 若官方排在峰值/回落之前，超限时会先把「哪天量掉下来」砍掉，答非所问。
 # 现在的顺序 = 用户问题的先后：什么时候起 → 什么时候上热搜 → 峰在哪 → 哪天掉 → 官方怎么变。
-NODE_PRIORITY = ("background", "first", "hot", "peak", "fall",
+NODE_PRIORITY = ("background", "first", "hot", "peak", "resurge", "fall",
                  "official", "relay", "media", "now")
 
 

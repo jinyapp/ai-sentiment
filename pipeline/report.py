@@ -273,6 +273,17 @@ def _crawl_health_alerts(conn, ws: str, we: str) -> list[str]:
     return alerts
 
 
+def _resurgence_alerts(conn, day: str) -> list[str]:
+    """二次发酵：静默 ≥3 天又被炒起来的负面/高风险事件。无命中就不出行，不做空告警。"""
+    try:
+        from resurgence import detect as _resurge, line as _resurge_line
+        hits = _resurge(conn, day, day)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[report] 二次发酵检测不可用: {type(exc).__name__}: {exc}")
+        return []
+    return [_resurge_line(h) for h in hits]
+
+
 def _post_hot(p, signals: dict) -> dict | None:
     """单帖的热榜命中：采集搜索词就是话题词（T3 直采），或正文带 #话题# 原样标签。"""
     best = None
@@ -1684,6 +1695,8 @@ def build_report(conn, day: str, now: datetime | None = None,
             lines.append(f"> ⚠️ **采集健康**：{_al}")
     except Exception as exc:  # noqa: BLE001 —— 健康行不可用不影响出报
         print(f"[report] 采集健康告警不可用: {type(exc).__name__}: {exc}")
+    for _al in _resurgence_alerts(conn, day):
+        lines.append(f"> ⚠️ **二次发酵**：{_al}")
     lines.append("")
 
     # ---- 同城热搜话题聚合（2026-10-22）：话题 → 属地帖，供「并入热点事件」使用 ----
