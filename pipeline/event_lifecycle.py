@@ -66,6 +66,15 @@ NAME_STRONG = 0.92   # 名称几乎相同 → 直接认定同一事件
 NAME_WEAK = 0.60     # 名称部分相似 → 必须再过一道证据（同 owner，或字符二元组高度重合）
 NAME_MATCH = NAME_WEAK   # 兼容旧引用
 NAME_DISPLAY = 0.55  # 仅用于出报时把当天事件挂到生命周期账上（只影响展示，不写库）
+BATCH_SIM_LO = 0.35  # 批内语义互判的送审下限（实测：7 天 122 条事件出 6 簇，最多 5 条）
+BATCH_LLM_MAX = 5    # 一批里最多几条一起送互判（再多模型容易串行，收益也低）
+DROP = "_drop_after_batch"    # 批内互判后被并入别人的条目，出参时剔除
+# 气象/灾害类型词：两个名称各含不同的类型词 → 判为不同事件，LLM 说要合也不合。
+# 2026-12-07 实测：把「太原大风蓝色预警 / 太原市发布大雾黄色预警 / 山西发布沙尘蓝色预警 /
+# 山西9市发布大风蓝色预警」四条一起送审，模型把大风与沙尘合了——预警句式高度模板化，
+# 模型会顺着「都是省气象台的蓝色预警」推成一场天气过程。类型词是硬事实，用它一票否决。
+EVENT_TYPES = ("大风", "沙尘", "大雾", "雾霾", "霾", "暴雨", "暴雪", "寒潮", "高温",
+               "雷电", "冰雹", "道路结冰", "霜冻", "干旱", "台风", "洪水", "山洪")
 WEAK_BIGRAM = 0.55   # 弱档第二证据：二元组 Jaccard 下限
 LLM_MAX_NEW = 25     # LLM 判定时每侧最多送多少条（控 token）
 LLM_MAX_CAND = 30
@@ -140,8 +149,7 @@ def candidates(conn: sqlite3.Connection, day: str) -> list[dict]:
     """
     since = (date.fromisoformat(day) - timedelta(days=LOOKBACK_DAYS)).isoformat()
     rows = conn.execute(
-        """SELECT id, name, summary, owner, first_day, last_day, active_days, status
-             FROM events
+        """SELECT * FROM events
             WHERE last_day >= ? AND first_day <= ?
             ORDER BY last_day DESC, id DESC""",
         (since, day[:10])).fetchall()
@@ -428,6 +436,27 @@ def _norm_name(s) -> str:
     return re.sub(r"\s+", "", str(s or ""))
 
 
+def _absorb(target: dict, ev: dict) -> None:
+    """把 ev 并进 target（保留 target 的名称、顺序与情绪判断）。
+
+    成员帖取并集、摘要取更长、评论取 max 防共享帖双计、风险取更高、owner 空则补。
+    """
+    seen = set(target.get("post_ids") or [])
+    for pid in ev.get("post_ids") or []:
+        if pid not in seen:
+            seen.add(pid)
+            target.setdefault("post_ids", []).append(pid)
+    target["post_count"] = len(target.get("post_ids") or [])
+    if len(str(ev.get("summary") or "")) > len(str(target.get("summary") or "")):
+        target["summary"] = ev.get("summary")
+    target["total_comments"] = max(
+        int(target.get("total_comments") or 0), int(ev.get("total_comments") or 0))
+    if str(ev.get("risk") or "") in ("高",) and target.get("risk") != "高":
+        target["risk"] = ev.get("risk")
+    if not str(target.get("owner") or "").strip() and str(ev.get("owner") or "").strip():
+        target["owner"] = ev.get("owner")
+
+
 def premerge_batch(events: list[dict], day: str | None = None) -> list[dict]:
     """同批内去重（2026-11-16，2026-12-07 改分档）：三级匹配只对台账查重，同批两个条目
     彼此不查——LLM 块产出的事件与单帖/散帖兜底产出的同名事件会双双 `_insert_event`，
@@ -450,19 +479,135 @@ def premerge_batch(events: list[dict], day: str | None = None) -> list[dict]:
         if target is None:
             out.append(ev)
             continue
-        seen = set(target.get("post_ids") or [])
-        for pid in ev.get("post_ids") or []:
-            if pid not in seen:
-                seen.add(pid)
-                target.setdefault("post_ids", []).append(pid)
-        target["post_count"] = len(target.get("post_ids") or [])
-        if len(str(ev.get("summary") or "")) > len(str(target.get("summary") or "")):
-            target["summary"] = ev.get("summary")
-        target["total_comments"] = max(
-            int(target.get("total_comments") or 0), int(ev.get("total_comments") or 0))
-        if str(ev.get("risk") or "") in ("高",) and target.get("risk") != "高":
-            target["risk"] = ev.get("risk")
+        _absorb(target, ev)
     return out
+
+
+def _batch_clusters(events: list[dict]) -> list[list[int]]:
+    """批内可能重复的簇：名称相似度 ≥BATCH_SIM_LO 或成员帖重叠的条目并成一簇。
+
+    先用便宜规则把 O(n²) 的候选收敛到少数几簇，再让 LLM 判——不筛就送，15 条事件
+    就是 105 对，token 和串行风险都不划算。
+    """
+    n = len(events)
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+
+    for i in range(n):
+        pi = set(map(str, events[i].get("post_ids") or []))
+        for j in range(i + 1, n):
+            if pi & set(map(str, events[j].get("post_ids") or [])):
+                union(i, j)
+                continue
+            if name_sim(events[i].get("name") or "", events[j].get("name") or "") >= BATCH_SIM_LO:
+                union(i, j)
+    groups: dict[int, list[int]] = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+    return [g for g in groups.values() if len(g) >= 2]
+
+
+def _type_conflict(a: str, b: str) -> bool:
+    """两个名称各含不同的气象/灾种类型词 → 必是两件事（一票否决 LLM 的合并建议）。"""
+    ta = {t for t in EVENT_TYPES if t in (a or "")}
+    tb = {t for t in EVENT_TYPES if t in (b or "")}
+    return bool(ta and tb and not (ta & tb))
+
+
+def _split_no_conflict(events: list[dict], idx: list[int]) -> list[list[int]]:
+    """按类型词冲突拆组：模型给的组里若有互斥类型，按顺序拆成互不冲突的子组。"""
+    subs: list[list[int]] = []
+    for x in idx:
+        for sub in subs:
+            if not any(_type_conflict(events[x].get("name") or "",
+                                      events[y].get("name") or "") for y in sub):
+                sub.append(x)
+                break
+        else:
+            subs.append([x])
+    return [s for s in subs if len(s) >= 2]
+
+
+def _llm_judge_batch(events: list[dict], clusters: list[list[int]]) -> None:
+    """批内语义互判，把同一件真实发生的事就地并到序号最小者身上（2026-12-07 加）。
+
+    同批去重只能比名称，名称差得远的两条（「太原通报一小区燃气泄漏」「万柏林区
+    居民楼燃气爆燃」）永远碰不上，结果同一天同一件事在台账里占两行，热度被摊薄、
+    二次发酵检测也看不见。这里只问一句「哪些是同一件事」，判不出来就各自留着。
+    """
+    if not clusters:
+        return
+    try:
+        from llm import chat
+    except Exception:
+        return
+    sys_p = (
+        "你是太原舆情分析师的助手。下面几条是同一天从帖子中新归组出来的事件，可能有重复。\n"
+        "把指向同一件真实发生的事的条目合成一组：同一个人物、同一地点、同一事件主体才算；"
+        "同一大类里的不同具体事件（两起不同的火灾、两场不同的演唱会、两种不同的气象预警）"
+        "不算；拿不准就各自单独成组。\n"
+        '只输出 JSON，不要解释：{"groups":[[1,3],[2],[4,5]]}'
+    )
+    for k, cl in enumerate(clusters, 1):
+        if len(cl) > BATCH_LLM_MAX:
+            print(f"[lifecycle] 批内互判 簇{k}: {len(cl)} 条超过 {BATCH_LLM_MAX}，跳过")
+            continue
+        body = "\n".join(
+            f"{t}. {events[i].get('name', '')}（{(events[i].get('summary') or '无摘要')[:60]}；"
+            f"owner={(events[i].get('owner') or '无')}）"
+            for t, i in enumerate(cl, 1))
+        try:
+            text = chat([{"role": "system", "content": sys_p},
+                         {"role": "user", "content": body}],
+                        temperature=0.0, max_tokens=400)
+        except Exception as exc:  # noqa: BLE001 —— 判不了就不合，绝不阻断入库
+            print(f"[lifecycle] 批内互判不可用，按独立事件处理: {exc}")
+            continue
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", str(text).strip())
+        try:
+            data = json.loads(text[text.find("{"):text.rfind("}") + 1])
+        except Exception:
+            print(f"[lifecycle] 批内互判输出无法解析（{len(cl)} 条按独立处理）: {str(text)[:100]}")
+            continue
+        merged = 0
+        for g in (data.get("groups") or []):
+            try:
+                idx = sorted({int(x) for x in g})
+            except (TypeError, ValueError):
+                continue
+            idx = [x for x in idx if 1 <= x <= len(cl)]
+            idx = [cl[x - 1] for x in idx]          # 换成 events 下标
+            for sub in _split_no_conflict(events, idx):
+                keep = events[sub[0]]
+                for x in sub[1:]:
+                    _absorb(keep, events[x])
+                    events[x][DROP] = True
+                merged += len(sub) - 1
+        print(f"[lifecycle] 批内互判 簇{k}: {len(cl)} 条 → 合并 {merged}")
+
+
+DROP = "_drop_after_batch"
+
+
+def batch_llm_merge(events: list[dict], use_llm: bool = True) -> list[dict]:
+    """同批语义去重：名称层面合不掉、但其实是同一件事的，交给 LLM 判一轮。"""
+    if not use_llm or len(events) < 2:
+        return events
+    clusters = _batch_clusters(events)
+    if not clusters:
+        return events
+    _llm_judge_batch(events, clusters)
+    return [e for e in events if not e.get(DROP)]
 
 
 def attach_day(conn: sqlite3.Connection, day: str, events: list[dict],
@@ -477,6 +622,9 @@ def attach_day(conn: sqlite3.Connection, day: str, events: list[dict],
     if not events:
         return events
     events = premerge_batch(events)
+    # 批内语义互判（2026-12-07）：名称层面合不掉、实为同一件事的，先并掉再查台账，
+    # 否则两条会各自命中同一个老事件、或者各自新建，热度永远被摊成两半。
+    events = batch_llm_merge(events, use_llm)
     day = day[:10]
     cands = candidates(conn, day)
     cand_ids = {int(c["id"]) for c in cands}
