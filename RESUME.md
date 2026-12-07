@@ -102,13 +102,13 @@ wsl.exe -d Ubuntu-22.04 -u root -- systemctl start vllm
 
 ## 三之二、待优化清单（2026-12-07 实测口径，按影响排序）
 
-1. **详情正文缺失**：近 14 天抖音 37%（912/2465）、微博 19%（1632/8561）的正文不足 40 字，源于 `dy:detail`／`wb:detail` 风控熔断（累计 51／50 次）。出口已修好，历史正文未回补——需重跑 detail 阶段，先小批试，别一次全推。
-2. **分析覆盖率 75%**：近 14 天 13,751 帖里 10,288 帖已分析，1/4 未判，直接影响负面占比口径。先看 `analyses` 缺口落在哪些日期、`analyze_failures` 有无堆积。
+1. **「正文缺失」是错口径，已证伪（2026-12-07）**：原判据是「正文 <40 字」，把打卡类真短帖（「晚安💤快来太原！」12 字）和被截断的帖混在一起。按截断标记（省略号/展开/全文）重算，近 14 天属地短帖里真截断的只有 dy 4 条、wb 11 条，占短帖 1.5%/1.6%。结论是**不做详情回补**：dy 的 detail 元数据要 x-secsdk 签名、httpx 一律拿不到（`crawl_full.py` 早有注释），wb 就算回补也只有 11 条收益，还要新开一条 content 更新通道（`insert_post` 是 INSERT OR IGNORE，正文永不更新）。判据已固化成 `scripts/content_health.py`。
+2. **「分析覆盖率 75%」也是错口径，已证伪（2026-12-07）**：分母把非属地帖算进去了，而非属地帖按设计不送分析。分开看：属地帖 5753/5758＝**99.9%**、非属地 3141/6474＝48.5%、全部帖 72.7%。属地口径没有缺口，`analyze_failures` 也没堆积（表早已改结构，`reason` 列不存在）。
 3. **官媒样本仅两天**：7 站 12-03 才出数，且产出极不均（山西日报每轮 ~140 条，其余站窗口内个位数）。任何「官媒覆盖」结论都要等满一周。
 4. **事件归并与主题线（三步全部完成 2026-12-07）**：523 条事件里 6 对重复候选中，真正该合的只有 2 对（168/180 山西自驾线路入选、341/344 长治胡人陶俑文创），其余 4 对是「同背景不同事」（两种天气预警、同政策不同领域、同系列不同子话题），按关键词重叠≥2 判会误报 4/6。① 已把 `_match_by_name` 与 `premerge_batch` 统一成同一套分档（≥0.92 直接合／0.60~0.92 需第二证据：同 owner 或二元组 Jaccard≥0.55，且候选最后一天距该日≤1 天／<0.60 不碰）。② 已加批内语义互判 `batch_llm_merge`：先用 `name_sim≥0.35` 并簇收口（7 天 122 条事件只出 6 簇、最大 5 条），再一簇一次 LLM 判「哪些是同一件事」，并用 `EVENT_TYPES` 类型词一票否决（实测模型会把「大风」和「沙尘」两场预警合成一场）。③ 已加跨期主题线 `pipeline/topics.py`：`topics` 表 + `events.topic_id`，全确定性不调 LLM，规则是「共享 ≥3 字、出现在事件名里、全库出现 2~6 个事件」的专名 + 首现日相差 ≤90 天，成线 15 条（武宿机场 4、山西高校 4、古县城 3、空气质量 3…），日报事件块出一行「🔗 同主题」且按 as-of 日截断不剧透；网页事件卡展开区与大屏弹层也各有一块「同主题」（`wTopicBlock`，浅/深两套配色）。
 5. **流量计量报错**：`[traffic] 快照失败（忽略）: [WinError 2]` 反复出现，单批实际消耗（常 280MB 级）没有入账。
 6. **小红书登录态不稳**：12-03 采到 174 条、12-04 只剩 10 条，`disabled: []` 但近似半瘫；需重新填 `config/xhs_cookies.txt` 的 `web_session` 并 `scripts/xhs_probe.py` 验证。
-7. **抖音详情通道**：即使出口正常，仍是最脆弱的一环，正文短、评论浅。
+7. **抖音详情通道**：即使出口正常，仍是最脆弱的一环，评论浅。另：dy 的 detail 元数据要 x-secsdk 签名，httpx 侧拿不到（互动数靠 `dy_stats_refresh.py` 走 CDP 截包）。
 8. **网页端 `single` 未展示**：`brief()` 已带 `single` 字段（10 条事件），页面还没用，单日事件在页面上看不出「只有一天」。
 9. **快代理未续**：`config/proxy.yaml` 仍 `enabled: false`，长期依赖手机热点，流量成本与稳定性无人监控。
 
@@ -136,7 +136,8 @@ wsl.exe -d Ubuntu-22.04 -u root -- systemctl start vllm
 **数据**
 - `posts` 主键是 `id`（`平台:note_id`），不是 `note_id`。
 - SQLite `datetime('now')` 是 UTC，窗口统计一律按 `published_at`（本地时间字符串）。
-- 单帖分析结果由 `post_id` 主键 + `INSERT OR REPLACE` 保证并发安全。
+- 单帖分析结果由 `post_id` 主键 + `INSERT OR IGNORE` 保证并发安全。
+- 临时脚本一律用 `from db import get_conn`，别直接 `sqlite3.connect`：默认连接没设 `temp_store=MEMORY` 和 `busy_timeout`，大排序/GROUP BY 偶发 `sqlite3.OperationalError: unable to open database file`（2026-12-07 在 `.tmp` 脚本里遇到两次，换 get_conn 立即正常）。
 
 **词库**
 - 改词只改 `config/word_sources.yaml` 再 `apply`；`themes.yaml`、`word_libs/*.txt`、`frequency_words.txt` 都是生成物。
