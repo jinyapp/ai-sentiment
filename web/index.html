@@ -1441,6 +1441,22 @@
       rows[rows.length - 1].day.slice(5) + "）" +
       (rows.length < n ? " · 已是全部日报数据，更早日期未导出" : "");
 
+    // 区间内缺日必须点出来：没有日报的日子会被折线直接跨过去，看起来像「那几天很平静」。
+    // 2026-12-05/06 机器关机、全平台零采集，就是这种情形。
+    (function(){
+      var miss = [], t = new Date(rows[0].day + "T00:00:00"), end = new Date(rows[rows.length - 1].day + "T00:00:00");
+      while(true){
+        t = new Date(t.getTime() + 86400000);
+        if(t >= end) break;
+        var k = t.getFullYear() + "-" + ("0" + (t.getMonth() + 1)).slice(-2) + "-" + ("0" + t.getDate()).slice(-2);
+        if(DAYS_REPORT.indexOf(k) < 0) miss.push(k.slice(5));
+      }
+      if(miss.length){
+        cnt.innerHTML = esc(cnt.textContent) + ' · <span style="color:var(--warn)">⚠️ ' +
+          esc(miss.join("、")) + " 无日报（采集未运行，折线直接跨过该日，不是舆情平静）</span>";
+      }
+    })();
+
     // 只在真有分析异常日时才挂第三条图例，平时不占版面
     var lg = document.querySelector("#trend .tlegend");
     if(lg){
