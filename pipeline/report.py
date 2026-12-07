@@ -668,6 +668,9 @@ def _event_block(i: int, ev: dict, cms: list[dict] | None = None) -> list[str]:
              + (f" ｜ 责任主体：**{_esc(ev['owner'])}**" if ev.get("owner") else ""))
     if ev.get("name_latest"):
         L += ["", f"> 本期表述：{ev['name_latest']}（标题沿用首次定名，便于跨期对照）"]
+    _tl = _topic_line(ev.get("eid"))
+    if _tl:
+        L += ["", _tl]
     if ev.get("summary"):
         L += ["", f"> {ev['summary']}"]
     # 事件级评论聚合分析（2026-11-16）：event_comments.py 产出（digest + 负面占比
@@ -734,6 +737,45 @@ _SENT_CN = {"pos": "正面", "neg": "负面", "neu": "中性"}
 # event_comment_stats 表，报告生成时按 eid 读取挂进事件 JSON。模块级缓存
 # 每次 build_report 时刷新（_ev_json 是纯函数拿不到 conn，走这里）。
 _CM_ANALYSIS: dict[str, dict] = {}
+
+# 跨期主题线缓存（2026-12-07）：{eid: {label, others:[…]}}。与 _CM_ANALYSIS 同理，
+# 事件详情块是纯函数拿不到 conn，出报前统一加载一次。库里没 topics 表时留空。
+_TOPIC_LINKS: dict[int, dict] = {}
+
+
+def _load_topic_links(conn, day: str) -> None:
+    _TOPIC_LINKS.clear()
+    try:
+        import topics as _topics
+    except ImportError:
+        try:
+            from . import topics as _topics
+        except ImportError:
+            return
+    try:
+        data = _topics.links(conn)
+    except sqlite3.OperationalError:
+        return
+    # 只保留「在 as-of 日之前已出现」的同线事件：回溯出旧日报时不能剧透后面才发生的事
+    for eid, info in data.items():
+        prev = [o for o in info.get("others") or [] if str(o.get("first_day") or "") <= day]
+        if prev:
+            _TOPIC_LINKS[eid] = {"label": info.get("label", ""), "others": prev}
+
+
+def _topic_line(eid) -> str:
+    """事件详情块里的一行「同主题」。没有同线事件就返回空串（不出行）。"""
+    try:
+        info = _TOPIC_LINKS.get(int(eid))
+    except (TypeError, ValueError):
+        return ""
+    if not info:
+        return ""
+    parts = [f"#{o['id']} {_esc(o['name'])}（{o['first_day']}）" for o in info["others"][:4]]
+    more = len(info["others"]) - len(parts)
+    tail = f" 等 {len(info['others'])} 件" if more > 0 else ""
+    return (f"> 🔗 同主题「{_esc(info['label'])}」另有 {len(info['others'])} 件"
+            f"（只关联、不合并，热度各自计算）：" + "；".join(parts) + tail)
 
 
 def _load_cm_analysis(conn, day: str) -> None:
@@ -1476,6 +1518,7 @@ def build_report(conn, day: str, now: datetime | None = None,
     now = now or datetime.now()
     # 事件级评论聚合分析（2026-11-16）：event_comments.py 出报前落表，这里按 eid 读最新
     _load_cm_analysis(conn, day)
+    _load_topic_links(conn, day)
     day_start = datetime.fromisoformat(day).replace(hour=0, minute=0, second=0, microsecond=0)
     day_end = day_start + timedelta(days=1)          # 次日 00:00（不含）
     # 2026-11-06 口径修订（用户拍板）：晚报窗口 = 滚动 24h [前一日 20:00, 当日 20:00)。

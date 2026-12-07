@@ -244,6 +244,17 @@ CREATE TABLE IF NOT EXISTS event_days (
   PRIMARY KEY (event_id, day)
 );
 CREATE INDEX IF NOT EXISTS idx_event_days_day ON event_days(day);
+-- 跨期主题线（2026-12-07）：同一主题下的一串事件，只关联不合并。事件仍是各自独立
+-- 的生命周期与热度口径，topics 只回答「这几件事属于同一条线」（近 90 天共享专名）。
+CREATE TABLE IF NOT EXISTS topics (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  label       TEXT NOT NULL,              -- 主题标签：成员共享的专名（如「太原武宿机场」）
+  first_day   TEXT,
+  last_day    TEXT,
+  event_count INTEGER DEFAULT 0,
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL
+);
 """
 
 
@@ -393,6 +404,11 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if ecols and "owner" not in ecols:
         # 事件级主主体：成员帖 owner 多数票（_recompute 每次触碰重算），LLM 事件级兜底
         conn.execute("ALTER TABLE events ADD COLUMN owner TEXT")
+        conn.commit()
+    if ecols and "topic_id" not in ecols:
+        # 2026-12-07：跨期主题线归属（topics 表）。只关联不合并，事件本身口径不变。
+        conn.execute("ALTER TABLE events ADD COLUMN topic_id INTEGER")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_events_topic ON events(topic_id)")
         conn.commit()
     ccols = {r[1] for r in conn.execute("PRAGMA table_info(comment_sentiments)")}
     if ccols and "points" not in ccols:

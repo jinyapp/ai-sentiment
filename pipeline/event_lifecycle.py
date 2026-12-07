@@ -749,6 +749,17 @@ def attach_day(conn: sqlite3.Connection, day: str, events: list[dict],
     gone = _drop_orphans(conn)
     if gone:
         print(f"[lifecycle] 清理空事件 {len(gone)} 个 {gone}")
+    # 跨期主题线（2026-12-07）：事件增删、冷却都会改变「哪些事件属于同一条线」，
+    # 每期全量重算一次（523 事件 0.1 秒），不做增量。
+    try:
+        import topics as _topics
+    except ImportError:                       # 以包方式导入时
+        from . import topics as _topics
+    try:
+        n_topic = _topics.rebuild(conn)
+        print(f"[lifecycle] 主题线 {n_topic} 条")
+    except Exception as exc:  # noqa: BLE001 —— 主题线是附加信息，失败不能影响入库
+        print(f"[lifecycle] 主题线重算失败（忽略）: {exc}")
     return events
 
 
