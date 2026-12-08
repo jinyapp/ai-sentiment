@@ -854,6 +854,172 @@ def _norm_ev_name(name) -> str:
     return s
 
 
+# 机构/单位实体（2026-12-08）：用来判「两条事件是不是同一件事」。只收
+# 「公司/集团/局/学校/医院/小区」这类有专名的单位，且整词 ≥5 字——「公司」两字
+# 太泛，命中它会把全城所有讨薪都并成一条。
+_ENT_RE = re.compile(
+    r"[\u4e00-\u9fa5A-Za-z0-9]{2,14}?"
+    r"(?:公司|集团|事务所|工程队|项目部|合作社|小学|中学|大学|学院|医院|卫生院|"
+    r"小区|楼盘|工地|市场|车站|机场)")
+
+
+def _pv(p, key, default=""):
+    """按下标/键取成员帖字段：成员帖可能是 sqlite3.Row、dict 或对象。"""
+    try:
+        v = p[key]
+        return default if v is None else v
+    except (KeyError, IndexError, TypeError):
+        pass
+    try:
+        return p.get(key) or default
+    except AttributeError:
+        return default
+
+
+def _ent_set(text) -> set[str]:
+    out = set()
+    for m in _ENT_RE.finditer(str(text or "")):
+        t = m.group(0)
+        if len(t) >= 5:
+            out.add(t)
+    return out
+
+
+def _merge_same_story(evs: list[dict]) -> list[dict]:
+    """把「同一件事被拆成多条」的事件并回一条（2026-12-08）。
+
+    12-07 实测：一条 5 帖归组「小店区农民工讨薪」，另有两条单帖「实名举报北京
+    升运建筑公司拖欠农民工工资」，三条讲的是同一封举报信，页面上并排三张卡，
+    读者会以为是三件事、舆情在扩散。
+
+    判同一件事的三个条件（满足其一即并）：
+    ① 共享同一机构实体（整词 ≥5 字，如「北京升运建筑公司」）；
+    ② 事件名有 ≥10 字连续公共片段（两家记者各起各的标题）；
+    ③ 成员帖正文前 40 字完全一致（同文转发/刷屏）。
+    合并后帖数按「正文去重后的条数」计，重复条数单独记 `_dup_posts`。
+    """
+    if len(evs) < 2:
+        return evs
+    n = len(evs)
+    parent = list(range(n))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    ents, names, heads = [], [], []
+    for e in evs:
+        posts = e.get("posts") or []
+        blob = " ".join([str(e.get("name") or ""), str(e.get("summary") or "")]
+                        + [str(_pv(p, "content"))[:300] for p in posts[:8]])
+        ents.append(_ent_set(blob))
+        names.append(re.sub(r"\s+", "", str(e.get("name") or "")))
+        heads.append(re.sub(r"\s+", "", " ".join(str(_pv(p, "content"))[:60]
+                                                 for p in posts[:1])))
+    for i in range(n):
+        for j in range(i + 1, n):
+            if ents[i] & ents[j]:
+                union(i, j)
+                continue
+            a, b = names[i], names[j]
+            if len(a) >= 10 and len(b) >= 10:
+                win = {a[k:k + 10] for k in range(len(a) - 9)}
+                if any(b[k:k + 10] in win for k in range(len(b) - 9)):
+                    union(i, j)
+                    continue
+            if heads[i][:40] and heads[i][:40] == heads[j][:40]:
+                union(i, j)
+    groups: dict[int, list[int]] = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+    out: list[dict] = []
+    for idxs in groups.values():
+        if len(idxs) == 1:
+            out.append(evs[idxs[0]])
+            continue
+        base = dict(max((evs[i] for i in idxs), key=_ev_heat))
+        posts, seen, dup = [], set(), 0
+        for i in idxs:
+            for p in (evs[i].get("posts") or []):
+                k = re.sub(r"\s+", "", str(_pv(p, "content")))[:50]
+                if k and k in seen:
+                    dup += 1
+                    continue
+                seen.add(k)
+                posts.append(p)
+        base["posts"] = posts
+        base["post_count"] = max(1, len(posts))
+        base["heat"] = sum(int(evs[i].get("heat") or 0) for i in idxs)
+        _plats: list[str] = []
+        for i in idxs:
+            for x in str(evs[i].get("platforms") or "").split("·"):
+                if x and x not in _plats:
+                    _plats.append(x)
+        base["platforms"] = "·".join(_plats) or base.get("platforms")
+        base["_merged_from"] = len(idxs)
+        base["_dup_posts"] = dup
+        out.append(base)
+    out.sort(key=_ev_heat, reverse=True)
+    return out
+
+
+def _split_zero_heat(evs: list[dict]) -> tuple[list[dict], list[dict]]:
+    """按「有没有人真的互动」分两档（2026-12-08）。
+
+    `heat` 是互动热度（赞+评+转），不含「帖数加权」和「热榜加权」——所以在没有
+    赞评的举报帖上它是 0。这类内容严重性可能很高（欠薪、举报），但传播为 0，
+    不该和「已经在扩散的事件」抢同一张榜单。返回 (已扩散, 零互动线索)。
+    """
+    main, zero = [], []
+    for e in evs:
+        # 只降「单帖且 0 互动」：多帖事件哪怕互动为 0，也说明同一内容被反复发出，
+        # 属真事件（12-07 小店区讨薪 8 条同文），不能因为没人点赞就藏起来。
+        if int(e.get("heat") or 0) <= 0 and e.get("source") == "单帖":
+            zero.append(e)
+        else:
+            main.append(e)
+    return main, zero
+
+
+def _pc_cell(e) -> str:
+    """帖数单元格（2026-12-08）：合并掉的同文刷屏单列，不然 8 条一模一样会被读成 1 帖。"""
+    n = int(e.get("post_count") or 1)
+    dup = int(e.get("_dup_posts") or 0)
+    return f"{n + dup}（同文 {dup}）" if dup else str(n)
+
+
+def _zero_lead_lines(zero_evs: list[dict]) -> list[str]:
+    """「低互动负面线索」小节（2026-12-08）。0 赞 0 评的负面内容单列，不排风险序。"""
+    if not zero_evs:
+        return []
+    out = ["### 低互动负面线索（0 赞 0 评 · 仅留痕，不作风险排序）", "",
+           f"共 **{len(zero_evs)}** 条：内容涉及负面诉求，但平台互动为 0，"
+           "尚未形成传播，故不占上面的主榜。**互动为 0 不代表事情不严重**——"
+           "举报、投诉类内容往往在扩散前就是这个状态；此处单列是为了让"
+           "「已扩散」和「还没扩散」分开看。", "",
+           "| 时间 | 平台 | 线索 | 风险 | 链接 |", "|---|---|---|---|---|"]
+    for e in zero_evs[:15]:
+        _p = (e.get("posts") or [{}])[0]
+        _u = _pv(_p, "url")
+        _t = str(_pv(_p, "published_at") or e.get("first_ts") or "")[5:16]
+        _plat = PLATFORM_NAME.get(_pv(_p, "platform"), "") or _pv(_p, "platform") or "-"
+        out.append(
+            f"| {_t} | {_plat} "
+            f"| {_esc(_norm_ev_name(e.get('name'))[:40])} | {e.get('risk') or '-'} "
+            + (f"| [打开]({_u}) |" if _u else "| - |"))
+    if len(zero_evs) > 15:
+        out.append(f"| … | | 另有 {len(zero_evs) - 15} 条同类线索未列 | | |")
+    out.append("")
+    return out
+
+
 def _ev_spans(e: dict) -> int:
     """事件跨了几个自然日（2026-12-08）。
 
@@ -882,6 +1048,7 @@ def _ev_json(e: dict) -> dict:
         "sentiment": e.get("sentiment", ""),
         "risk": e.get("risk", ""),
         "post_count": int(e.get("post_count") or 1),
+        "dup_posts": int(e.get("_dup_posts") or 0),
         "platforms": e.get("platforms", ""),
         "heat": int(e.get("heat") or 0),
         "score": _ev_heat(e),
@@ -2105,6 +2272,13 @@ def build_report(conn, day: str, now: datetime | None = None,
             _seen_single[_k] = e
         _dedup.append(e)
     kept = _dedup
+    # 同一件事被 LLM/单帖拆成多条 → 按实体、标题公共片段、同文正文并回一条
+    kept = _merge_same_story(kept)
+    # 0 互动的不进主榜，单列「低互动线索」（2026-12-08）
+    kept, zero_evs = _split_zero_heat(kept)
+    if kept:
+        # 负面上榜后再合并一次：并完帖数变多，命名/排序按合并后的口径
+        kept.sort(key=_ev_heat, reverse=True)
     single_cnt = sum(1 for e in kept if e.get("source") == "单帖")
     warn_evs = sorted(
         [e for e in kept if e.get("source") != "单帖"]
@@ -2169,7 +2343,7 @@ def build_report(conn, day: str, now: datetime | None = None,
             h = e.get("hot")
             hcell = f"#{h['rank']}" if h else "-"
             lines.append(f"| {i} | {_esc(e['name'])} | {e.get('source', '-')} | {e['sentiment']} "
-                         f"| {e['risk']} | {e['post_count']} | {_life_cell(e)} | {_esc(e['platforms'])} "
+                         f"| {e['risk']} | {_pc_cell(e)} | {_life_cell(e)} | {_esc(e['platforms'])} "
                          f"| {_ev_heat(e)} | {_cm_cell(e)} | {hcell} | {_sum_cell(e)} |")
         lines.append("")
         for i, e in enumerate(warn_evs[:5], 1):
@@ -2189,9 +2363,15 @@ def build_report(conn, day: str, now: datetime | None = None,
                          f"（单条视频/帖、未成事件）未单列——不表示没有负面，"
                          f"只表示没到可研判的量级。")
             lines.append("")
+        # 低互动线索（2026-12-08）：0 赞 0 评的负面内容不进主榜。严重性看内容，
+        # 传播看互动，两件事不能混成「热度 0 = 不严重」。主榜为空时也要出。
+    lines += _zero_lead_lines(zero_evs)
 
     # 关注事件：帖子正文命中太原属地，但 LLM 判定事件主体不在本地（如本地媒体
     # 转发全国灾害新闻）——不进负面舆情，单列供知晓。
+    # 关注事件也做同样的同事件合并（2026-12-08）：12-07 三条「山西吕梁货车司机
+    # 遇害」各占一行、热度 121/0/0，读者会以为是三起案子。
+    watch_evs = _merge_same_story(watch_evs)
     watch_evs.sort(key=_ev_heat, reverse=True)
     if watch_evs:
         lines += ["### 关注事件（负面情感 · 事件主体非太原属地）", "",
@@ -2551,6 +2731,19 @@ def build_report(conn, day: str, now: datetime | None = None,
                 "risk_mid": sum(1 for e in warn_evs
                                 if str(e.get("risk") or "").startswith("中")),
                 "items": [_ev_json(_with_tl(e)) for e in warn_evs[:10]],
+                # 0 互动线索（2026-12-08）：不占负面主榜，页面折叠展示，大屏不显示
+                "zero_heat": {
+                    "count": len(zero_evs),
+                    "items": [{
+                        "name": _norm_ev_name(e.get("name")),
+                        "risk": e.get("risk") or "",
+                        "platform": PLATFORM_NAME.get(_pv((e.get("posts") or [{}])[0], "platform"), ""),
+                        "ts": str(_pv((e.get("posts") or [{}])[0], "published_at")
+                                  or e.get("first_ts") or "")[:16],
+                        "url": _pv((e.get("posts") or [{}])[0], "url"),
+                        "post_count": int(e.get("post_count") or 1),
+                    } for e in zero_evs[:20]],
+                },
             },
             "watch": {
                 "count": len(watch_evs),

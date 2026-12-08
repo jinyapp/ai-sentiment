@@ -268,6 +268,13 @@
   /* 单日事件（2026-12-08）：「第1天」看不出是只火了一天、还是刚起头，单独打一个灰标 */
   .badge.od{color:var(--ink-3);border-style:dashed;border-color:var(--line-strong);font-variant-numeric:tabular-nums}
 
+  /* 低互动线索折叠块（2026-12-08）：默认收起，避免 0 互动内容和真事件抢版面 */
+  .zero-box{margin:14px 0 4px;border:1px dashed var(--line-strong);border-radius:var(--radius);
+    background:var(--panel);padding:10px 12px}
+  .zero-box summary{cursor:pointer;font-size:13px;color:var(--ink-2)}
+  .zero-box summary b{color:var(--ink)}
+  .ev-dup{color:var(--ink-3);border-bottom:1px dashed var(--line-strong);margin-left:3px;font-size:11.5px}
+
   /* ---------- 表格 ---------- */
   .tbl-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:var(--radius);background:var(--panel)}
   table{width:100%;border-collapse:collapse;font-size:13px}
@@ -1232,10 +1239,13 @@
                   ' 这一天有帖，之后没有新增：是一次性热点，不是持续发酵">仅 1 天</span>'
                 : "")) +
             (e.source ? '<span class="badge src">' + esc(e.source) + "</span>" : "") +
+            (!e.heat ? '<span class="badge od" title="赞、评、转均为 0：内容已在，但还没人转发讨论">0 互动</span>' : "") +
           "</div>" +
           (showSum ? '<div class="ev-m" style="display:block;color:var(--ink-2)">' + esc(sum) + "</div>" : "") +
           '<div class="ev-m">' +
-            "<span><b>" + (e.post_count||1) + "</b> 帖</span>" +
+            "<span><b>" + ((e.post_count||1) + (e.dup_posts||0)) + "</b> 帖" +
+              (e.dup_posts ? '<span class="ev-dup" title="同一段文字被反复发帖，已按内容合并计数">· 同文 ' +
+                e.dup_posts + "</span>" : "") + "</span>" +
             "<span>" + esc(e.platforms || "-") + "</span>" +
             "<span>综合热度 <b>" + num(e.score) + "</b></span>" +
             "<span>首发 " + fmtTime(e.first_ts) + "</span>" +
@@ -1378,6 +1388,29 @@
       rows + "</tbody></table></div>" +
       '<div class="foot-note">央媒涉晋稿 ' + num(om.central_fetched || 0) + " 条，其中涉太原 " +
       items.length + " 条；「转XX」= 央媒转载市媒稿件（首发不是央媒）。</div>";
+  }
+
+  /* 低互动负面线索（2026-12-08）：0 赞 0 评的负面内容单独一折，不排风险序，
+     也不占「负面事件」计数——已扩散和还没扩散必须分开看 */
+  function zeroBlock(z){
+    if(!z || !z.count) return "";
+    var items = z.items || [];
+    var rows = items.map(function(e){
+      var t = String(e.ts || "").slice(5, 16);
+      return "<tr>" +
+        '<td class="n">' + esc(t) + "</td>" +
+        "<td>" + esc(e.platform || "-") + "</td>" +
+        '<td class="name">' + esc(e.name || "") + "</td>" +
+        "<td>" + (e.risk ? riskBadge(e.risk) : "-") + "</td>" +
+        "<td>" + (e.url ? '<a href="' + esc(e.url) + '" target="_blank" rel="noopener">原帖</a>' : "-") + "</td>" +
+      "</tr>";
+    }).join("");
+    return '<details class="zero-box"><summary>另有 <b>' + z.count +
+      "</b> 条 0 赞 0 评的负面线索（未扩散，单列留痕）</summary>" +
+      '<div class="sec-note" style="margin:8px 0 6px">这些内容涉及负面诉求，但平台互动为 0、尚未传播，' +
+      "所以不计入上面的负面事件。<b>互动为 0 不代表事情不严重</b>，举报投诉类内容往往在扩散前就是这个状态。</div>" +
+      '<div class="tbl-wrap"><table><thead><tr><th>时间</th><th>平台</th><th>线索</th>' +
+      "<th>风险</th><th>源帖</th></tr></thead><tbody>" + rows + "</tbody></table></div></details>";
   }
 
   function watchBlock(wa){
@@ -2272,6 +2305,7 @@
         negItems.map(function(e,i){ return evCard(e, i+1); }).join("") +
         (ng.low_heat_hidden ? '<div class="foot-note">另有 <b>' + ng.low_heat_hidden +
           "</b> 条近零互动的负面单帖未展示。</div>" : "") +
+        zeroBlock(ng.zero_heat) +
         (wa.count ? '<div class="foot-note">另有 <b>' + wa.count +
           "</b> 条负面内容的事件主体经研判不在太原（本地媒体转发全国/外地新闻），不计入本地负面，见下方。</div>" : "") +
         watchBlock(wa);
