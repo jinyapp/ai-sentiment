@@ -1405,8 +1405,8 @@
         "<td>" + (e.url ? '<a href="' + esc(e.url) + '" target="_blank" rel="noopener">原帖</a>' : "-") + "</td>" +
       "</tr>";
     }).join("");
-    return '<details class="zero-box"><summary>另有 <b>' + z.count +
-      "</b> 条 0 赞 0 评的负面线索（未扩散，单列留痕）</summary>" +
+    return '<details class="zero-box"><summary>其中 <b>' + z.count +
+      "</b> 条 0 赞 0 评的负面线索（未扩散，展开看明细）</summary>" +
       '<div class="sec-note" style="margin:8px 0 6px">这些内容涉及负面诉求，但平台互动为 0、尚未传播，' +
       "所以不计入上面的负面事件。<b>互动为 0 不代表事情不严重</b>，举报投诉类内容往往在扩散前就是这个状态。</div>" +
       '<div class="tbl-wrap"><table><thead><tr><th>时间</th><th>平台</th><th>线索</th>' +
@@ -2303,8 +2303,16 @@
           ? '<div class="foot-note" style="color:var(--neg);font-weight:600">' +
             "⚠️ 以下事件取自部分已分析的帖子，覆盖不全，仅供参考，不构成当期结论。</div>" : "") +
         negItems.map(function(e,i){ return evCard(e, i+1); }).join("") +
-        (ng.low_heat_hidden ? '<div class="foot-note">另有 <b>' + ng.low_heat_hidden +
-          "</b> 条近零互动的负面单帖未展示。</div>" : "") +
+        (function(){
+          var ht2 = ng.hidden_total;
+          var zc = (ng.zero_heat && ng.zero_heat.count) || 0;
+          if(!ht2) return "";
+          var parts = [];
+          if(zc) parts.push(zc + " 条 0 赞 0 评（下方可展开）");
+          if(ng.low_heat_hidden) parts.push(ng.low_heat_hidden + " 条热度低于 30");
+          return '<div class="foot-note">另有 <b>' + ht2 + "</b> 条负面单帖未进主榜：" +
+            parts.join("、") + "。不表示没有负面，只表示还没到可研判的量级。</div>";
+        })() +
         zeroBlock(ng.zero_heat) +
         (wa.count ? '<div class="foot-note">另有 <b>' + wa.count +
           "</b> 条负面内容的事件主体经研判不在太原（本地媒体转发全国/外地新闻），不计入本地负面，见下方。</div>" : "") +

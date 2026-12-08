@@ -859,8 +859,7 @@ def _norm_ev_name(name) -> str:
 # 太泛，命中它会把全城所有讨薪都并成一条。
 _ENT_RE = re.compile(
     r"[\u4e00-\u9fa5A-Za-z0-9]{2,14}?"
-    r"(?:公司|集团|事务所|工程队|项目部|合作社|小学|中学|大学|学院|医院|卫生院|"
-    r"小区|楼盘|工地|市场|车站|机场)")
+    r"(?:公司|集团|事务所|工程队|项目部|合作社)")
 
 
 def _pv(p, key, default=""):
@@ -883,6 +882,12 @@ def _ent_set(text) -> set[str]:
         if len(t) >= 5:
             out.add(t)
     return out
+
+
+def _bigrams(text) -> set[str]:
+    """字符二元组（去标点），用于判两段文字是不是在讲同一件事。"""
+    s = re.sub(r"[^\u4e00-\u9fa5A-Za-z0-9]", "", str(text or ""))
+    return {s[i:i + 2] for i in range(len(s) - 1)}
 
 
 def _merge_same_story(evs: list[dict]) -> list[dict]:
@@ -914,7 +919,7 @@ def _merge_same_story(evs: list[dict]) -> list[dict]:
         if ra != rb:
             parent[rb] = ra
 
-    ents, names, heads = [], [], []
+    ents, names, heads, grams = [], [], [], []
     for e in evs:
         posts = e.get("posts") or []
         blob = " ".join([str(e.get("name") or ""), str(e.get("summary") or "")]
@@ -923,8 +928,19 @@ def _merge_same_story(evs: list[dict]) -> list[dict]:
         names.append(re.sub(r"\s+", "", str(e.get("name") or "")))
         heads.append(re.sub(r"\s+", "", " ".join(str(_pv(p, "content"))[:60]
                                                  for p in posts[:1])))
+        grams.append(_bigrams(str(e.get("name") or "") + str(e.get("summary") or "")))
+    # 规模护栏（2026-12-08）：两边都是大事件（>30 帖）时不并。12-07 实测
+    # 「暴雪预警(19 帖)」与「初雪清雪(361 帖)」首帖相同，被误并成一条，
+    # 结果热榜第一的负面事件从负面榜上整条消失。
+    def _small_ok(a, b):
+        ca, cb = int(a.get("post_count") or 1), int(b.get("post_count") or 1)
+        return ca == 1 or cb == 1 or (ca <= 30 and cb <= 30)
+
     for i in range(n):
         for j in range(i + 1, n):
+            _ok = _small_ok(evs[i], evs[j])
+            if not _ok:
+                continue
             if ents[i] & ents[j]:
                 union(i, j)
                 continue
@@ -935,6 +951,11 @@ def _merge_same_story(evs: list[dict]) -> list[dict]:
                     union(i, j)
                     continue
             if heads[i][:40] and heads[i][:40] == heads[j][:40]:
+                union(i, j)
+                continue
+            # 摘要几乎一样（两家各写一遍同一件事）：字符二元组 Jaccard ≥ 0.30
+            inter = len(grams[i] & grams[j])
+            if inter and inter / max(len(grams[i] | grams[j]), 1) >= 0.30:
                 union(i, j)
     groups: dict[int, list[int]] = {}
     for i in range(n):
@@ -955,6 +976,7 @@ def _merge_same_story(evs: list[dict]) -> list[dict]:
                 seen.add(k)
                 posts.append(p)
         base["posts"] = posts
+        base["sentiment"] = _worse_sent(*[evs[i].get("sentiment") for i in idxs])
         base["post_count"] = max(1, len(posts))
         base["heat"] = sum(int(evs[i].get("heat") or 0) for i in idxs)
         _plats: list[str] = []
@@ -1000,8 +1022,8 @@ def _zero_lead_lines(zero_evs: list[dict]) -> list[str]:
     if not zero_evs:
         return []
     out = ["### 低互动负面线索（0 赞 0 评 · 仅留痕，不作风险排序）", "",
-           f"共 **{len(zero_evs)}** 条：内容涉及负面诉求，但平台互动为 0，"
-           "尚未形成传播，故不占上面的主榜。**互动为 0 不代表事情不严重**——"
+           f"下面 {len(zero_evs)} 条就是上文「未进主榜」里的 0 互动那部分：内容涉及负面诉求，"
+           "但平台互动为 0，尚未形成传播，故不占主榜。**互动为 0 不代表事情不严重**——"
            "举报、投诉类内容往往在扩散前就是这个状态；此处单列是为了让"
            "「已扩散」和「还没扩散」分开看。", "",
            "| 时间 | 平台 | 线索 | 风险 | 链接 |", "|---|---|---|---|---|"]
@@ -1140,7 +1162,10 @@ def _build_drill(conn, day: str, wc: dict | None, geo: dict | None, in_scope: li
             """SELECT p.id, p.content, p.platform, p.url, p.published_at,
                       p.liked_count, p.comment_count, p.share_count, a.sentiment
                  FROM posts p LEFT JOIN analyses a ON a.post_id = p.id
-                WHERE p.published_at >= ? AND p.content IS NOT NULL AND p.content != ''""",
+                WHERE p.published_at >= ? AND p.content IS NOT NULL AND p.content != ''
+                  -- 入库层去重（2026-12-08）：同作者 24h 内同文重复发的，标记 is_repost=1，
+                  -- 只留档不参与归组/榜单，否则 8 条一模一样会被读成 8 个来源
+                  AND COALESCE(p.is_repost, 0) = 0""",
             (ws,)):
         if is_shudi_text(r["content"]):
             local.append(dict(r))
@@ -1505,6 +1530,41 @@ def _topic_event(kw: str, posts: list, sig: dict, analyzed: dict) -> dict:
     }
 
 
+_SENT_RANK = (("负面", 5), ("争议", 4), ("中性偏负面", 3), ("中性", 2), ("正面", 1))
+
+
+def _worse_sent(*vals) -> str:
+    """合并同一事件的多行时取「最负面」的那一档（2026-12-08）。
+
+    12-07 实测：初雪主事件（正面）+ 同 eid 的「降雪致交通受阻」（中性偏负面）
+    并成一条后，整体被标成正面，负面榜上整条交通受阻消失。合并只应合并事实，
+    不应把风险洗白，故取最负面档。
+    """
+    best, best_r = "", -1
+    for v in vals:
+        t = str(v or "")
+        for k, r in _SENT_RANK:
+            if k in t and r > best_r:
+                best, best_r = t, r
+                break
+    return best
+
+
+def _same_story_name(a, b) -> bool:
+    """两个事件名是否指向同一件事：互相包含，或共有一段 ≥6 字连续片段。"""
+    x = re.sub(r"[\s\W]+", "", str(a or ""))
+    y = re.sub(r"[\s\W]+", "", str(b or ""))
+    if not x or not y:
+        return False
+    if x in y or y in x:
+        return True
+    short, long_ = (x, y) if len(x) <= len(y) else (y, x)
+    for k in range(len(short) - 5):
+        if short[k:k + 6] in long_:
+            return True
+    return False
+
+
 def _merge_same_eid(evs: list[dict]) -> list[dict]:
     """按台账 eid 合并同一真实事件的行（2026-11-10）。
 
@@ -1522,7 +1582,14 @@ def _merge_same_eid(evs: list[dict]) -> list[dict]:
         if p is None:
             prim[eid] = e
             continue
+        # 同名护栏（2026-12-08）：eid 是「事件实体」维度的粗归属，不同故事会被
+        # 挂到同一条台账事件上（12-07 初雪事件 560 上一度挂着物业收费、公园打人、
+        # 新店启幕等 8 条不相干事件，按 eid 合并把 208 帖的初雪撑成 361 帖，
+        # 还顺手吞掉了 19 帖的暴雪预警）。名字接不上就不合，各算各的事件。
+        if not _same_story_name(p.get("name"), e.get("name")):
+            continue
         big, small = (p, e) if p.get("post_count", 0) >= e.get("post_count", 0) else (e, p)
+        big["sentiment"] = _worse_sent(big.get("sentiment"), small.get("sentiment"))
         _absorb(big, small.get("posts", []))
         prim[eid] = big
         drop.add(id(small))
@@ -2358,10 +2425,18 @@ def build_report(conn, day: str, now: datetime | None = None,
         for i, e in enumerate(_extra_cm[:3], 6):
             e["_cms"] = _event_comments(conn, e)
             lines += _event_block(i, e, e["_cms"])
-        if neg_low_n:
-            lines.append(f"> 另有 {neg_low_n} 条负面单帖互动热度低于 {WARN_MIN_HEAT}"
-                         f"（单条视频/帖、未成事件）未单列——不表示没有负面，"
-                         f"只表示没到可研判的量级。")
+        # 未进主榜的单帖统一报一个总数再拆开说（2026-12-08）：原来「另有 17 条未展示」
+        # 紧跟着「另有 2 条 0 赞 0 评」，两个「另有」互相矛盾——2 条也是没进主榜的，
+        # 读者会算成 19 还是 17？
+        _hidden = neg_low_n + len(zero_evs)
+        if _hidden:
+            _parts = []
+            if zero_evs:
+                _parts.append(f"{len(zero_evs)} 条 0 赞 0 评（明细见下）")
+            if neg_low_n:
+                _parts.append(f"{neg_low_n} 条互动热度低于 {WARN_MIN_HEAT}（未成事件）")
+            lines.append(f"> 另有 {_hidden} 条负面单帖未进主榜：{'、'.join(_parts)}。"
+                         "这不表示没有负面，只表示还没到可研判的量级。")
             lines.append("")
         # 低互动线索（2026-12-08）：0 赞 0 评的负面内容不进主榜。严重性看内容，
         # 传播看互动，两件事不能混成「热度 0 = 不严重」。主榜为空时也要出。
@@ -2724,6 +2799,9 @@ def build_report(conn, day: str, now: datetime | None = None,
                 "topic": n_topic,
                 "single": len(warn_evs) - n_multi - n_topic,
                 "low_heat_hidden": neg_low_n,
+                # 未进主榜的单帖总数 = 低热 + 0 互动（2026-12-08：页面只报一个总数再拆开，
+                # 原来「另有 17 条」和下面「2 条 0 赞 0 评」并存，读者会重复计算）
+                "hidden_total": neg_low_n + len(zero_evs),
                 # 风险分级计数（2026-10-28 大屏预警带）：对全部 warn_evs 计数，
                 # 不受 items[:10] 截断影响——预警带写「高风险 X 起」必须数全量。
                 "risk_high": sum(1 for e in warn_evs

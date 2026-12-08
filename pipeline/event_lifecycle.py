@@ -175,6 +175,62 @@ def _match_by_posts(conn: sqlite3.Connection, post_ids: list[str],
     return None
 
 
+# 机构实体（2026-12-08）：判「两条事件是不是同一件事」。只收有专名的单位，
+# 整词 ≥5 字——「公司」两字太泛，命中它会把全城讨薪并成一条。
+_ENT_RE = re.compile(
+    r"[\u4e00-\u9fa5A-Za-z0-9]{2,14}?"
+    r"(?:公司|集团|事务所|工程队|项目部|合作社)")
+
+
+def story_ents(*texts) -> set[str]:
+    """从若干文本里抽机构实体（整词 ≥5 字）。"""
+    out: set[str] = set()
+    for t in texts:
+        for m in _ENT_RE.finditer(str(t or "")):
+            s = m.group(0)
+            if len(s) >= 5:
+                out.add(s)
+    return out
+
+
+def _match_by_entity(ev: dict, cands: list[dict], day: str | None = None,
+                     gap_days: int = 3) -> int | None:
+    """同机构实体 → 同一件事（2026-12-08）。
+
+    12-07 的教训：「小店区农民工讨薪」（5 帖）与「农民工实名讨薪」（2 帖）名称
+    相似度不够，被建成了两条事件，台账里各算各的生命周期，跨期统计双计。两条
+    都提到「北京升运建筑公司」，按实体就能接住。加 3 天时间窗，避免半年前同一家
+    公司的另一起纠纷被并进来。
+    """
+    ents = story_ents(ev.get("name"), ev.get("summary"))
+    if not ents:
+        return None
+    best, best_n = None, 0
+    for c in cands:
+        if day:
+            try:
+                gap = (date.fromisoformat(day[:10])
+                       - date.fromisoformat(str(c.get("last_day"))[:10])).days
+            except (ValueError, TypeError):
+                gap = 0
+            if gap > gap_days:
+                continue
+        ce = story_ents(c.get("name"), c.get("name_latest"), c.get("summary"),
+                        c.get("keywords"))
+        n = len(ents & ce)
+        if n:
+            # 实体只是必要条件（2026-12-08 补）：12-07 重跑时 560「太原初雪清雪
+            # 除冰」把暴雪预警、物业收费、公园打人等 9 条不相干事件按「同实体」
+            # 全吸进来，帖数从 208 虚增到 597。加名字二元组下限，把「同一个城市 +
+            # 同一个高频词」挡在外面，只认标题真在讲同一件事的。
+            _ja = _bigram_jac(str(ev.get("name") or ""), str(c.get("name") or ""))
+            if _ja < 0.12:
+                n = 0
+        if n > best_n:
+            best, best_n = int(c["id"]), n
+    return best
+
+
 def _bigram_jac(na: str, nb: str) -> float:
     ba, bb = _bigrams(na), _bigrams(nb)
     return len(ba & bb) / max(len(ba | bb), 1)
@@ -633,6 +689,14 @@ def attach_day(conn: sqlite3.Connection, day: str, events: list[dict],
     for i, ev in enumerate(events):
         eid = _match_by_posts(conn, [str(p) for p in ev.get("post_ids", [])], cand_ids)
         if eid:
+            assigned[i] = eid
+    # 同机构实体（2026-12-08）：名称不像、帖子不重叠，但写着同一家公司/学校/
+    # 小区，基本就是同一件事，先于名称相似度判定
+    for i, ev in enumerate(events):
+        if i in assigned:
+            continue
+        eid = _match_by_entity(ev, cands, day)
+        if eid and eid not in assigned.values():
             assigned[i] = eid
     # 名称相似（跳过已匹配的和已占用的候选）
     for i, ev in enumerate(events):

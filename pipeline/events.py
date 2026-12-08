@@ -74,15 +74,18 @@ def load_posts(days: int, limit: int, window_start: str | None = None,
     """
     conn = sqlite3.connect(DB_PATH)
     if window_start and window_end:
-        where = "WHERE p.published_at >= ? AND p.published_at < ?"
+        where = ("WHERE p.published_at >= ? AND p.published_at < ?"
+                 " AND COALESCE(p.is_repost, 0) = 0")   # 同文刷屏不入组（2026-12-08）
         params = (window_start, window_end, limit)
     elif window_start:
-        where, params = "WHERE p.published_at >= ?", (window_start, limit)
+        where, params = ("WHERE p.published_at >= ? AND COALESCE(p.is_repost, 0) = 0",
+                         (window_start, limit))
     else:
         # 本地时间口径：SQLite datetime('now') 是 UTC，与库内本地时间字符串比较偏 8h
         # （2026-08-28 修，见运维笔记 #27「窗口统计一律用 localtime」）
         cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
-        where, params = "WHERE p.published_at > ?", (cutoff, limit)
+        where, params = ("WHERE p.published_at > ? AND COALESCE(p.is_repost, 0) = 0",
+                         (cutoff, limit))
     rows = conn.execute(
         f"""
         SELECT p.id, p.platform, p.keyword, p.content, p.comment_count,
