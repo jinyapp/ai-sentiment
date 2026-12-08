@@ -65,3 +65,10 @@ try {
 # 收尾对账：风控类失败标 failed_risk（不再重试），供 health 与日报「采集完整度」用
 & $py $ctl --job $jobName --finish --rc $code --log $logFile 2>&1 |
     Out-File -Append -FilePath $logFile -Encoding utf8
+
+# 临时目录每天清一次（2026-12-08）：各脚本把 TEMP 钉在 .tmp，进程被强杀后留下垃圾，
+# Python 侧不回收，实测一天能堆到 900 MB。只删 6 小时前的文件，不碰正在跑的批次。
+try {
+    & (Join-Path $root "scripts\clean_tmp.ps1") -Hours 6 2>&1 |
+        Out-File -Append -FilePath $logFile -Encoding utf8
+} catch { }

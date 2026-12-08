@@ -486,7 +486,10 @@ def _final_report_state() -> dict:
         conn.close()
     newest_file, newest_mtime = None, None
     try:
-        files = sorted((ROOT / "reports").glob("*-舆情日报.md"), key=lambda p: p.stat().st_mtime)
+        # 按文件名里的日期排序，不按 mtime：补跑历史日会刷新旧文件的时间戳，
+        # 用 mtime 取最新会把「12-04 补出来的日报」当成「今天的日报很新鲜」，
+        # 真正的 12-08 断档反而被掩盖（2026-12-08 实测踩到）。
+        files = sorted((ROOT / "reports").glob("*-舆情日报.md"), key=lambda p: p.name)
         if files:
             newest_file = files[-1].name
             newest_mtime = files[-1].stat().st_mtime
@@ -505,10 +508,23 @@ def _final_report_state() -> dict:
     age_log = _age(last)
     age_file = (round((datetime.now().timestamp() - newest_mtime) / 3600, 1)
                 if newest_mtime else None)
-    ages = [a for a in (age_log, age_file) if a is not None]
+    # 判定口径（2026-12-08 改）：按「文件名日期 + 次日 07:30 应产出」算逾期时长。
+    # 用 min(日志年龄, 文件 mtime) 会把两种情况读成健康：
+    #   ① 补跑历史日 → 旧文件 mtime 变新、run_log 也变新，12-08 实测「12-04 日报」
+    #      被当成「今天刚出」，真正的 12-08 断档被掩盖；
+    #   ② 07:00 那条任务挂了 → 文件 mtime 停在昨天 07:03，要到 24h 才逼近 26h 阈值。
+    age_due = None
+    if newest_file:
+        try:
+            _due = datetime.strptime(newest_file[:10], "%Y-%m-%d") + timedelta(days=1)
+            _due = _due.replace(hour=7, minute=30)
+            age_due = round(max(0.0, (datetime.now() - _due).total_seconds() / 3600), 1)
+        except ValueError:
+            age_due = None
+    age_used = age_due if age_due is not None else age_log
     return {"last_run": last, "detail": detail, "file": newest_file,
-            "age_h": min(ages) if ages else None,
-            "age_log_h": age_log, "age_file_h": age_file}
+            "age_h": age_used,
+            "age_log_h": age_log, "age_file_h": age_file, "age_due_h": age_due}
 
 
 def _fresh_posts_state() -> dict:

@@ -24,9 +24,11 @@
 | 出口自动切换 | ✅ 批次内 | 批次切手机热点、结束归还；`egress-guard` 每 5 分钟兜底 |
 | 任务唤醒 | ✅ 已开 | 5 个关键任务 `WakeToRun=True`；跑批期间 `SetThreadExecutionState` 阻止待机（`scripts\power_keepawake.ps1`） |
 | 采集平台 | ✅ 微博 / 抖音 / 头条 / 小红书（`disabled: []`） | 小红书 12-04 掉到 10 条，登录态不稳，见待办 |
-| 官媒直采 `site_collect.py` | ✅ 每日 08:00（`ai-sentiment-site`） | 7 家站点已注册：太原新闻网、太原广电网、央广网·山西、新华网·山西、人民网·山西、中新网·山西、山西新闻网；`platform='site'`、`source_class='官媒'`；12-03 起才真正出数 |
+| 官媒直采 `site_collect.py` | ✅ 每日 08:00（`ai-sentiment-site`） | 7 家站点已注册：太原新闻网、太原广电网、央广网·山西、新华网·山西、人民网·山西、中新网·山西、山西新闻网；`platform='site'`、`source_class='官媒'`；12-03 起才真正出数；12-08 起带并发锁 `logs\.site.lock` |
+| 开机自检补偿 `startup_catchup.ps1` | ✅ 开机登录后 120s（启动项） | 12-08 加。逐日探测「有帖没归组 / 没出报」，缺就补 events + 日报 + 网页数据（不发邮件）。**关机导致的断档靠这个兜，不靠 WakeToRun** |
+| 临时目录清理 `clean_tmp.ps1` | ✅ 全量批收尾 + 每次开机 | 12-08 加。只删 .tmp 里 6 小时前的文件，`jieba.cache` 保留 |
 
-**数据基线（2026-12-07）**：`posts` 110,888 · `comments` 80,749 · `analyses` 63,257 · `events` 523（active+cooling 118）· `warnings` 5,344 · `hot_topics` 34,359 · `sources` 11 条。`source_class`：自媒体 109,702 / 官媒 1,124 / 未标 62。
+**数据基线（2026-12-08 09:30）**：`posts` 113,072 · `comments` 82,162 · `analyses` 65,226 · `events` 569（active+cooling 146）· `warnings` 5,648 · `hot_topics` 35,272 · `sources` 11 条。`source_class`：自媒体 109,702 / 官媒 1,124 / 未标 62（官媒数待 12-10 满一周后复核）。
 
 ---
 
@@ -41,6 +43,33 @@
 **出口相关**（`scripts/egress_lib.ps1`、`net_egress.ps1`）两处坑已修：`Get-CurlPath` 兜底 System32 的 curl；`bind/office` 改读 `.egress_lease.json`（原来读 `.egress_state.json` 会抛 `pin cannot be found`）。非管理员会话改路由会报「拒绝访问」属正常——写租约后由 guard 接管，`Enter-CrawlerEgress` 会等最多 150 秒再判定，不再误发告警。
 
 **手机出口实测是「中国联通」**（218.26.81.17），不是移动。判断是否已切换到手机只能看路由模式，不能看 ISP 字符串。
+
+---
+
+## 一之三、2026-12-08 断档复盘与修补（本次会话）
+
+**事实**：12-04 22:11 关机 → 12-07 08:41 开机，中间 58 小时机器不通电。不是睡眠，是关机。
+后果：12-05 只入库 57 帖（社交平台基本没采）、12-06 有 783 帖但**没有归组、没有日报**、
+12-04 的终版日报也没生成（07:00 那条任务撞上关机）。`WakeToRun` 对关机完全无效——
+机器没电，定时器无从触发，5 个任务的 `WakeToRun=True` 白设。
+
+**已修**：
+
+| 改动 | 内容 |
+|---|---|
+| `pipeline/gap_check.py`（新） | 逐日输出 帖数 / 事件台账行数 / 日报是否存在 / 该补什么（events·report·both·none）。`--json` 给脚本用 |
+| `scripts/startup_catchup.ps1`（新） | 开机后按 gap_check 结果补 events + 日报（`-NoPush` 不发信）+ 网页数据；有爬取锁（<90 分钟心跳）就跳过；一次最多补 2 天 |
+| 启动项 `ai-sentiment-catchup.vbs` | 放 `shell:startup`，登录后 120 秒拉起。**计划任务注册在这个会话里报「拒绝访问」（UAC 开着、非提权），所以走启动项目录** |
+| `scripts/clean_tmp.ps1`（新） | 清 .tmp 里 6 小时前的文件；已挂到全量批收尾与每次开机 |
+| `pipeline/site_collect.py` | 加并发锁 `logs\.site.lock`（12-07 10:00、12-08 08:00 各出现两个实例同时抓，请求量翻倍、日志交错） |
+| `pipeline/events.py` | 单帖高热补位加属地闸：`is_local=0` 的帖不再进台账（补跑 12-06 时把「秦皇岛地震」「纽约厨师被打」这类外地高热稿塞进了太原台账） |
+| `pipeline/export_web.py` | 日志行 `['hotboard']['total']` 改 `.get()`——没有热搜段的日子会抛 KeyError，数据已写入却算「失败」，补历史日全是假失败 |
+
+**补出来的数据**：12-06、12-05 日报已生成，12-04 在补；12-06 台账从 5 行补到 11 行事件日。
+12-05 只有 57 帖，属于**数据本身缺**（不是流水线问题），补不出来，见 `docs/断档补采可行性-2026-12-07.md`。
+
+**留下的教训**：判断「断档」不要看任务有没有配 `WakeToRun`，要看 `Get-WinEvent System 6005/6006/1074`
+的开关机时间，以及 `gap_check.py` 的逐日结果。关机只能靠开机自检补，不能靠唤醒。
 
 ---
 
@@ -100,7 +129,10 @@ wsl.exe -d Ubuntu-22.04 -u root -- systemctl start vllm
 
 ---
 
-## 三之二、待优化清单（2026-12-07 实测口径，按影响排序）
+## 三之二、待优化清单（2026-12-08 复核，按影响排序）
+
+> 12-08 复核结论：①② 已证伪，封口不再投入；⑥（小红书）仍未解决且**已连续两晚失效**；
+> ⑦（抖音详情）与 ⑨（快代理）原样开放。新增问题见「三之三」。
 
 1. **「正文缺失」是错口径，已证伪（2026-12-07）**：原判据是「正文 <40 字」，把打卡类真短帖（「晚安💤快来太原！」12 字）和被截断的帖混在一起。按截断标记（省略号/展开/全文）重算，近 14 天属地短帖里真截断的只有 dy 4 条、wb 11 条，占短帖 1.5%/1.6%。结论是**不做详情回补**：dy 的 detail 元数据要 x-secsdk 签名、httpx 一律拿不到（`crawl_full.py` 早有注释），wb 就算回补也只有 11 条收益，还要新开一条 content 更新通道（`insert_post` 是 INSERT OR IGNORE，正文永不更新）。判据已固化成 `scripts/content_health.py`。
 2. **「分析覆盖率 75%」也是错口径，已证伪（2026-12-07）**：分母把非属地帖算进去了，而非属地帖按设计不送分析。分开看：属地帖 5753/5758＝**99.9%**、非属地 3141/6474＝48.5%、全部帖 72.7%。属地口径没有缺口，`analyze_failures` 也没堆积（表早已改结构，`reason` 列不存在）。
@@ -111,6 +143,26 @@ wsl.exe -d Ubuntu-22.04 -u root -- systemctl start vllm
 7. **抖音详情通道**：即使出口正常，仍是最脆弱的一环，评论浅。另：dy 的 detail 元数据要 x-secsdk 签名，httpx 侧拿不到（互动数靠 `dy_stats_refresh.py` 走 CDP 截包）。
 8. **网页端 `single` 未展示**：`brief()` 已带 `single` 字段（10 条事件），页面还没用，单日事件在页面上看不出「只有一天」。
 9. **快代理未续**：`config/proxy.yaml` 仍 `enabled: false`，长期依赖手机热点，流量成本与稳定性无人监控。
+
+## 三之三、2026-12-08 新发现（还没做的）
+
+1. **小红书连续两晚失效**：12-07 12:00 冷却到 12-08 19:19，12-08 01:08 保活再判死，冷却到 12-09 01:08。
+   产出：12-03 174 条 → 12-04 6 条 → 12-05/06 0 条 → 12-07 38 条。`d37af30` 只是修探测误报，
+   病根是 `web_session` 过期，必须扫码或重填 `config/xhs_cookies.txt`，没有自动化余地。
+2. **微博评论通道在掉片**：12-08 01:43 `wb/detail` 因 `blocked`(soft) 熔断弃 4 片，已 **2 连击**；
+   `dy/detail` 12-07 21:13 `timeout` 弃 2 片。评论抽样覆盖 68.2%（32301/47389）。wb 离
+   `breaker.trip_after_chunks` 只差一次，值得把 detail 的并发/节奏再降一档。
+3. **头条关键词搜索恒为 0**：12-07 18:00 增量里 tt = 「搜索 0 + 热榜 98 + 本地 feed 6」，
+   T2/T4 也是搜索 0。tt 现在实质只是热榜搬运，44 个词在头条上白占 45 次请求和几百 MB 流量。
+4. **官媒夜间只出转载**：12-08 00:00/02:00/04:00/06:00 四轮全是「属地 0、新增 0」，
+   等于每 2 小时抓 2563 条/7 家只为等早高峰。可按站点把窗口调成早 8 点集中一轮 + 白天 3 轮。
+5. **快代理仍 `enabled: false`**：靠手机热点，实测每天 200~860 MB（12-04 峰值 862 MB，近一周约 3.2 GB），
+   没有流量上限或超额告警。
+6. **单日事件网页上看不出来**：`brief()` 的 `single` 已进 `reports.js`，`index.html` 只把
+   `src==="单帖"` 映射成 `.ev.single` 样式，没有「仅一天」标识。
+7. **官媒采集的重复执行只堵了一半**：锁能挡住并发，但没查清 12-07 10:00 / 12-08 08:00
+   那两个实例到底从哪拉起的（只有一个 `ai-sentiment-site` 任务，`MultipleInstances=IgnoreNew`）。
+   下次再出现，先看 `Task Scheduler` 操作日志与 `run_hidden.vbs` 的调用方。
 
 ---
 
@@ -175,3 +227,21 @@ wsl.exe -d Ubuntu-22.04 -u root -- systemctl start vllm
 - `crawl_full.py --start/--end` 是后置时间过滤，两天前的日子基本补不到（实测微博 18.7 万条出窗丢弃、只中 1 条）。补采前先看日志里的「出窗丢弃 : 新增」比值。
 - 官媒能补（列表页有归档）：`site_collect.py --hours 60`。
 - 补采脚本 `scripts\backfill_days.ps1`，用完记得确认 `logs\.egress_lease.json` 的 `holders` 已空。
+
+**断档自愈（2026-12-08）**
+- 关机（不是睡眠）导致断档时，`WakeToRun` 完全无效，只能靠开机后的自检：`scripts\startup_catchup.ps1`
+  由启动项 `ai-sentiment-catchup.vbs` 拉起，等 120 秒后按 `gap_check.py` 补 events / 日报 / 网页数据。
+- 先看缺口再决定补什么：`.venv\Scripts\python.exe pipeline\gap_check.py --days 7`。
+  判据是「当日帖数 ≥ 80 却 0 条事件 = 归组没跑」；低于 80 帖的日子按真没事件处理。
+- 只想补台账不补报告：`events.py --window-start "<日> 00:00:00" --window-end "<次日> 00:00:00"`。
+  只补网页数据/报告：`export_web.py --date <日> --force --write-md`（这份是「快报」窗口，
+  和 `run_final_report.ps1 -Date <日> -NoPush` 出来的「日报」是两份文件，都要才算齐）。
+- 计划任务注册需要提权，非提权会话会「拒绝访问」；启动项目录是等价替代。
+
+**清理与删除**
+- **别用 Python 删文件**：在 agent 会话里跑 `.venv\Scripts\python.exe` 时，`os.remove/unlink`
+  不抛错但文件仍在（本机文件系统/工具链行为，`os.path.exists` 也仍为 True）；
+  PowerShell 的 `Remove-Item` 正常。清理、删锁、删临时文件一律走 PowerShell。
+  所以 `site_collect.py` 的锁释放改成写 `released=1` 标记，而不是删 `logs\.site.lock`。
+- `.tmp` 是各跑批脚本钉住的 TEMP 目录，进程被强杀就留垃圾；`scripts\clean_tmp.ps1` 已挂到
+  全量批收尾与每次开机，健康检查阈值是 5000 个 / 800 MB。
