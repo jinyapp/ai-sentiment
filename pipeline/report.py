@@ -831,9 +831,28 @@ def _load_cm_analysis(conn, day: str) -> None:
         }
 
 
+def _ev_spans(e: dict) -> int:
+    """事件跨了几个自然日（2026-12-08）。
+
+    「只有一天」是用户读报告最常问的问题：原页面只有「第N天」，单日事件
+    同样显示第1天，和「今天刚起、后面还会涨」分不开。这里按 first_day 与
+    last_active 的日期差 +1 算跨度，缺字段或倒挂则退回 day_index。
+    """
+    fd = str(e.get("first_day") or "")[:10]
+    la = str(e.get("last_active") or "")[:10]
+    try:
+        if fd and la:
+            d = (date.fromisoformat(la) - date.fromisoformat(fd)).days + 1
+            return max(1, d)
+    except ValueError:
+        pass
+    return max(1, int(e.get("day_index") or 1))
+
+
 def _ev_json(e: dict) -> dict:
     """事件对象 → 页面用的精简 JSON（去重、截断，避免把整库正文塞进前端）。"""
     h = e.get("hot")
+    _span = _ev_spans(e) if e.get("eid") else 0
     return {
         "name": e.get("name", ""),
         "source": e.get("source", ""),
@@ -861,6 +880,10 @@ def _ev_json(e: dict) -> dict:
         "first_day": e.get("first_day") or "",
         "day_index": int(e.get("day_index") or 1),
         "cum_posts": int(e.get("cum_posts") or e.get("post_count") or 1),
+        # 生命周期跨度（2026-12-08）：days_span=1 即「仅 1 天」事件，页面打标区分
+        "days_span": _span,
+        "single_day": bool(_span == 1),
+        "last_active": str(e.get("last_active") or "")[:10],
         # 增速（P0 2026-10-28）：今日新增帖（台账口径）+ 昨日新增帖（None = 台账无昨日记录，
         # 页面不显示对比，绝不当成 0 帖硬算「+100%」）
         "new_posts": int(e.get("new_posts") or 0) if e.get("eid") else None,

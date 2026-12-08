@@ -80,6 +80,25 @@ def _cfg() -> dict:
         return {}
 
 
+def hot_only() -> set[str]:
+    """只取热榜的平台（config/platforms.yaml 的 hot_only，2026-12-08）。
+
+    头条的关键词搜索自 12-03 起恒为 0 产出（12-07 18:00 实测「搜索 0 + 热榜 98 +
+    本地 feed 6」，T2/T4 同样 0），但它仍每批打 44 次请求、烧几百 MB 流量。
+    列在这里的平台跳过「关键词搜索」通道，只保留热榜与太原本地 feed
+    （后者是每日属地投稿的唯一来源，只有 1 个请求，保留）。
+    """
+    cfg = _cfg()
+    raw = cfg.get("hot_only") or []
+    if isinstance(raw, str):
+        raw = [raw]
+    return {str(p).strip().lower() for p in raw if str(p).strip()}
+
+
+def is_hot_only(platform: str) -> bool:
+    return (platform or "").strip().lower() in hot_only()
+
+
 def notes_per_keyword(platform: str) -> int | None:
     """每关键词抓取条数（config/platforms.yaml 的 notes_per_keyword，可只配某些平台）。
 

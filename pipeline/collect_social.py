@@ -219,6 +219,9 @@ MC_RUN_TIMEOUT = 6 * 3600
 # 走 risk_control.PROFILES["detail"]（18s/帖、12 帖/片、片间 180s）。
 # 只在 crawl_by_ids 内生效，不污染同进程的搜索批。
 DETAIL_PROFILE = "detail"
+# 平台级覆盖（2026-12-08）：微博评论端点比抖音更敏感，单独再降一档
+# （8 帖/片、28s/帖、片间 300s）。没列出的平台仍走 DETAIL_PROFILE。
+DETAIL_PROFILE_BY_PLATFORM = {"wb": "detail_wb"}
 
 # --platform 短名 -> jsonl 目录名（MediaCrawler AsyncFileWriter 的 platform 字符串；
 # tt=今日头条走自带 pipeline/toutiao.py 无登录搜索，目录名与短名一致）
@@ -428,10 +431,15 @@ def _crawl_toutiao(keywords, stats_out: dict | None = None) -> int:
     """tt（今日头条）三通道：无登录网页搜索 + TrendRadar 热榜适配 + 太原本地 feed（#54）。
     无登录、无评论端点 → 不参与 MediaCrawler 熔断；三通道各自 try/except 互不阻断。"""
     from toutiao import crawl_toutiao, crawl_trendradar_toutiao
+    import platform_switch as ps
     kws = _kw_list(keywords)
     t0 = time.time()
     n_search = 0
-    if kws:
+    if ps.is_hot_only("tt"):
+        # 2026-12-08：tt 关键词搜索实测恒 0 产出，改「只取热榜」（config/platforms.yaml
+        # hot_only）。仍保留热榜与太原本地 feed —— 后者是每日属地投稿的唯一入口。
+        print("[crawl] 平台=tt: 配置为只取热榜（hot_only），跳过关键词搜索")
+    elif kws:
         print(f"[crawl] 平台=tt: 搜索采集开始（头条无登录搜索，{len(kws)} 词）")
         try:
             n_search = crawl_toutiao(kws)
@@ -696,11 +704,12 @@ def crawl_by_ids(platform: str, id_or_urls: list[str],
         return 0
     if in_risk_cooldown(platform):
         return 4   # 冷却中：跳过 detail 直采（热帖评论刷新）
-    brk_cfg = rc_ctl.section("breaker", DETAIL_PROFILE)
+    prof = DETAIL_PROFILE_BY_PLATFORM.get(platform, DETAIL_PROFILE)
+    brk_cfg = rc_ctl.section("breaker", prof)
     chunks = rc_ctl.chunk_items(ids, int(brk_cfg.get("detail_chunk_size", 20)))
     # 片间停顿（2026-11-09）：detail 是逐帖请求评论，连续几十个请求贴合平台风控窗口。
     # 放在循环开头、冷却/预算判定之前 —— 睡醒后再判，看到的才是最新状态。
-    gap_sec = float(rc_ctl.section("breaker", DETAIL_PROFILE).get("detail_gap_sec", 0) or 0)
+    gap_sec = float(rc_ctl.section("breaker", prof).get("detail_gap_sec", 0) or 0)
     breaker = rc_ctl.breaker()
     breaker.begin_run(platform, "detail")
     budget = rc_ctl.Budget.minutes(
@@ -746,7 +755,7 @@ def crawl_by_ids(platform: str, id_or_urls: list[str],
             px_env = _proxy_env(platform)
             if px_env:
                 env.update(px_env)
-            env.update(rc_ctl.mc_env(enable_comments=True, profile=DETAIL_PROFILE))  # 本通道就是来抓评论的
+            env.update(rc_ctl.mc_env(enable_comments=True, profile=prof))  # 本通道就是来抓评论的
             # 楼中楼下钻（2026-12-04）：只有分层采集的 full 档会传 True。
             # MediaCrawler 侧 base_config.ENABLE_GET_SUB_COMMENTS 默认 0，这里显式置 1；
             # 不置时子进程继承不到该变量，行为与改造前完全一致。
@@ -791,7 +800,7 @@ def crawl_by_ids(platform: str, id_or_urls: list[str],
             set_risk_cooldown(platform, marker or "timeout")
             break
         if i < len(chunks) - 1:
-            rc_ctl.inter_run_sleep(platform, f"评论片 {i + 2}/{len(chunks)} 前", profile=DETAIL_PROFILE)
+            rc_ctl.inter_run_sleep(platform, f"评论片 {i + 2}/{len(chunks)} 前", profile=prof)
     worst = st["worst_rc"]
     if worst == 0:
         done = st["chunks_done"]

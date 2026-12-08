@@ -160,6 +160,16 @@ PROFILES: dict[str, dict] = {
         "throttle": {"crawl_max_sleep_sec": 18},
         "breaker": {"detail_chunk_size": 12, "detail_gap_sec": 180},
     },
+    # detail_wb：微博专用，比 detail 再降一档（2026-12-08）。
+    # 依据：12-07 19:43 与 12-08 01:43 两次 wb/detail 被判 blocked（后者弃 4 片），
+    # 已 2 连击；而 detail 档案下 12 帖/片 × 18s 单帖 + 180s 片间，实际 HTTP 密度
+    # 仍在 10 次/分钟上下，微博评论端点的容忍线看起来比抖音更低。
+    # 改为 8 帖/片、单帖 28s、片间 300s：60 帖 ≈ 28min 采集 + 7×300s 片间 ≈ 63min，
+    # 仍在 comments.backfill_budget_min(90) 以内，代价是评论补齐更慢、覆盖更窄。
+    "detail_wb": {
+        "throttle": {"crawl_max_sleep_sec": 28},
+        "breaker": {"detail_chunk_size": 8, "detail_gap_sec": 300},
+    },
 }
 
 _override: dict = {}

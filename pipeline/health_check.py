@@ -79,6 +79,10 @@ WEEKLY_STALE_HOURS = 24.0 * 9
 # 动机：快报只是快照，终版才是留档口径；若渲染链路挂了而没人发现，就又回到
 # 「只有快照、没有权威版」的老问题。26h = 一天 + 一次重跑缓冲。
 FINAL_STALE_HOURS = 26.0
+# 手机出口流量阈值（2026-12-08）：出口靠热点，正常日 200~860 MB、周约 2~3 GB。
+# 单日 1.2 GB / 7 天 6 GB 才算异常（不是日常波动），超了先查哪一阶段最贵。
+TRAFFIC_DAY_WARN_MB = 1200.0
+TRAFFIC_7D_WARN_MB = 6144.0
 # 按日缺口检测回溯天数（2026-12-03）：关机导致整晚没跑时，「最近一次」类检项抓不到
 MISSED_DAYS_LOOKBACK = 7
 # 零产出告警的去重窗口（2026-09-16）：这类异常是「长期状态」而非瞬时事件，
@@ -468,6 +472,51 @@ def _missed_days_state(lookback: int = MISSED_DAYS_LOOKBACK) -> dict:
                 break
     missing = [d for d in days if d not in have]
     return {"checked": len(days), "missing": missing, "unknown": False}
+
+
+def _traffic_state(days: int = 7) -> dict:
+    """手机出口流量（2026-12-08）：从 logs/traffic_stages.jsonl 汇总今日 / 近 N 天。
+
+    动机：出口靠手机热点（快代理停用），每天 200~860 MB 却没有任何上限与告警，
+    超了套餐也没人知道，只能等运营商扣费。判据只看 total_mb 非空的行
+    （取不到网卡计数的那几条记 null，不能当 0 算）。
+    """
+    import json as _json
+
+    p = ROOT / "logs" / "traffic_stages.jsonl"
+    today = datetime.now().date().isoformat()
+    cut = (datetime.now().date() - timedelta(days=days - 1)).isoformat()
+    day_mb: dict[str, float] = {}
+    null_rows = 0
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    r = _json.loads(line)
+                except ValueError:
+                    continue
+                d = str(r.get("ts") or "")[:10]
+                if not d or d < cut:
+                    continue
+                mb = r.get("total_mb")
+                if mb is None:
+                    null_rows += 1
+                    continue
+                try:
+                    day_mb[d] = day_mb.get(d, 0.0) + float(mb)
+                except (TypeError, ValueError):
+                    null_rows += 1
+    except OSError:
+        return {"available": False}
+    week = sum(day_mb.values())
+    n_days = len([d for d in day_mb if day_mb[d] > 0]) or 1
+    return {"available": True, "today_mb": round(day_mb.get(today, 0.0), 1),
+            "week_mb": round(week, 1), "week_days": len(day_mb),
+            "avg_mb": round(week / n_days, 1), "null_rows": null_rows,
+            "days": days}
 
 
 def _final_report_state() -> dict:
@@ -1055,6 +1104,7 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
     tpr = _tmp_residue_state()     # .tmp 残留（2026-12-03：本机 Python 删不掉，只涨不减）
     frs = _final_report_state()    # 日报终版（2026-12-03 窗口四层改造第二层）
     mds = _missed_days_state()     # 按日缺口（2026-12-03：11-30 关机，整晚没跑无人知）
+    trf = _traffic_state()         # 手机出口流量（2026-12-08：靠热点跑，超套餐无人知）
 
     if mds.get("missing"):
         # 只对最近 2 天告警（2026-12-03）：更早的缺口已成历史、数据也补不回来
@@ -1086,6 +1136,20 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
             f"静默失效（unlink/os.remove 不报错但文件仍在），.tmp 只会涨不会自己清；"
             f"用 PowerShell 清（Remove-Item 正常）："
             f"Remove-Item .tmp\\* -Recurse -Force -ErrorAction SilentlyContinue")
+
+    # 流量超额（2026-12-08）：手机热点是唯一出口，超了套餐只有运营商知道
+    if trf.get("available"):
+        if trf["today_mb"] >= TRAFFIC_DAY_WARN_MB:
+            alerts.append(
+                f"手机出口流量偏高：今日已用 {trf['today_mb']:.0f} MB"
+                f"（单日阈值 {TRAFFIC_DAY_WARN_MB:.0f} MB）——出口走手机热点，"
+                f"查 logs/traffic_stages.jsonl 里哪一阶段最贵（通常是 wb 搜索片），"
+                f"必要时临时降 notes_per_keyword 或错峰跑批")
+        if trf["week_mb"] >= TRAFFIC_7D_WARN_MB:
+            alerts.append(
+                f"手机出口流量 7 天累计 {trf['week_mb'] / 1024:.1f} GB"
+                f"（阈值 {TRAFFIC_7D_WARN_MB / 1024:.1f} GB，日均 {trf['avg_mb']:.0f} MB）"
+                f"——先确认套餐余量，再考虑恢复快代理（config/proxy.yaml）或压词表")
 
     # 任务对账（2026-12-04 档一）：必需任务过 deadline 还没 done 就告警
     for msg in _job_reconcile_msgs():
@@ -1290,7 +1354,7 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
             "trendradar": tr, "fresh_posts": fp, "analysis": asg, "events": evs,
             "channels": chh, "comment_sample": cms, "tabs": tabs, "zero_yield": zy,
             "site": site, "weekly": wkr, "tmp_residue": tpr, "xhs_keepalive": kas,
-            "final_report": frs, "missed_days": mds}
+            "final_report": frs, "missed_days": mds, "traffic": trf}
     if not send:
         return info, alerts, None
 
@@ -1311,6 +1375,7 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
 def _render(info: dict, alerts: list[str]) -> str:
     s = info["db"]
     lock = info["lock"]
+    _trf = info.get("traffic") or {}
     cdp = info.get("cdp", {})
     tr = info.get("trendradar", {})
     fp = info.get("fresh_posts", {})
@@ -1400,6 +1465,12 @@ def _render(info: dict, alerts: list[str]) -> str:
          f"- 每周复盘: {wk_txt}",
          f"- 日报终版: {fin_txt}",
          f"- 晚间缺口: {mis_txt}",
+         "- 手机流量: " + ("[无记录]" if not _trf.get("available") else
+                          f"今日 {_trf['today_mb']:.0f} MB，近 {_trf['days']} 天 "
+                          f"{_trf['week_mb'] / 1024:.2f} GB（日均 {_trf['avg_mb']:.0f} MB）"
+                          + ("，[超阈值]" if (_trf["today_mb"] >= TRAFFIC_DAY_WARN_MB
+                                              or _trf["week_mb"] >= TRAFFIC_7D_WARN_MB)
+                             else "，[正常]")),
          tmp_txt,
          f"- xhs 保活: {kas_txt}",
          f"- 新帖新鲜度: " + ("[无数据]" if fp.get("age_h") is None else

@@ -73,6 +73,24 @@
 
 ---
 
+## 一之四、2026-12-08 降耗与可读性五项（已提交）
+
+用户口径：微博再降一档、头条只取热榜、官媒早 8 点 + 白天 3 轮、流量超额要告警、单日事件在网页上要看得出「只有一天」。
+
+| 改动 | 落点 | 说明 |
+|---|---|---|
+| 微博直采再降档 | `pipeline/risk_control.py` 新增 `detail_wb`（28s 上限 / 8 片 / 片间 300s，原 `detail` 18/12/180 不动）；`collect_social.py` 用 `DETAIL_PROFILE_BY_PLATFORM={"wb":"detail_wb"}` 选 profile | 只压 wb，dy/xhs 仍走 `detail`；改的是 `prof` 变量，三处引用（breaker×2、mc_env、inter_run_sleep）统一 |
+| 头条只取热榜 | `config/platforms.yaml` 加 `hot_only: ["tt"]`；`platform_switch.py` 加 `hot_only()/is_hot_only()`；`collect_social._crawl_toutiao` 首分支跳过关键词搜索 | **保留 TrendRadar 热榜与太原本地 feed**——后者是每日属地投稿唯一入口（1 个请求），本地 feed 只在无社媒词表时才走 |
+| 官媒时段闸门 | `run_site_collect.ps1` 加 `param([switch]$Force)` + `@(8,12,16,20)` 闸门，不在时段写 `[gate]` 日志后 `exit 0` | 计划任务仍是 2 小时触发器（改触发器要提权），靠闸门过滤；手工补抓用 `-Force`。实测 09:50 一次落在 `[gate]`，未启动 python |
+| 手机流量超额告警 | `health_check.py` 新增 `_traffic_state()`（读 `logs/traffic_stages.jsonl` 按日聚 `total_mb`，跳过 null 行）；常量 `TRAFFIC_DAY_WARN_MB=1200`、`TRAFFIC_7D_WARN_MB=6144`；报告多一行「手机流量」，超阈值进 `[告警]` | 只看 7 天，正常日 200~860 MB 不会吵。**阈值是按观测峰值定的，套餐额度确认后可改两个常量** |
+| 单日事件可视化 | `report.py` 新增 `_ev_spans()`，`_ev_json` 输出 `days_span/single_day/last_active`；`web/index.html` 事件卡：跨天显示「第N天」，只一天显示灰虚线「仅 1 天」；延续追踪表同日口径 | 旧数据不重算 LLM，用 `scripts\backfill_event_span.py` 按 `event_days` 台账回填：102 天 / 1783 条，其中单日 370 条 |
+
+验证：5 个 py 文件 `py_compile` 通过；`run_site_collect.ps1` BOM `239,187,191`、Parser 0 错；`health_check` 实跑输出「今日 306 MB，近 7 天 2.02 GB，[正常]」；前端脚本 `node --check` 通过，无头 Edge 截图确认「第2天」「仅 1 天」两种徽标并排显示。
+
+**仍未做**：抖音详情通道脆弱、快代理 `config/proxy.yaml` 仍 `enabled: false`、官媒各站产出极不均。
+
+---
+
 ## 二、日常巡检顺序
 
 1. **昨夜全量**：`logs/full_*.log` 尾部有无 `=== 全量爬取结束 ===`；对应简报 `reports/{前一日}-full点批次-简报.md` 是否更新；`run_log` 有 `brief` 与 `push` 行。

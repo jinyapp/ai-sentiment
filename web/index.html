@@ -265,6 +265,8 @@
   /* 事件持续天数（2026-10-27）：多帖事件跨天可辨认，避免把第 N 天的发酵误读成今天新冒出来的事 */
   .badge.life{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 45%,transparent);
     background:color-mix(in srgb,var(--accent) 10%,transparent);font-variant-numeric:tabular-nums}
+  /* 单日事件（2026-12-08）：「第1天」看不出是只火了一天、还是刚起头，单独打一个灰标 */
+  .badge.od{color:var(--ink-3);border-style:dashed;border-color:var(--line-strong);font-variant-numeric:tabular-nums}
 
   /* ---------- 表格 ---------- */
   .tbl-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:var(--radius);background:var(--panel)}
@@ -1219,10 +1221,14 @@
           '<div class="ev-t">' + esc(e.name) + "</div>" +
           '<div class="ev-badges">' + sentBadge(e.sentiment) + riskBadge(e.risk) +
             hotBadge(e.hot) +
-            (e.day_index > 1 && e.first_day
-              ? '<span class="badge life" title="首现 ' + esc(e.first_day) + '，累计 ' +
+            (e.days_span > 1
+              ? '<span class="badge life" title="首现 ' + esc(e.first_day) + '，已持续 ' + e.days_span +
+                ' 天（末次 ' + esc(e.last_active || "") + '），累计 ' +
                 (e.cum_posts || e.post_count || 1) + ' 帖">第' + e.day_index + '天</span>'
-              : "") +
+              : (e.single_day
+                ? '<span class="badge od" title="只在 ' + esc(e.first_day || "") +
+                  ' 这一天有帖，之后没有新增：是一次性热点，不是持续发酵">仅 1 天</span>'
+                : "")) +
             (e.source ? '<span class="badge src">' + esc(e.source) + "</span>" : "") +
           "</div>" +
           (showSum ? '<div class="ev-m" style="display:block;color:var(--ink-2)">' + esc(sum) + "</div>" : "") +
@@ -2097,7 +2103,11 @@
         return "<tr class='lg-row" + (hasTl ? "" : " notl") + "' data-i='" + i + "'>" +
           "<td class='name'>" + (hasTl ? '<span class="lg-chev">▶</span> ' : "") +
           esc(v.name || "") + "</td><td>" + st +
-          "</td><td>" + first + "</td><td class='n'>" + (v.day_index || 1) + " 天</td>" +
+          "</td><td>" + first + "</td><td class='n' title='" +
+          ((v.day_index || 1) <= 1 ? "只有首现那一天有帖，未继续发酵" : "从首现到现在跨了 " + (v.day_index || 1) + " 天") +
+          "'>" + ((v.day_index || 1) <= 1
+            ? "<span class='badge od'>仅 1 天</span>"
+            : (v.day_index || 1) + " 天") + "</td>" +
           "<td class='n'>" + num(v.cum_posts) + "</td><td class='n'>" + num(v.cum_heat) +
           "</td><td>" + pk + "</td><td class='lg-rec'>" + recent + "</td><td>" + rep + "</td></tr>" +
           (hasTl
