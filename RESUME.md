@@ -308,3 +308,12 @@ wsl.exe -d Ubuntu-22.04 -u root -- systemctl start vllm
 - `report.py`：低热单帖从「只计数」改为 `low_evs` 列表，payload 新增 `negative.low_heat{count,items}`（时间/平台/标题/热度/原帖），与 `zero_heat` 同结构；门槛改为 `0 < heat < 30`，0 互动的留给 `_split_zero_heat`，两档不再交叉（改前 0 热度会被低热档先吞掉，页面出现「4 条 0 赞 0 评 + 18 条低热」里混着 0 热度的条目）。
 - `web/index.html`：新增 `lowBlock()` 折叠块，文案「另有 N 条互动热度低于 30 的负面单帖（未成事件，展开看明细）」；`hidden_total` 说明句补「（下方可展开）」。
 - 12-07 实测：hidden_total 22 = 15 条 0 赞 0 评 + 7 条热度 1~13。
+
+### 一之五补三（2026-12-08 晚）出口 IP 守卫：按出口统计失败率 + 超阈值熔断
+- 背景：三平台被出口 IP 级风控（抖音 461/216、微博 blocked）反复打断，而现有 `risk_control.Breaker` 只看日志标记与连续失败，**封的是平台**；实际坏掉的是某一条出口（代理端口/某张卡）。同一平台换条线本可继续跑，熔断却把整个平台停掉。
+- `pipeline/ip_guard.py`（新）：读 `config/egress.yaml` 的 `slots`，`pick(platform)` 按顺序返回第一条未封禁出口；`report()/note_failed_marker()` 按「一次采集子进程 = 一个样本」记成败，近 `window_min` 分钟样本数 ≥ `min_samples` 且失败率 ≥ `fail_rate` 就把该 slot 封 `cooldown_min` 分钟，状态写 `logs/ip_guard.json`。同一平台全部 slot 在封禁期抛 `EgressBlocked`。
+- `collect_social.py`：`_proxy_env()` 改为先问 `ip_guard.pick()`（无 slot 时回落 `proxy.yaml` 旧口径，`enabled: false` 时行为不变）；搜索批与详情批捕获 `EgressBlocked` 后**跳过本轮而不是退回直连**——退回直连等于拿主出口去顶坏掉的代理，正是之前把办公网 IP 一起搭进去的路子。片末按 `returncode != 0` 或日志风控标记记一次失败样本，纯空结果（退出码 0、无标记）不算失败，避免把「今天真没内容」记成 IP 坏。
+- `health_check.py`：新增 `_egress_msgs()`，把「哪条线被封、失败率多少、封到几点、怎么手动解」写进 30 分钟巡检告警，与既有「风控熔断」条目并列但不重复（一个说平台被停，一个说线路被停）。
+- 配置：`config/egress.yaml` 入 `.gitignore`（含代理账号口令），入库的是 `config/egress.example.yaml`。**手机流量那条线不在这里配**——它是整机路由切换（`scripts\net_egress.ps1` + `egress_lib.ps1`，批次占用/结束归还），本文件只管「同一台机器按平台走不同 HTTP 代理」的场景（机房专线拆多个代理端口）。
+- 自测：造 4 次失败 → 第 4 次触发封禁，`pick()` 自动换到下一条；两条都封 → 抛 `EgressBlocked`；`--unblock all` 后恢复。`health_check._egress_msgs()` 告警文本已实测输出。
+- 待办（需要外部条件）：机房专线是否允许跑爬虫需先问网信/办公室；机房机器有无 GPU 决定「采集在机房、分析在本地」是否可行；10 个地址与平台的绑定表未定。

@@ -156,6 +156,9 @@ def _cdp_env(platform: str) -> dict | None:
 # 作用面 = MediaCrawler 的 httpx API 请求（搜索/评论）；CDP Chrome 浏览器不走代理
 # （--proxy-server 不支持账密内嵌认证，登录态/签名仍走本机网络——搜索 461 恰好只打 API 层）。
 # 配置 config/proxy.yaml（gitignored）：enabled / platforms / static_url。
+# 出口 IP 守卫（2026-12-08）：按出口统计失败率、超阈值封禁，见 pipeline/ip_guard.py。
+import ip_guard
+
 PROXY_YAML = ROOT / "config" / "proxy.yaml"
 
 
@@ -172,14 +175,31 @@ def _proxy_config() -> dict:
 
 
 PROXY = _proxy_config()  # 模块加载时读取
+_PROXY_PICKED: dict[str, str] = {}   # platform -> slot id（本轮实际出口）
 
 
 def _proxy_env(platform: str) -> dict | None:
-    """该平台需走代理时返回厂商 env（MC_ENABLE_IP_PROXY 等）；否则 None。"""
+    """该平台走哪条出口 → 厂商 env。
+
+    2026-12-08 起先问 ip_guard（config/egress.yaml）：配了 slots 就按 slot 走，
+    该平台所有 slot 都在封禁期时抛 EgressBlocked，由调用方跳过本轮——不要退回
+    直连，否则等于拿主出口去顶坏掉的代理。没配 slots 时沿用 proxy.yaml 旧口径。
+    """
+    picked = ip_guard.pick(platform)          # 可能抛 EgressBlocked
+    if picked:
+        _PROXY_PICKED[platform] = picked["id"]
+        if picked["url"]:
+            return {
+                "MC_ENABLE_IP_PROXY": "1",
+                "MC_IP_PROXY_PROVIDER_NAME": "static",
+                "MC_STATIC_PROXY_URL": picked["url"],
+            }
+        return None                            # slot 显式直连
     if not PROXY["enabled"] or not PROXY["static_url"]:
         return None
     if platform not in PROXY["platforms"]:
         return None
+    _PROXY_PICKED[platform] = "proxy.yaml"
     return {
         "MC_ENABLE_IP_PROXY": "1",
         "MC_IP_PROXY_PROVIDER_NAME": "static",
@@ -400,6 +420,10 @@ def crawl(platform: str, keywords=None, max_comments: int | None = None,
             break
         rc_ = _mc_run_once(platform, chunk, max_comments, weibo_search_type, t_s,
                            i + 1, len(chunks))
+        if rc_ == -2:                    # 出口全封：不再试下一片，直接收尾
+            st["chunks_skipped"] = len(chunks) - i
+            st["skip_reason"] = "egress_blocked"
+            break
         st["chunks_done"] += 1
         marker = last_risk_marker(platform)
         if rc_ == -1 and not marker:
@@ -497,7 +521,13 @@ def _mc_run_once(platform: str, kws: list[str], max_comments: int | None,
         if cdp_env:
             env.update(cdp_env)
         # 出口 IP 代理（2026-09-15）：仅对 config/proxy.yaml platforms 内的平台注入
-        px_env = _proxy_env(platform)
+        # 2026-12-08：改由 ip_guard 挑出口；全封时本片直接跳过（-2），不退回直连
+        try:
+            px_env = _proxy_env(platform)
+        except ip_guard.EgressBlocked as exc:
+            lf.write(f"[ip-guard] {datetime.now():%H:%M:%S} 跳过本片：{exc}\n")
+            print(f"[ip-guard] 平台={platform}{tag} 跳过：{exc}")
+            return -2
         if px_env:
             env.update(px_env)
             print(f"[proxy] {platform}: 经静态代理出网（仅 httpx API 请求，Chrome 不走代理）")
@@ -563,6 +593,19 @@ def _mc_run_once(platform: str, kws: list[str], max_comments: int | None,
         tab_sweeper.close_stray()
     except Exception:
         pass
+    # 出口样本（2026-12-08）：一片记一次。退出码非 0 或日志里有风控标记都算这次
+    # 出口不顺；pure 空结果（退出码 0、无标记）不算，避免把「今天真没内容」当成 IP 坏。
+    _slot = _PROXY_PICKED.get(platform)
+    if _slot:
+        try:
+            _mk = last_risk_marker(platform) or ""
+            if not _mk and r.returncode != 0:
+                _mk = "exit"
+            _trip = ip_guard.note_failed_marker(platform, _slot, _mk)
+            if _trip:
+                print(f"[ip-guard] {_trip['slot']} 已封禁至 {_trip['until']}")
+        except Exception as exc:  # noqa: BLE001 —— 统计失败不影响采集结果
+            print(f"[ip-guard] 记录失败（忽略）：{type(exc).__name__}: {exc}")
     if r.returncode != 0:
         print(f"[crawl] 平台={platform}{tag} 退出码 {r.returncode}（详情见 {log_path}）")
     else:
@@ -760,7 +803,14 @@ def crawl_by_ids(platform: str, id_or_urls: list[str],
             if cdp_env:
                 env.update(cdp_env)
             # detail/评论补齐通道同样支持出口代理（评论端点同样受 461 风控）
-            px_env = _proxy_env(platform)
+            try:
+                px_env = _proxy_env(platform)
+            except ip_guard.EgressBlocked as exc:
+                lf.write(f"[ip-guard] {datetime.now():%H:%M:%S} 跳过本批：{exc}\n")
+                print(f"[ip-guard] {platform} 详情批跳过：{exc}")
+                st["chunks_skipped"] = remain
+                st["skip_reason"] = "egress_blocked"
+                return 0
             if px_env:
                 env.update(px_env)
             env.update(rc_ctl.mc_env(enable_comments=True, profile=prof))  # 本通道就是来抓评论的
@@ -793,6 +843,15 @@ def crawl_by_ids(platform: str, id_or_urls: list[str],
                     break
                 continue
         st["chunks_done"] += 1
+        _slot = _PROXY_PICKED.get(platform)
+        if _slot:
+            try:
+                _mk = last_risk_marker(platform, prefix="detail") or ""
+                if not _mk and r.returncode != 0:
+                    _mk = "exit"
+                ip_guard.note_failed_marker(platform, _slot, _mk)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[ip-guard] 记录失败（忽略）：{type(exc).__name__}: {exc}")
         if r.returncode != 0:
             print(f"[crawl-byids] {platform}: 片 {i + 1}/{len(chunks)} 退出码 {r.returncode}")
             if st["worst_rc"] == 0:

@@ -42,3 +42,6 @@ jieba.cache
 output/
 vendor/TrendRadar/output/
 browser_data/
+
+# 出口 IP 守卫的本机配置（含代理账号口令，不入库；模板见 config/egress.yaml 注释）
+config/egress.yaml

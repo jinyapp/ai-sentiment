@@ -198,6 +198,35 @@ def _breaker_msgs() -> list[str]:
     return out
 
 
+def _egress_msgs() -> list[str]:
+    """出口 IP 守卫告警（2026-12-08）：某条出口因失败率超阈值被自动封禁。
+
+    与「风控熔断」不是一回事：熔断看的是日志里的 461/216 标记与连续失败，
+    这里是按出口（config/egress.yaml 的 slot）算失败率，封的是那条线而不是那个平台；
+    同一平台还有别的 slot 时会自动换线继续跑，全封才跳过本轮。
+    """
+    try:
+        import ip_guard
+        rows = ip_guard.status()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[health] 出口守卫状态读取失败（忽略）: {exc}")
+        return []
+    if not rows:
+        return []
+    out = []
+    for r in rows:
+        if not r.get("blocked"):
+            continue
+        out.append(
+            f"出口封禁：{r['id']}（{r.get('note') or '未标注'}，平台 "
+            f"{'/'.join(r.get('platforms') or [])}）近 {r.get('n', 0)} 次采集中失败 "
+            f"{r.get('fails', 0)} 次（{r.get('rate', 0):.0%}），已封到 {r.get('blocked_until')}"
+            f"——该线暂停使用；若这是唯一出口，对应平台本周轮采集会缺数据，"
+            f"查 config/egress.yaml 与 logs/ip_guard.json，确认后 python pipeline\\ip_guard.py "
+            f"--unblock {r['id']}")
+    return out
+
+
 def _db_stats() -> dict:
     conn = get_conn()
     out = {}
@@ -1329,6 +1358,9 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
             f"查计划任务 ai-sentiment-weekly 与 logs/weekly_*.log 尾部（历史上栽在落盘路径）")
     # 风控熔断（B.1，2026-09-02）：近 observe.breaker_alert_hours 小时内的 trip 事件
     for msg in _breaker_msgs():
+        alerts.append(msg)
+    # 出口封禁（2026-12-08）：按出口算失败率、自动熔断，封的是线不是平台
+    for msg in _egress_msgs():
         alerts.append(msg)
     # 采集零产出（2026-09-15 巡检收口）：批次在跑、日志新鲜，但 published_at 长期不前移。
     # 与上面的「风控熔断」互补：熔断告警只在 trip 后 12h 内出现且被 3h 去重压制，

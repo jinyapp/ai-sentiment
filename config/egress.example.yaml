@@ -1,0 +1,36 @@
+# ===== 出口 IP 守卫配置（2026-12-08）=====
+# 作用：按「出口」统计采集失败率，超阈值自动封这条出口一段时间；同一平台所有出口
+# 都封了就跳过本轮，不退回直连（避免把主 IP 也搭进去）。
+# 状态文件 logs/ip_guard.json；查看：python pipeline\ip_guard.py --status
+#
+# enabled: false 时只按第一条匹配的 slot 走、不做封禁判断（灰度用）。
+enabled: false
+
+# 统计窗口与阈值：近 window_min 分钟内，样本数 >= min_samples 且失败率 >= fail_rate
+# 就封 cooldown_min 分钟。分片级样本（一个采集子进程算一次），不要设得太敏感。
+window_min: 60
+min_samples: 4
+fail_rate: 0.4
+cooldown_min: 90
+
+# 说明：手机流量那条线不是这里配的——它是整机路由切换（scripts\net_egress.ps1 /
+# egress_lib.ps1，批次开始时占出口、结束还回办公网）。本文件里的 slot 针对的是
+# 「同一台机器上按平台换 HTTP 代理出口」，即机房专线拆出的多个代理端口。
+#
+# 出口清单。一个平台可以挂多条（按顺序优先用第一条没被封的）。
+# url 留空表示直连（本机 / 机房机器自身的公网出口）。
+# 机房专线那 10 个地址建议按平台固定绑定，不要在同一平台上轮换。
+#   - id: line-a
+#     url: "http://user:pass@1.2.3.4:16817"
+#     platforms: ["wb"]
+#     note: "机房专线 1 号口（微博专用）"
+slots: []
+# slots:
+#   - id: line-a
+#     url: ""
+#     platforms: ["wb", "xhs"]
+#     note: "直连：本机出口"
+#   - id: phone-4g
+#     url: "http://127.0.0.1:7890"
+#     platforms: ["dy"]
+#     note: "手机流量卡（随身 WiFi 网关），只跑详情"
