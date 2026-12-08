@@ -36,6 +36,7 @@ import argparse
 import hashlib
 import html as html_lib
 import json
+import os
 import re
 import sys
 import time
@@ -57,6 +58,12 @@ from db import get_conn, log_run, now_iso  # noqa: E402
 
 CFG_PATH = ROOT / "config" / "sites.yaml"
 LOG_PATH = ROOT / "logs" / "site_collect.log"
+# 并发互斥（2026-12-08）：实测 12-07 10:00 与 12-08 08:00 各有两个实例同时起跑
+# （08:00:00 / 08:00:02 两个进程交错写同一份日志，一个新增 40 条一个新增 0 条）。
+# 幂等 INSERT OR IGNORE 兜得住数据，但请求量翻倍、日志互相打乱。与社媒批次不共用
+# logs/.crawl.lock（官媒与它们解耦，不能因为跑批就让官媒停摆），单开一把短锁。
+SITE_LOCK = ROOT / "logs" / ".site.lock"
+SITE_LOCK_STALE_HOURS = 1.5   # 单轮实测 ~40s，1.5h 足够兜住卡死
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 TIME_FMT = "%Y-%m-%d %H:%M:%S"
@@ -969,6 +976,58 @@ def run_source(conn, cfg: dict, sess: requests.Session, hours: int,
     return stat
 
 
+def _acquire_site_lock() -> bool:
+    """官媒采集并发互斥。拿不到锁返回 False（调用方直接退出 0，不算失败）。
+
+    复用 crawl_common 的 pid 存活探测：锁 mtime 超 SITE_LOCK_STALE_HOURS，或锁内
+    pid 进程已死（含 pid 被复用），都按崩溃残留覆盖，避免一个死实例把官媒永久钉住。
+    """
+    from crawl_common import lock_owner_alive, parse_lock_content
+
+    if SITE_LOCK.exists():
+        try:
+            age_h = max(0.0, (time.time() - SITE_LOCK.stat().st_mtime) / 3600.0)
+        except OSError:
+            age_h = 0.0
+        try:
+            content = SITE_LOCK.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            content = ""
+        info = parse_lock_content(content)
+        alive = lock_owner_alive(content)
+        released = "released=1" in content
+        if not released and age_h < SITE_LOCK_STALE_HOURS and alive is not False:
+            log(f"[lock] 已有另一官媒采集在跑（pid={info['pid']}，{age_h:.2f}h 前写入，"
+                f"存活探测 {'不可判定' if alive is None else '进程存活'}），本次跳过")
+            return False
+        if released:
+            pass  # 上一轮正常释放，直接接管，无需告警
+        else:
+            log(f"[lock] 覆盖残留锁（pid={info['pid']}，{age_h:.2f}h，存活={alive}）")
+    SITE_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    started = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        SITE_LOCK.write_text(f"pid={os.getpid()}\nlabel=site_collect\n"
+                             f"started={started}\n", encoding="utf-8")
+    except OSError as exc:  # 锁写不进去也不能阻断采集
+        log(f"[lock] 写锁失败（忽略）: {exc}")
+    return True
+
+
+def _release_site_lock() -> None:
+    """释放锁：写「released=1」标记，而不是删文件。
+
+    2026-12-08 实测：本机 Python 进程的 os.remove/unlink 静默失效（不抛错、文件仍在，
+    同进程 exe 下 .tmp 只涨不清就是这个原因）；PowerShell 删得掉。因此释放走标记，
+    下次 acquire 见标记直接覆盖，不再误报「残留锁」。
+    """
+    try:
+        SITE_LOCK.write_text(f"pid={os.getpid()}\nlabel=site_collect\n"
+                             f"released=1\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="官媒网站直采（太原新闻网/太原广电网…）")
     ap.add_argument("--sources", default="", help="逗号分隔的 source_id；空=全部启用源")
@@ -988,6 +1047,17 @@ def main() -> int:
         log("[warn] 没有启用的信源")
         return 1
 
+    # dry-run 不取锁（只解析不入库，多个调试实例并存无害）
+    if not args.dry_run and not _acquire_site_lock():
+        return 0
+    try:
+        return _run(args, sources)
+    finally:
+        if not args.dry_run:
+            _release_site_lock()
+
+
+def _run(args: argparse.Namespace, sources: list[dict]) -> int:
     conn = get_conn()
     if not args.dry_run:
         sync_sources(conn, sources)
