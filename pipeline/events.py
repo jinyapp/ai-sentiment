@@ -87,7 +87,7 @@ def load_posts(days: int, limit: int, window_start: str | None = None,
         f"""
         SELECT p.id, p.platform, p.keyword, p.content, p.comment_count,
                p.liked_count, p.published_at,
-               a.sentiment, a.risk, a.topic, a.summary
+               a.sentiment, a.risk, a.topic, a.summary, p.is_local
         FROM posts p
         LEFT JOIN analyses a ON a.post_id = p.id
         {where}
@@ -113,6 +113,7 @@ def load_posts(days: int, limit: int, window_start: str | None = None,
             "sentiment": r[7] or "未知",
             "risk": r[8] or "未知",
             "topic": r[9] or "",
+            "is_local": r[11],
         })
     return posts
 
@@ -549,6 +550,11 @@ def main() -> int:
     _singles = []
     for p in posts:
         if p["id"] in _covered or _heat_by_id[p["id"]] < SINGLE_HOT_MIN:
+            continue
+        # 属地闸（2026-12-08）：搜索词带「太原」不等于内容属地，外地高热稿（如
+        # 「秦皇岛地震」「纽约厨师被打」）评论数轻松破万，会把外地事件塞进太原台账。
+        # 只排除明确判为非属地的帖（NULL/1 均放行，兼容未标注的历史数据）。
+        if p.get("is_local") == 0:
             continue
         _c = re.sub(r"\s+", " ", p.get("content") or "").strip()
         _singles.append({
