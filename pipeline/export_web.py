@@ -345,8 +345,12 @@ def main() -> int:
             write_drill(payload.get("drill"), day)   # 下钻明细单文件滚动（失败不阻断导出）
             write_agg(store)                          # 大屏时间筛选聚合（失败不阻断导出）
             added += 1
+            # 2026-12-08：老日期/无热搜的日子 payload 里没有 hotboard 段，
+            # 原来直接取 ['hotboard']['total'] 会在导出的最后一行抛 KeyError，
+            # 数据已写入却把当天算成「失败」，补跑历史日时全是假失败。
+            _hb = (days[day].get("hotboard") or {}).get("total", 0)
             print(f"[web] {day} 导出完成：负面 {days[day]['negative']['count']} · "
-                  f"热点 {days[day]['hot']['count']} · 热搜 {days[day]['hotboard']['total']}")
+                  f"热点 {days[day]['hot']['count']} · 热搜 {_hb}")
         except Exception as exc:  # noqa: BLE001 —— 单日失败不影响其余日期
             failed += 1
             print(f"[web] {day} 导出失败：{type(exc).__name__}: {exc}")
