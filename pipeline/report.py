@@ -2215,6 +2215,19 @@ def build_report(conn, day: str, now: datetime | None = None,
         e = _single_event(p, analyzed.get(p["id"]))
         e["source"] = "单帖"
         singles_all.append(e)
+    # 负面单帖相关度复核（2026-12-08）：analysis_review 由 scripts/negative_relevance.py
+    # 生成，A 属地铁证 / B 有主体或诉求 / C 都没命中（疑似误判）。只用于排序和灰标，
+    # 不删条目——「没点名但真有事」的帖不能因为过滤掉了就消失。
+    _REL: dict[str, str] = {}
+    try:
+        for _r in conn.execute("SELECT post_id, verdict FROM analysis_review"):
+            _REL[str(_r["post_id"])] = str(_r["verdict"])
+    except sqlite3.Error:
+        pass
+
+    def _rel_of(e: dict) -> str:
+        return _REL.get(str(_pv((e.get("posts") or [{}])[0], "id")), "")
+
     pool = llm_evs + topic_evs + singles_all
     # 单帖事件的「名字」其实就是帖文首句，常带句号（2026-12-08）：表格里和归组事件
     # 并排时更像正文。统一过一遍 _norm_ev_name（不动话题名，榜上标题要原样）。
@@ -2432,6 +2445,9 @@ def build_report(conn, day: str, now: datetime | None = None,
         # 未进主榜的单帖统一报一个总数再拆开说（2026-12-08）：原来「另有 17 条未展示」
         # 紧跟着「另有 2 条 0 赞 0 评」，两个「另有」互相矛盾——2 条也是没进主榜的，
         # 读者会算成 19 还是 17？
+        _rk = {"A": 0, "B": 1, "C": 2, "": 1}
+        low_evs.sort(key=lambda e: (_rk.get(_rel_of(e), 1), -int(e.get("heat") or 0)))
+        zero_evs.sort(key=lambda e: (_rk.get(_rel_of(e), 1), -int(e.get("heat") or 0)))
         _hidden = len(low_evs) + len(zero_evs)
         if _hidden:
             _parts = []
@@ -2439,8 +2455,14 @@ def build_report(conn, day: str, now: datetime | None = None,
                 _parts.append(f"{len(zero_evs)} 条 0 赞 0 评（明细见下）")
             if low_evs:
                 _parts.append(f"{len(low_evs)} 条互动热度低于 {WARN_MIN_HEAT}（未成事件，明细见下）")
+            _c_n = sum(1 for e in (low_evs + zero_evs) if _rel_of(e) == "C")
+            _tail = ""
+            if _c_n:
+                _tail = (f"其中 {_c_n} 条正文既无具体主体、也无明确诉求或事件"
+                         "（多为个人情绪表达或外地热点），已在明细里排到末尾并标注，"
+                         "不作为本地负面线索研判。")
             lines.append(f"> 另有 {_hidden} 条负面单帖未进主榜：{'、'.join(_parts)}。"
-                         "这不表示没有负面，只表示还没到可研判的量级。")
+                         "这不表示没有负面，只表示还没到可研判的量级。" + _tail)
             lines.append("")
         # 低互动线索（2026-12-08）：0 赞 0 评的负面内容不进主榜。严重性看内容，
         # 传播看互动，两件事不能混成「热度 0 = 不严重」。主榜为空时也要出。
@@ -2826,7 +2848,8 @@ def build_report(conn, day: str, now: datetime | None = None,
                                   or e.get("first_ts") or "")[:16],
                         "url": _pv((e.get("posts") or [{}])[0], "url"),
                         "post_count": int(e.get("post_count") or 1),
-                    } for e in sorted(low_evs, key=_ev_heat, reverse=True)[:30]],
+                        "rel": _rel_of(e),
+                    } for e in low_evs[:30]],
                 },
                 "zero_heat": {
                     "count": len(zero_evs),
@@ -2838,6 +2861,7 @@ def build_report(conn, day: str, now: datetime | None = None,
                                   or e.get("first_ts") or "")[:16],
                         "url": _pv((e.get("posts") or [{}])[0], "url"),
                         "post_count": int(e.get("post_count") or 1),
+                        "rel": _rel_of(e),
                     } for e in zero_evs[:20]],
                 },
             },

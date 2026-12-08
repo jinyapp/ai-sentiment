@@ -269,6 +269,7 @@
   .badge.od{color:var(--ink-3);border-style:dashed;border-color:var(--line-strong);font-variant-numeric:tabular-nums}
 
   /* 低互动线索折叠块（2026-12-08）：默认收起，避免 0 互动内容和真事件抢版面 */
+  .rel-c{display:inline-block;margin-left:6px;padding:0 5px;border:1px solid var(--line);border-radius:3px;font-size:11px;color:var(--ink-3);background:#f7f7f4}
   .zero-box{margin:14px 0 4px;border:1px dashed var(--line-strong);border-radius:var(--radius);
     background:var(--panel);padding:10px 12px}
   .zero-box summary{cursor:pointer;font-size:13px;color:var(--ink-2)}
@@ -1392,6 +1393,13 @@
 
   /* 低互动负面线索（2026-12-08）：0 赞 0 评的负面内容单独一折，不排风险序，
      也不占「负面事件」计数——已扩散和还没扩散必须分开看 */
+  /* 相关度灰标（2026-12-08）：A 有属地铁证 / B 有主体或诉求 / C 都没有。
+     C 不删除、只标灰并排在明细末尾，读者能看出哪些多半不是本地负面 */
+  function relTag(rel){
+    if(rel !== "C") return "";
+    return ' <span class="rel-c" title="正文没有具体主体、也没有明确诉求或事件，多为个人情绪或外地热点">证据弱</span>';
+  }
+
   function zeroBlock(z){
     if(!z || !z.count) return "";
     var items = z.items || [];
@@ -1400,7 +1408,7 @@
       return "<tr>" +
         '<td class="n">' + esc(t) + "</td>" +
         "<td>" + esc(e.platform || "-") + "</td>" +
-        '<td class="name">' + esc(e.name || "") + "</td>" +
+        '<td class="name">' + esc(e.name || "") + relTag(e.rel) + "</td>" +
         "<td>" + (e.risk ? riskBadge(e.risk) : "-") + "</td>" +
         "<td>" + (e.url ? '<a href="' + esc(e.url) + '" target="_blank" rel="noopener">原帖</a>' : "-") + "</td>" +
       "</tr>";
@@ -1423,7 +1431,7 @@
       return "<tr>" +
         '<td class="n">' + esc(t) + "</td>" +
         "<td>" + esc(e.platform || "-") + "</td>" +
-        '<td class="name">' + esc(e.name || "") + "</td>" +
+        '<td class="name">' + esc(e.name || "") + relTag(e.rel) + "</td>" +
         '<td class="n">' + num(e.heat || 0) + "</td>" +
         "<td>" + (e.url ? '<a href="' + esc(e.url) + '" target="_blank" rel="noopener">原帖</a>' : "-") + "</td>" +
       "</tr>";
