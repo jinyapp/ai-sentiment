@@ -2317,13 +2317,17 @@ def build_report(conn, day: str, now: datetime | None = None,
     neg_local = [e for e in neg_all if not _event_nonlocal(e, analyzed)]
     watch_evs = [e for e in neg_all if _event_nonlocal(e, analyzed)]
     # 单帖仍按热度门槛收敛（近零互动的负面单帖噪声大），多帖/热搜话题事件不设门槛
-    neg_low_n = 0
+    # 2026-12-08 补：未进主榜的低热单帖不再只报个数，收进 low_evs 供页面展开看明细
+    # （原状：文案说「18 条未展示」，读者在页面上一条也点不开）。
+    low_evs: list[dict] = []
     kept: list[dict] = []
     for e in neg_local:
-        if (e.get("source") == "单帖" and e["heat"] < WARN_MIN_HEAT
+        # 0 互动的留给后面的 _split_zero_heat 单独一档（2026-12-08：原来这里
+        # 用 <WARN_MIN_HEAT 会先把 0 互动的也吞进低热档，页面两个折叠块口径交叉）
+        if (e.get("source") == "单帖" and 0 < e["heat"] < WARN_MIN_HEAT
                 and not str(e.get("risk") or "").startswith("高")
                 and not e.get("hot")):
-            neg_low_n += 1
+            low_evs.append(e)
             continue
         kept.append(e)
     # 同名单帖合并（2026-12-08）：同一件事被拆成两条「单帖」时会以完全相同的名字
@@ -2428,13 +2432,13 @@ def build_report(conn, day: str, now: datetime | None = None,
         # 未进主榜的单帖统一报一个总数再拆开说（2026-12-08）：原来「另有 17 条未展示」
         # 紧跟着「另有 2 条 0 赞 0 评」，两个「另有」互相矛盾——2 条也是没进主榜的，
         # 读者会算成 19 还是 17？
-        _hidden = neg_low_n + len(zero_evs)
+        _hidden = len(low_evs) + len(zero_evs)
         if _hidden:
             _parts = []
             if zero_evs:
                 _parts.append(f"{len(zero_evs)} 条 0 赞 0 评（明细见下）")
-            if neg_low_n:
-                _parts.append(f"{neg_low_n} 条互动热度低于 {WARN_MIN_HEAT}（未成事件）")
+            if low_evs:
+                _parts.append(f"{len(low_evs)} 条互动热度低于 {WARN_MIN_HEAT}（未成事件，明细见下）")
             lines.append(f"> 另有 {_hidden} 条负面单帖未进主榜：{'、'.join(_parts)}。"
                          "这不表示没有负面，只表示还没到可研判的量级。")
             lines.append("")
@@ -2798,10 +2802,10 @@ def build_report(conn, day: str, now: datetime | None = None,
                 "multi": n_multi,
                 "topic": n_topic,
                 "single": len(warn_evs) - n_multi - n_topic,
-                "low_heat_hidden": neg_low_n,
+                "low_heat_hidden": len(low_evs),
                 # 未进主榜的单帖总数 = 低热 + 0 互动（2026-12-08：页面只报一个总数再拆开，
                 # 原来「另有 17 条」和下面「2 条 0 赞 0 评」并存，读者会重复计算）
-                "hidden_total": neg_low_n + len(zero_evs),
+                "hidden_total": len(low_evs) + len(zero_evs),
                 # 风险分级计数（2026-10-28 大屏预警带）：对全部 warn_evs 计数，
                 # 不受 items[:10] 截断影响——预警带写「高风险 X 起」必须数全量。
                 "risk_high": sum(1 for e in warn_evs
@@ -2810,6 +2814,20 @@ def build_report(conn, day: str, now: datetime | None = None,
                                 if str(e.get("risk") or "").startswith("中")),
                 "items": [_ev_json(_with_tl(e)) for e in warn_evs[:10]],
                 # 0 互动线索（2026-12-08）：不占负面主榜，页面折叠展示，大屏不显示
+                # 低热度未进主榜的单帖（2026-12-08）：与 zero_heat 同结构，页面折叠展示
+                "low_heat": {
+                    "count": len(low_evs),
+                    "items": [{
+                        "name": _norm_ev_name(e.get("name")),
+                        "risk": e.get("risk") or "",
+                        "heat": int(e.get("heat") or 0),
+                        "platform": PLATFORM_NAME.get(_pv((e.get("posts") or [{}])[0], "platform"), ""),
+                        "ts": str(_pv((e.get("posts") or [{}])[0], "published_at")
+                                  or e.get("first_ts") or "")[:16],
+                        "url": _pv((e.get("posts") or [{}])[0], "url"),
+                        "post_count": int(e.get("post_count") or 1),
+                    } for e in sorted(low_evs, key=_ev_heat, reverse=True)[:30]],
+                },
                 "zero_heat": {
                     "count": len(zero_evs),
                     "items": [{

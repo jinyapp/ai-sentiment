@@ -1413,6 +1413,32 @@
       "<th>风险</th><th>源帖</th></tr></thead><tbody>" + rows + "</tbody></table></div></details>";
   }
 
+  /* 低热度未进主榜的负面单帖（2026-12-08）：和 0 互动一样折叠，避免文案说「18 条
+     未展示」而页面上一条也打不开。按热度降序，标题即帖文首句 */
+  function lowBlock(l){
+    if(!l || !l.count) return "";
+    var items = l.items || [];
+    var rows = items.map(function(e){
+      var t = String(e.ts || "").slice(5, 16);
+      return "<tr>" +
+        '<td class="n">' + esc(t) + "</td>" +
+        "<td>" + esc(e.platform || "-") + "</td>" +
+        '<td class="name">' + esc(e.name || "") + "</td>" +
+        '<td class="n">' + num(e.heat || 0) + "</td>" +
+        "<td>" + (e.url ? '<a href="' + esc(e.url) + '" target="_blank" rel="noopener">原帖</a>' : "-") + "</td>" +
+      "</tr>";
+    }).join("");
+    var tail = (l.count > items.length)
+      ? '<div class="foot-note">按热度只列前 ' + items.length + " 条，其余 " +
+        (l.count - items.length) + " 条暂不展开。</div>" : "";
+    return '<details class="zero-box low-box"><summary>另有 <b>' + l.count +
+      "</b> 条互动热度低于 30 的负面单帖（未成事件，展开看明细）</summary>" +
+      '<div class="sec-note" style="margin:8px 0 6px">这些是有负面诉求的单帖，但互动热度低于 30、' +
+      "没形成事件，所以不进主榜；它们仍是当天真实存在的负面线索，按时间可逐条核。</div>" +
+      '<div class="tbl-wrap"><table><thead><tr><th>时间</th><th>平台</th><th>线索</th>' +
+      "<th>热度</th><th>源帖</th></tr></thead><tbody>" + rows + "</tbody></table></div>" + tail + "</details>";
+  }
+
   function watchBlock(wa){
     var items = wa.items || [];
     if(!items.length) return "";
@@ -2309,11 +2335,12 @@
           if(!ht2) return "";
           var parts = [];
           if(zc) parts.push(zc + " 条 0 赞 0 评（下方可展开）");
-          if(ng.low_heat_hidden) parts.push(ng.low_heat_hidden + " 条热度低于 30");
+          if(ng.low_heat_hidden) parts.push(ng.low_heat_hidden + " 条热度低于 30（下方可展开）");
           return '<div class="foot-note">另有 <b>' + ht2 + "</b> 条负面单帖未进主榜：" +
             parts.join("、") + "。不表示没有负面，只表示还没到可研判的量级。</div>";
         })() +
         zeroBlock(ng.zero_heat) +
+        lowBlock(ng.low_heat) +
         (wa.count ? '<div class="foot-note">另有 <b>' + wa.count +
           "</b> 条负面内容的事件主体经研判不在太原（本地媒体转发全国/外地新闻），不计入本地负面，见下方。</div>" : "") +
         watchBlock(wa);
