@@ -56,6 +56,13 @@ $we = (Get-Date).Date.AddHours(20).AddMinutes(30).ToString("yyyy-MM-dd HH:mm:ss"
 # → LLM 观点聚合（digest/观点/诉求/风险信号）落 event_comment_stats，report.py 按 eid 挂进
 # 事件 JSON 供页面事件弹层渲染。失败只丢聚合结果，绝不阻断晚报。
 & $py (Join-Path $root "pipeline\event_comments.py") --window-start $ws --window-end $we 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
+# 2026-12-08：入库层同文去重标记（同作者 24h 同文 -> is_repost=1，不删数据），
+# 只扫近 3 天（新帖面小，全库扫描留给手动跑）。要治的现象是「同一条单帖在负面积里
+# 被数 2~3 次」把 0 互动帖的计数吹大。失败不阻断晚报：只是这一期少标几条。
+& $py (Join-Path $root "pipeline\dedupe_posts.py") --days 3 --apply 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
+# 2026-12-08：负面单帖相关度复核（A/B/C 三档，写 analysis_review）。report.py 据此把
+# 「无具体主体、无诉求」的 C 档垫底并打「证据弱」灰标，而不是删除。必须在 report 之前。
+& $py (Join-Path $root "scripts\negative_relevance.py") --days 3 --apply 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
 & $py (Join-Path $root "pipeline\report.py") 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
 
 "=== 结束 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Out-File -Append -FilePath $logFile -Encoding utf8
