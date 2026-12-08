@@ -303,3 +303,8 @@ wsl.exe -d Ubuntu-22.04 -u root -- systemctl start vllm
   所以 `site_collect.py` 的锁释放改成写 `released=1` 标记，而不是删 `logs\.site.lock`。
 - `.tmp` 是各跑批脚本钉住的 TEMP 目录，进程被强杀就留垃圾；`scripts\clean_tmp.ps1` 已挂到
   全量批收尾与每次开机，健康检查阈值是 5000 个 / 800 MB。
+
+### 一之五补二（2026-12-08 下午）负面未进主榜两档可展开
+- `report.py`：低热单帖从「只计数」改为 `low_evs` 列表，payload 新增 `negative.low_heat{count,items}`（时间/平台/标题/热度/原帖），与 `zero_heat` 同结构；门槛改为 `0 < heat < 30`，0 互动的留给 `_split_zero_heat`，两档不再交叉（改前 0 热度会被低热档先吞掉，页面出现「4 条 0 赞 0 评 + 18 条低热」里混着 0 热度的条目）。
+- `web/index.html`：新增 `lowBlock()` 折叠块，文案「另有 N 条互动热度低于 30 的负面单帖（未成事件，展开看明细）」；`hidden_total` 说明句补「（下方可展开）」。
+- 12-07 实测：hidden_total 22 = 15 条 0 赞 0 评 + 7 条热度 1~13。
