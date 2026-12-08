@@ -519,6 +519,78 @@ def _traffic_state(days: int = 7) -> dict:
             "days": days}
 
 
+def _code_error_state(max_lines: int = 4000) -> list[dict]:
+    """采集侧「代码错」而非风控（2026-12-08）。
+
+    抖音详情通道 12-04 起一直在抛 `NameError: name 'config' is not defined`，
+    但它既不是 461 也不是 blocked，risk_control 的风控标记扫不到，health 也不看，
+    结果「评论静默少一半」藏了半个月。这里对每份 *_crawl_detail.log 只看最后一轮，
+    出现 Traceback/NameError/AttributeError/KeyError 就报出来。
+    """
+    pat = re.compile(r"(Traceback \(most recent call last\)|NameError|"
+                     r"AttributeError|KeyError|TypeError)")
+    out: list[dict] = []
+    for p in sorted((ROOT / "logs").glob("*_crawl_detail.log")):
+        try:
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()[-max_lines:]
+        except OSError:
+            continue
+        # 从后往前找最后一条轮次头，只判最后一轮，历史错修过就别一直响
+        start, stamp = 0, ""
+        for i in range(len(lines) - 1, -1, -1):
+            m = re.search(r"=====\s*(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s+detail", lines[i])
+            if m:
+                start, stamp = i, m.group(1)
+                break
+        seg = lines[start:]
+        for ln in seg:
+            if pat.search(ln):
+                out.append({"platform": p.stem.split("_")[0], "log": p.name,
+                            "at": stamp, "err": ln.strip()[:160]})
+                break
+    return out
+
+
+def _site_local_blind_state(runs: int = 3) -> list[dict]:
+    """官媒「属地判定失灵」探测（2026-12-08）。
+
+    太原广电网 154 帖只判出 44 条属地（27%），因为它是太原台自家频道、
+    标题写「全市铃停公交增至111条」不带「太原」二字 —— 采到了、入榜了，
+    但属地标记全 0，报告里等于白采。判据：某源最近 N 轮都「窗口内 ≥5 条、
+    属地为 0」，几乎只能是判定口径出事，不是当天真没本地新闻。
+    """
+    p = ROOT / "logs" / "site_collect.log"
+    try:
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()[-4000:]
+    except OSError:
+        return []
+    hist: dict[str, list[tuple[int, int]]] = {}
+    for ln in lines:
+        m = re.search(r"\[(\w+)\] 抓到 \d+ 条 / 窗口内 (\d+) 条 / 新增 \d+ 条（属地 (\d+)）", ln)
+        if not m:
+            continue
+        hist.setdefault(m.group(1), []).append((int(m.group(2)), int(m.group(3))))
+    # 央媒省级频道整页混全省稿，属地 0 是常态（「央媒看太原」本来就稀），不在此列
+    try:
+        import yaml as _yaml
+        _tiers = {s["source_id"]: (s.get("tier") or "")
+                  for s in (_yaml.safe_load((ROOT / "config" / "sites.yaml")
+                                            .read_text(encoding="utf-8")).get("sources") or [])}
+    except Exception:  # noqa: BLE001
+        _tiers = {}
+    out = []
+    for sid, rows in hist.items():
+        if _tiers.get(sid) == "央媒":
+            continue
+        tail = rows[-runs:]
+        if len(tail) < runs:
+            continue
+        if all(kept >= 5 and loc == 0 for kept, loc in tail):
+            out.append({"source": sid, "runs": runs,
+                        "kept": sum(k for k, _ in tail)})
+    return out
+
+
 def _final_report_state() -> dict:
     """日报终版产物新鲜度（2026-12-03 窗口四层改造）。
 
@@ -1105,6 +1177,8 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
     frs = _final_report_state()    # 日报终版（2026-12-03 窗口四层改造第二层）
     mds = _missed_days_state()     # 按日缺口（2026-12-03：11-30 关机，整晚没跑无人知）
     trf = _traffic_state()         # 手机出口流量（2026-12-08：靠热点跑，超套餐无人知）
+    cerr = _code_error_state()     # 采集侧代码错（2026-12-08：NameError 藏半个月）
+    sblind = _site_local_blind_state()  # 官媒属地判定失灵（2026-12-08：广电网 27%）
 
     if mds.get("missing"):
         # 只对最近 2 天告警（2026-12-03）：更早的缺口已成历史、数据也补不回来
@@ -1150,6 +1224,24 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
                 f"手机出口流量 7 天累计 {trf['week_mb'] / 1024:.1f} GB"
                 f"（阈值 {TRAFFIC_7D_WARN_MB / 1024:.1f} GB，日均 {trf['avg_mb']:.0f} MB）"
                 f"——先确认套餐余量，再考虑恢复快代理（config/proxy.yaml）或压词表")
+
+    # 官媒属地判定失灵（2026-12-08）：采到了却全判非属地，报告里等于白采
+    if sblind:
+        _sb = "；".join(f"{d['source']}（连续 {d['runs']} 轮共 {d['kept']} 条窗口内、属地 0）"
+                        for d in sblind[:3])
+        alerts.append(
+            f"官媒属地判定可能失灵：{_sb}——这些源采到了稿子但一条都没标属地，"
+            f"查 config/sites.yaml 该源的 local_policy（整站本地媒体用 always，"
+            f"综合站才用 text），改完跑 site_collect.py --sources <id> --dry-run 复核")
+
+    # 采集侧代码错（2026-12-08）：不是风控、也不是零产出，是脚本自己抛异常
+    if cerr:
+        _ce = "；".join(f"{c['platform']} {c['at'][5:16] if c['at'] else '?'} {c['err'][:80]}"
+                        for c in cerr[:3])
+        alerts.append(
+            f"采集脚本报错 {len(cerr)} 处（最后一轮出现 Traceback/NameError，"
+            f"不是风控、不会自己好）：{_ce}——查对应 logs/*_crawl_detail.log 的 traceback，"
+            f"修完用单帖手工跑一轮验证")
 
     # 任务对账（2026-12-04 档一）：必需任务过 deadline 还没 done 就告警
     for msg in _job_reconcile_msgs():

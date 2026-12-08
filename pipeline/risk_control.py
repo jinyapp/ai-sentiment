@@ -170,6 +170,13 @@ PROFILES: dict[str, dict] = {
         "throttle": {"crawl_max_sleep_sec": 28},
         "breaker": {"detail_chunk_size": 8, "detail_gap_sec": 300},
     },
+    # detail_dy（2026-12-08）：抖音评论接口对签名/会话最敏感，2026-11 起 52 次熔断
+    # （blocked 为主，12-04 出过 216 硬封），仍跑原 detail 18s/12 片等于一直在撞墙。
+    # 单帖间隔 24s、片 8 帖、片间 240s；配合 collect_social 的失败退避一起用。
+    "detail_dy": {
+        "throttle": {"crawl_max_sleep_sec": 24},
+        "breaker": {"detail_chunk_size": 8, "detail_gap_sec": 240},
+    },
 }
 
 _override: dict = {}
@@ -391,6 +398,29 @@ class Breaker:
 
 
 _breaker: Breaker | None = None
+
+
+# 失败退避（2026-12-08）：12-08 03:10:02 抖音详情一轮熔断，03:11:06 又起一轮，
+# 间隔 64 秒——风控眼里就是连击，越重试越封。这里按上次熔断的标记给一个冷却窗，
+# 窗口内同一 (平台, 阶段) 直接不起子进程。
+TRIP_BACKOFF_MIN = {"timeout": 30, "216": 60, "blocked": 10, "461": 10, "default": 10}
+
+
+def trip_backoff_sec(platform: str, phase: str = "detail") -> tuple[int, str]:
+    """距上次熔断不足退避窗时返回 (还需等待秒数, 标记)，否则 (0, "")。"""
+    st = breaker().status(platform, phase)
+    ts = st.get("last_trip_at")
+    if not ts:
+        return 0, ""
+    try:
+        when = datetime.strptime(str(ts), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return 0, ""
+    last = (st.get("trip_log") or [{}])[-1]
+    marker = str(last.get("marker") or "")
+    need = int(TRIP_BACKOFF_MIN.get(marker, TRIP_BACKOFF_MIN["default"])) * 60
+    left = need - int((datetime.now() - when).total_seconds())
+    return (left, marker) if left > 0 else (0, marker)
 
 
 def breaker() -> Breaker:

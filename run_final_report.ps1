@@ -46,7 +46,11 @@ if ($LASTEXITCODE -ne 0) {
         Out-File -Append -FilePath $logFile -Encoding utf8
 }
 
-$pyArgs = @((Join-Path $root "pipeline\report.py"), "--window", "day", "--no-web")
+# 2026-12-08：终版同时回写 web/data/reports.js（去掉 --no-web）。此前只有 20:30 快报写网页，
+# 结果同一天网页与终版日报是两套数（12-07：网页 1250 帖 / 负面 10 个全单帖，终版 1202 帖 /
+# 8 个事件含 2 个多帖），当天最重要的「小店区农民工讨薪」在网页上根本看不到，
+# 大屏负面趋势也被一堆单帖顶出假高点。终版才是权威口径，页面必须以它为准。
+$pyArgs = @((Join-Path $root "pipeline\report.py"), "--window", "day")
 if ($Date)    { $pyArgs += @("--date", $Date) }
 if ($NoPush)  { $pyArgs += "--no-send" }
 

@@ -801,6 +801,8 @@
   body.wall .badge.hot{background:rgba(240,166,75,.12);border-color:rgba(240,166,75,.4);color:#F0A64B}
   /* 责任主体徽章（P0 2026-10-28）：领导看卡先找「找谁」，蓝系与风险色区分开 */
   body.wall .badge.own{background:rgba(77,163,255,.13);border-color:rgba(77,163,255,.42);color:#7FB7E8}
+  /* 单日事件（2026-12-08）：大屏上也要能一眼看出「只烧了一天」，用灰虚线压住存在感 */
+  body.wall .badge.od{background:rgba(140,152,155,.12);border-style:dashed;border-color:rgba(140,152,155,.45);color:#9FB0B2}
   /* 处置建议行：事件卡内直接给一句「怎么办」，来源 = LLM 归组的 suggestion */
   .w-ev-sug{margin-top:5px;display:flex;gap:7px;align-items:baseline;font-size:12.5px;line-height:1.55;color:#D8C08A}
   .w-ev-sug b{flex:none;color:#F0A64B;font-size:11px;letter-spacing:2px;font-weight:600}
@@ -2079,7 +2081,7 @@
     $c.textContent = (act ? "发酵中 " + act : "") +
       (act && cool ? " · " : "") + (cool ? "降温中 " + cool : "");
     $b.innerHTML = '<div class="tbl-wrap"><table><thead><tr>' +
-      "<th>事件</th><th>状态</th><th>首现</th><th>已持续</th><th>累计帖</th>" +
+      "<th>事件</th><th>情感</th><th>风险</th><th>状态</th><th>首现</th><th>已持续</th><th>累计帖</th>" +
       "<th>累计热度</th><th>峰值日</th><th>近 5 日新帖</th><th>代表帖</th>" +
       "</tr></thead><tbody>" +
       items.map(function(v, i){
@@ -2102,7 +2104,9 @@
         var hasTl = !!(v.tl && v.tl.nodes && v.tl.nodes.length);
         return "<tr class='lg-row" + (hasTl ? "" : " notl") + "' data-i='" + i + "'>" +
           "<td class='name'>" + (hasTl ? '<span class="lg-chev">▶</span> ' : "") +
-          esc(v.name || "") + "</td><td>" + st +
+          esc(v.name || "") + "</td><td>" +
+          (v.sentiment ? sentBadge(v.sentiment) : "-") + "</td><td>" +
+          (v.risk ? riskBadge(v.risk) : "-") + "</td><td>" + st +
           "</td><td>" + first + "</td><td class='n' title='" +
           ((v.day_index || 1) <= 1 ? "只有首现那一天有帖，未继续发酵" : "从首现到现在跨了 " + (v.day_index || 1) + " 天") +
           "'>" + ((v.day_index || 1) <= 1
@@ -2563,6 +2567,10 @@
       var cum = Number(e.cum_posts || 0), pc = Number(e.post_count || 1);
       lifeBadge = '<span class="badge life">' + esc(life) +
         (cum > pc ? " · 累计" + cum + "帖" : "") + "</span>";
+    }
+    // 单日事件（2026-12-08）：大屏原先只有「新增/第N天」，看不出是只烧了一天
+    if(e.single_day || e.days_span === 1){
+      lifeBadge += '<span class="badge od" title="只有这一天有帖，之后没有新增">仅 1 天</span>';
     }
     var sug = String(e.suggestion || "").trim();
     // 增速（P0 2026-10-28）：今日新增帖 vs 昨日（台账 event_days.new_posts）。

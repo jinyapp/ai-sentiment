@@ -28,6 +28,10 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Union, Optional
 import httpx
 from playwright.async_api import BrowserContext
 
+import config  # ai-sentiment 2026-12-08：383 行读 CRAWLER_MAX_SUB_COMMENT_PAGES，
+# 这个模块一直没导进来，带回复的评论一进楼中楼就抛 NameError，
+# 整条 get_comments 任务被丢（第一页主楼已入库、后续分页与楼中楼全丢，退出码仍是 0）。
+
 from base.base_crawler import AbstractApiClient
 from proxy.proxy_mixin import ProxyRefreshMixin
 from tools import utils

@@ -91,6 +91,33 @@
 
 ---
 
+## 一之五、2026-12-08 三通道窄口 + 报告口径修补（本次会话）
+
+用户口径：抖音详情通道为什么会崩、官媒 7 家产量极不均怎么治、日报与大屏还有什么毛病——「都做了」。
+
+| 改动 | 落点 | 说明 |
+|---|---|---|
+| 抖音详情 NameError 修复 | `vendor/MediaCrawler/media_platform/douyin/client.py` 顶部补 `import config` | 12-04 加楼中楼下钻时引用了 `config.CRAWLER_MAX_SUB_COMMENT_PAGES` 却没导模块，**带回复的评论一进子评论就抛 `NameError`，整条 `get_comments` 任务被丢弃**（三批日志共 36 次）。这是「详情通道脆弱」的第一因，不是风控 |
+| 抖音详情降档 | `risk_control.PROFILES` 新增 `detail_dy`（24s 上限 / 8 片 / 片间 240s）；`collect_social.DETAIL_PROFILE_BY_PLATFORM` 映射 `dy→detail_dy` | `dy:detail` 累计 52 次熔断，形态 `blocked` → `216` 硬封 → `timeout`；原 18/12/180 对抖音太激进 |
+| 抖音熔断后不再自我连击 | `risk_control.TRIP_BACKOFF_MIN` + `trip_backoff_sec()`；`collect_social.crawl_by_ids()` 在片间 sleep 之后判退避 | 12-08 03:10:02 失败、03:11:06 又起一轮（64 秒），刚被封就再敲一次，只会把封禁窗口拉长。现按 marker 给 10~60s 最小等待，期间直接跳过并计 `backoff_skipped` |
+| 采集脚本报错告警 | `health_check._code_error_state()` | 扫 `logs/*_crawl_detail.log` 最后一轮，命中 `Traceback/NameError/…` 即进 `[告警]`。这类 bug 以前只写在日志里，没人看 |
+| 官媒属地判定失灵 | `config/sites.yaml`：`sxtygdy.local_policy: text → always` | 实测 `--dry-run` 抓到的全是本地新闻（「一夜清冰除雪」「太原地铁2号线」），但标题不带「太原」→ 154 帖只 44 条属地。广电稿标题天然不带地名，只能按「站即属地」判 |
+| 官媒属地失灵监控 | `health_check._site_local_blind_state(runs=3)` | 某源最近 3 轮「窗口内 ≥5 帖、属地 0 条」即报，跳过 `tier=央媒`（央媒走全国稿，标题常无地名，属正常） |
+| 官媒双实例并发 | `site_collect._acquire_site_flock()` + 重写 `_acquire_site_lock()` | 原锁是 check-then-write 的 TOCTOU，08:00:00 与 08:00:02 两实例同时起、各跑一轮 tynews。现加 `msvcrt.locking` 内核锁（进程退出自动释放），占位文件改 `O_CREAT|O_EXCL` 原子创建 |
+| 终版不再绕开网页 | `run_final_report.ps1` 去掉 `--no-web` | 12-07 网页 1250 帖 / 负面 10 条全单帖，终版 1202 帖 / 8 事件含 2 个多帖，当天最重要的「小店区农民工讨薪」在网页上根本不存在。终版才是权威口径 |
+| 负面榜单去噪 | `report.py`：`WARN_MIN_HEAT` 2→30、`WARN_MAX_UNGROUPED` 10→3；单帖过滤留 `risk 高` / 上热搜 的例外；低热单帖改口径说明 | 近 14 天负面事件 100 个里 76 个是单帖（热度 2~13），榜单被散帖顶满、真事件被挤掉 |
+| 熔断文案「命中 未知」 | `report._breaker_alerts()` 改从 `trip_log` 按同 `ts` 取 marker | 原来读 `last_marker`，熔断恢复后被清空 → 报告头出现「命中 未知」 |
+| 事件名规范化 | `report._norm_ev_name()`（去句末标点、30 字截断），作用于事件池 | 100 个事件名里 31 个是整句带句号，标题像正文 |
+| 台账补情感/风险列 | `report.py` 台账表 + `web/index.html` 台账表 | 14 条里混着「烈士寻亲成功」「城市形象推介」这类正向事件，读者把台账当待办清单。情感/风险按 eid 从 `events` 表取，无 eid 给 `-` |
+| 大屏单日徽标 | `web/index.html::wallEvCard()` + `body.wall .badge.od` | 普通视图已有「仅 1 天」，大屏只有「新增/第N天」，领导看不出是只烧了一天 |
+| 评论覆盖不足降级措辞 | `report.py` 第五章前 | 12-07 评论已判 174/973（18%），仍在按全量口吻写「网友观点」。现 <30% 明确标注「仅代表已判评论倾向，不能视为整体态度」 |
+
+验证：6 个 py 文件 `ast.parse` 通过（`py_compile` 因 pycache 权限失败）、前端脚本括号配对均衡；12-07 实跑重渲 → 网页 1202 帖、负面 3 条、低热隐藏 19；台账 13 条已带情感/风险；报告出现「评论样本覆盖 174/973（18%）」降级提示。
+
+**仍未做**：抖音单 IP 无代理（`config/proxy.yaml` `enabled: false`，换 IP 才是根治）、大屏白天无当日数据、`cnr/people` 分页无收益（页已覆盖 48h，产量低是站本身日更 3 条级别）。
+
+---
+
 ## 二、日常巡检顺序
 
 1. **昨夜全量**：`logs/full_*.log` 尾部有无 `=== 全量爬取结束 ===`；对应简报 `reports/{前一日}-full点批次-简报.md` 是否更新；`run_log` 有 `brief` 与 `push` 行。

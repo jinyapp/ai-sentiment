@@ -64,8 +64,10 @@ EVENTS_WINDOW_TOL_S = 90 * 60
 
 # 负面预警逐帖清单的最低展示热度：热度 0/1（近零互动）视为噪音，不进报告。
 # 多帖归组的“事件”不受此阈值限制——多帖共指同一事件本身即是信号（如暴雨预警 8 帖）。
-WARN_MIN_HEAT = 2
-WARN_MAX_UNGROUPED = 10  # 未归组负面帖最多展示条数（按热度取 Top）
+WARN_MIN_HEAT = 30   # 单帖负面入榜门槛（2026-12-08 由 2 提到 30）：2 分的门槛等于不设，
+# 近 14 天负面榜 76% 是 1 帖、热度 2~13 的抖音单条，把「今日 8 个负面事件」撑成假警报。
+# 风险=高 或 命中同城热搜的单帖不受此限（宁可多列，不能漏掉真事）。
+WARN_MAX_UNGROUPED = 3   # 未归组负面单帖最多展示条数（原 10，同样为了不让单帖占满榜单）
 
 # 官媒直采（platform='site'）停摆判定阈值（2026-12-03）。计划任务每 2 小时一轮，
 # 超过该小时数既没有成功运行、也没有新稿入库，即判「没在采」。
@@ -237,8 +239,15 @@ def _breaker_alerts(ws: str, we: str) -> list[str]:
         plat, _, phase = key.partition(":")
         if phase not in _PHASE_CN:
             continue
+        # 2026-12-08：取 trip_log 里这一条熔断的标记。原来读 last_marker，熔断恢复后
+        # 会被清成 None，报告就写成「命中 未知」（12-07 那条其实是 timeout）。
+        _mk = ""
+        for _t in (v.get("trip_log") or []):
+            if str(_t.get("ts") or "")[:16] == ts[:16]:
+                _mk = str(_t.get("marker") or "")
+        _mk = _mk or str(v.get("last_marker") or "")
         out.append(f"{_PLAT_CN.get(plat, plat)}{_PHASE_CN[phase]}采集熔断"
-                   f"（{ts[5:16]} 命中 {v.get('last_marker') or '未知'}，"
+                   f"（{ts[5:16]} 命中 {_mk or '未知'}，"
                    f"该轮后续分片被跳过，正文可能缺失）")
     return out
 
@@ -831,6 +840,20 @@ def _load_cm_analysis(conn, day: str) -> None:
         }
 
 
+def _norm_ev_name(name) -> str:
+    """事件名规范化（2026-12-08）：去句末标点、压空白、超长截断。
+
+    LLM 归组时经常直接把摘要句当事件名（"太原业主装修踩坑，吐槽多家装修公司
+    报价陷阱及设计不合理。"），表格里一格放不下，同一事件隔天重述后名字还会变。
+    这里只做「去掉句末标点 + 30 字截断」，不改语义；摘要仍完整保留在 summary。
+    """
+    s = re.sub(r"\s+", " ", str(name or "")).strip()
+    s = s.rstrip("。．.！!？?；;，,、…")
+    if len(s) > 30:
+        s = s[:29].rstrip("，,、;；") + "…"
+    return s
+
+
 def _ev_spans(e: dict) -> int:
     """事件跨了几个自然日（2026-12-08）。
 
@@ -854,7 +877,7 @@ def _ev_json(e: dict) -> dict:
     h = e.get("hot")
     _span = _ev_spans(e) if e.get("eid") else 0
     return {
-        "name": e.get("name", ""),
+        "name": _norm_ev_name(e.get("name")),
         "source": e.get("source", ""),
         "sentiment": e.get("sentiment", ""),
         "risk": e.get("risk", ""),
@@ -1919,6 +1942,9 @@ def build_report(conn, day: str, now: datetime | None = None,
         # 2026-11-06：events.json 里的单帖高热事件（single=True/仅 1 帖）标「单帖」，
         # 不能冒充「多帖归组」——读者据此判断事件是否多源扩散。
         e["source"] = "单帖" if (e.get("post_count") == 1 or e.get("single")) else "多帖归组"
+        # 2026-12-08：事件名规范化（去句末标点、截断）。LLM 常把整句摘要当名字，
+        # 近 100 个负面事件里 31 个带句号、超 40 字，标题栏和台账读起来像正文。
+        e["name"] = _norm_ev_name(e.get("name"))
         llm_pids.update(p["id"] for p in e["posts"])
     # 事件级属地继承（2026-11-09）：LLM 归组看内容，正文无属地词的帖（转载/外地
     # 网友评本地事件）随已确认属地的事件并入展示；属地区统计（ty_posts 口径）不变。
@@ -1956,6 +1982,11 @@ def build_report(conn, day: str, now: datetime | None = None,
         e["source"] = "单帖"
         singles_all.append(e)
     pool = llm_evs + topic_evs + singles_all
+    # 单帖事件的「名字」其实就是帖文首句，常带句号（2026-12-08）：表格里和归组事件
+    # 并排时更像正文。统一过一遍 _norm_ev_name（不动话题名，榜上标题要原样）。
+    for _e in singles_all:
+        if _e.get("source") == "单帖":
+            _e["name"] = _norm_ev_name(_e.get("name"))
     if signals:
         apply_hot(pool, signals)
 
@@ -2055,10 +2086,25 @@ def build_report(conn, day: str, now: datetime | None = None,
     neg_low_n = 0
     kept: list[dict] = []
     for e in neg_local:
-        if e.get("source") == "单帖" and e["heat"] < WARN_MIN_HEAT:
+        if (e.get("source") == "单帖" and e["heat"] < WARN_MIN_HEAT
+                and not str(e.get("risk") or "").startswith("高")
+                and not e.get("hot")):
             neg_low_n += 1
             continue
         kept.append(e)
+    # 同名单帖合并（2026-12-08）：同一件事被拆成两条「单帖」时会以完全相同的名字
+    # 各占一行（12-07「实名举报北京升运建筑公司拖欠农民工工资」出现两次）。
+    _seen_single: dict[str, dict] = {}
+    _dedup: list[dict] = []
+    for e in kept:
+        if e.get("source") == "单帖":
+            _k = re.sub(r"\s+", "", str(e.get("name") or ""))
+            _hit = _seen_single.get(_k)
+            if _hit is not None:
+                continue
+            _seen_single[_k] = e
+        _dedup.append(e)
+    kept = _dedup
     single_cnt = sum(1 for e in kept if e.get("source") == "单帖")
     warn_evs = sorted(
         [e for e in kept if e.get("source") != "单帖"]
@@ -2139,8 +2185,9 @@ def build_report(conn, day: str, now: datetime | None = None,
             e["_cms"] = _event_comments(conn, e)
             lines += _event_block(i, e, e["_cms"])
         if neg_low_n:
-            lines.append(f"> 另有 {neg_low_n} 条热度 {WARN_MIN_HEAT - 1} 及以下的负面单帖"
-                         f"（近零互动）未展示。")
+            lines.append(f"> 另有 {neg_low_n} 条负面单帖互动热度低于 {WARN_MIN_HEAT}"
+                         f"（单条视频/帖、未成事件）未单列——不表示没有负面，"
+                         f"只表示没到可研判的量级。")
             lines.append("")
 
     # 关注事件：帖子正文命中太原属地，但 LLM 判定事件主体不在本地（如本地媒体
@@ -2217,8 +2264,19 @@ def build_report(conn, day: str, now: datetime | None = None,
                       "> 只列尚未平息的事件。状态口径：🔥发酵中＝当日仍有新帖；"
                       "🌡降温中＝当日无新帖但近 3 天内有。已平息（超 3 天无新帖）的不进本表。"
                       "「首现」为首次采集到该事件的日期与时刻，「持续」按自然日计。", "",
-                      "| 事件 | 状态 | 首现 | 已持续 | 累计帖 | 累计热度 | 峰值日 | 近 5 日新帖 | 代表帖 |",
-                      "|---|---|---|---|---|---|---|---|---|"]
+                      "| 事件 | 情感 | 风险 | 状态 | 首现 | 已持续 | 累计帖 | 累计热度 | 峰值日 | 近 5 日新帖 | 代表帖 |",
+                      "|---|---|---|---|---|---|---|---|---|---|---|"]
+            # 2026-12-08：台账补情感/风险列。原来只有「状态」，14 条里混着「烈士寻亲成功」
+            # 「城市形象推介」这类正向事件，读者把台账当日待办清单。
+            _eid_meta: dict[int, tuple[str, str]] = {}
+            try:
+                for _r in conn.execute(
+                        "SELECT id, sentiment, risk FROM events "
+                        f"WHERE id IN ({','.join('?' * len(ledger_items))})",
+                        [int(v["eid"]) for v in ledger_items]):
+                    _eid_meta[int(_r[0])] = (str(_r[1] or ""), str(_r[2] or ""))
+            except sqlite3.Error:
+                pass
             for v in ledger_items:
                 recent_txt = (" · ".join(f"{r['day'][5:]}:{r['n']}"
                                          for r in reversed(v.get("recent") or [])) or "-")
@@ -2229,8 +2287,10 @@ def build_report(conn, day: str, now: datetime | None = None,
                 peak = f"{_pd[0][5:]}（{_pd[1]}）" if _pd else "-"
                 _fs = (v.get("first_seen") or "")[11:16]
                 first = f"{v['first_day']}" + (f" {_fs}" if _fs else "")
+                _sent, _risk = _eid_meta.get(int(v["eid"]), ("", ""))
                 lines.append(
-                    f"| {_esc(v['name'])} | {_STATUS_CN.get(v['status'], v['status'])} "
+                    f"| {_esc(v['name'])} | {_sent or '-'} | {_risk or '-'} "
+                    f"| {_STATUS_CN.get(v['status'], v['status'])} "
                     f"| {first} | {v['day_index']} 天 | {v['cum_posts']} | {v['cum_heat']} "
                     f"| {peak} | {recent_txt} | {link} |")
             # 口径注（2026-12-03 起保留）：读者会把「累计帖数」当全网讨论量。实测 12-01
@@ -2354,6 +2414,13 @@ def build_report(conn, day: str, now: datetime | None = None,
     if not gate_ok:
         lines += [f"> 🔴 分析覆盖率仅 {cov:.0%}（{total_a}/{len(ty_posts)}），下段研判基于"
                   f"不完整样本，不构成当期风险结论。", ""]
+    # 评论覆盖降级（2026-12-08）：评论已判 < 30% 时，下面这段「网友观点」其实只看到
+    # 一小撮评论（12-07 为 174/973=18%），却仍按全量口吻写"网友普遍认为"，误导性很强。
+    _cov_c = (cm_judged / comments_n) if comments_n else None
+    if _cov_c is not None and _cov_c < 0.30:
+        lines += [f"> ⚠️ 评论样本覆盖 {cm_judged}/{comments_n}（{_cov_c:.0%}），"
+                  f"不足三成，下段观点聚类**仅代表已判评论的倾向，不能视为网友整体态度**；"
+                  f"如需引用请以具体帖文为准。", ""]
     insight = _llm_insight(conn, ty_posts, analyzed, day)
     lines += [insight, ""]
 

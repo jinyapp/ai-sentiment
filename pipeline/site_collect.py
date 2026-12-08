@@ -64,6 +64,10 @@ LOG_PATH = ROOT / "logs" / "site_collect.log"
 # logs/.crawl.lock（官媒与它们解耦，不能因为跑批就让官媒停摆），单开一把短锁。
 SITE_LOCK = ROOT / "logs" / ".site.lock"
 SITE_LOCK_STALE_HOURS = 1.5   # 单轮实测 ~40s，1.5h 足够兜住卡死
+# 真正互斥靠这把 OS 文件锁（2026-12-08）：标记文件 + O_EXCL 仍有「两个实例同时
+# 走接管分支」的窗口，msvcrt.locking 是内核锁，进程在跑就一定抢不到。
+SITE_FLOCK = ROOT / "logs" / ".site.flock"
+_site_flock_handle = None
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 TIME_FMT = "%Y-%m-%d %H:%M:%S"
@@ -976,39 +980,86 @@ def run_source(conn, cfg: dict, sess: requests.Session, hours: int,
     return stat
 
 
+def _acquire_site_flock() -> bool:
+    """拿 logs\\.site.flock 的内核文件锁（进程退出自动释放）。"""
+    global _site_flock_handle
+    try:
+        SITE_FLOCK.parent.mkdir(parents=True, exist_ok=True)
+        if not SITE_FLOCK.exists():
+            SITE_FLOCK.touch()
+        f = open(SITE_FLOCK, "r+b")
+    except OSError as exc:
+        log(f"[lock] 文件锁不可用（{exc}），退回标记锁")
+        return True
+    try:
+        import msvcrt
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        f.close()
+        return False
+    except ImportError:      # 非 Windows：无内核锁，靠标记锁
+        pass
+    _site_flock_handle = f   # 一直持有到进程退出
+    return True
+
+
 def _acquire_site_lock() -> bool:
     """官媒采集并发互斥。拿不到锁返回 False（调用方直接退出 0，不算失败）。
 
-    复用 crawl_common 的 pid 存活探测：锁 mtime 超 SITE_LOCK_STALE_HOURS，或锁内
-    pid 进程已死（含 pid 被复用），都按崩溃残留覆盖，避免一个死实例把官媒永久钉住。
+    2026-12-08：改成「先原子占位再判残留」。原实现是「先 Test-Path 再 write」，
+    08:00:00 与 08:00:02 两个实例同时启动（两个进程都还没落锁）时双双通过检查，
+    同一轮把 7 家站各抓两遍（日志里 08:00:27 与 08:00:33 各一轮 tynews）。
+    现在用 O_CREAT|O_EXCL 建文件，谁建成功谁独占，输家读到的必然是赢家写的锁。
     """
     from crawl_common import lock_owner_alive, parse_lock_content
 
-    if SITE_LOCK.exists():
-        try:
-            age_h = max(0.0, (time.time() - SITE_LOCK.stat().st_mtime) / 3600.0)
-        except OSError:
-            age_h = 0.0
-        try:
-            content = SITE_LOCK.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            content = ""
-        info = parse_lock_content(content)
-        alive = lock_owner_alive(content)
-        released = "released=1" in content
-        if not released and age_h < SITE_LOCK_STALE_HOURS and alive is not False:
-            log(f"[lock] 已有另一官媒采集在跑（pid={info['pid']}，{age_h:.2f}h 前写入，"
-                f"存活探测 {'不可判定' if alive is None else '进程存活'}），本次跳过")
-            return False
-        if released:
-            pass  # 上一轮正常释放，直接接管，无需告警
-        else:
-            log(f"[lock] 覆盖残留锁（pid={info['pid']}，{age_h:.2f}h，存活={alive}）")
+    # ① 内核级互斥：抢不到说明确实有实例在跑，直接退出
+    if not _acquire_site_flock():
+        log("[lock] 另一官媒采集进程正持有文件锁，本次跳过")
+        return False
+
     SITE_LOCK.parent.mkdir(parents=True, exist_ok=True)
     started = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    payload = f"pid={os.getpid()}\nlabel=site_collect\nstarted={started}\n"
+
     try:
-        SITE_LOCK.write_text(f"pid={os.getpid()}\nlabel=site_collect\n"
-                             f"started={started}\n", encoding="utf-8")
+        fd = os.open(SITE_LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        fd = None
+    except OSError as exc:  # 锁写不进去也不能阻断采集
+        log(f"[lock] 写锁失败（忽略）: {exc}")
+        return True
+
+    if fd is not None:
+        try:
+            os.write(fd, payload.encode("utf-8"))
+        finally:
+            os.close(fd)
+        return True
+
+    # 已有锁：判是不是残留（崩溃/正常释放/进程已死）
+    try:
+        age_h = max(0.0, (time.time() - SITE_LOCK.stat().st_mtime) / 3600.0)
+    except OSError:
+        age_h = 0.0
+    try:
+        content = SITE_LOCK.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        content = ""
+    info = parse_lock_content(content)
+    alive = lock_owner_alive(content)
+    released = "released=1" in content
+    if not released and age_h < SITE_LOCK_STALE_HOURS and alive is not False:
+        log(f"[lock] 已有另一官媒采集在跑（pid={info['pid']}，{age_h:.2f}h 前写入，"
+            f"存活探测 {'不可判定' if alive is None else '进程存活'}），本次跳过")
+        return False
+    if released:
+        pass  # 上一轮正常释放，直接接管，无需告警
+    else:
+        log(f"[lock] 覆盖残留锁（pid={info['pid']}，{age_h:.2f}h，存活={alive}）")
+    try:
+        SITE_LOCK.write_text(payload, encoding="utf-8")
     except OSError as exc:  # 锁写不进去也不能阻断采集
         log(f"[lock] 写锁失败（忽略）: {exc}")
     return True

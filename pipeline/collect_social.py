@@ -221,7 +221,7 @@ MC_RUN_TIMEOUT = 6 * 3600
 DETAIL_PROFILE = "detail"
 # 平台级覆盖（2026-12-08）：微博评论端点比抖音更敏感，单独再降一档
 # （8 帖/片、28s/帖、片间 300s）。没列出的平台仍走 DETAIL_PROFILE。
-DETAIL_PROFILE_BY_PLATFORM = {"wb": "detail_wb"}
+DETAIL_PROFILE_BY_PLATFORM = {"wb": "detail_wb", "dy": "detail_dy"}
 
 # --platform 短名 -> jsonl 目录名（MediaCrawler AsyncFileWriter 的 platform 字符串；
 # tt=今日头条走自带 pipeline/toutiao.py 无登录搜索，目录名与短名一致）
@@ -710,6 +710,14 @@ def crawl_by_ids(platform: str, id_or_urls: list[str],
     # 片间停顿（2026-11-09）：detail 是逐帖请求评论，连续几十个请求贴合平台风控窗口。
     # 放在循环开头、冷却/预算判定之前 —— 睡醒后再判，看到的才是最新状态。
     gap_sec = float(rc_ctl.section("breaker", prof).get("detail_gap_sec", 0) or 0)
+    # 失败退避（2026-12-08）：上一轮刚熔断就别立刻再来一次（12-08 03:10 → 03:11 的连击）。
+    _wait, _marker = rc_ctl.trip_backoff_sec(platform)
+    if _wait > 0:
+        print(f"[crawl-byids] {platform}: 上一轮熔断（{_marker or '未知'}）还需退避 "
+              f"{_wait / 60:.0f} 分钟，本轮不起子进程")
+        if stats_out is not None:
+            stats_out.setdefault("backoff_skipped", f"{_marker}:{_wait}s")
+        return 0
     breaker = rc_ctl.breaker()
     breaker.begin_run(platform, "detail")
     budget = rc_ctl.Budget.minutes(

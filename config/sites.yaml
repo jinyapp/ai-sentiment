@@ -58,7 +58,10 @@ sources:
       - {id: '1231', name: 民生}
     params:
       pageSize: '50'
-    local_policy: text
+    # 2026-12-08：整站改 always。它是太原台自家频道，稿子天然属地，
+    # 但标题常写「全市铃停公交增至111条」「大运路打通工程」——不含「太原」二字，
+    # 按 text 判会被整批判成非属地（实测 154 帖里只 44 条判属地，27%）。
+    local_policy: always
     window_hours: 48
     fetch_detail: false      # 电视稿件正文多为视频播放器，无文字稿，标题即事件
     enabled: true
