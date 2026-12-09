@@ -82,8 +82,9 @@ input[type=text]:focus{outline:2px solid #cfe0f3;outline-offset:-1px}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px}
 label.sw{font-size:12px;color:var(--ink-3);display:flex;gap:5px;align-items:center}
 </style>
+<link rel="stylesheet" href="/console.css">
 </head>
-<body>
+<body data-page="gov">
 <header>
   <h1>事件治理台</h1>
   <span class="status" id="stat">就绪</span>
@@ -383,5 +384,6 @@ doSearch();
 checkStatus();
 if (location.hash.startsWith("#e")) openEvent(+location.hash.slice(2));
 </script>
+<script src="/console.js"></script>
 </body>
 </html>

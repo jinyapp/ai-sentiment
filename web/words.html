@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>词表看板 · 太原舆情控制台</title>
+<link rel="stylesheet" href="/console.css">
+</head>
+<body data-page="words">
+<div class="wrap">
+  <h1>词表看板</h1>
+  <div class="sub">只读。这里看结构、看命中，改词仍然改 <code>config/word_sources.yaml</code> 再跑 sync。</div>
+
+  <div class="kpis" id="kpis"></div>
+
+  <div class="card">
+    <h2>词库结构 <span class="n">config/word_sources.yaml → wordlibs</span></h2>
+    <div id="libs"></div>
+    <div class="note" id="mtimes"></div>
+  </div>
+
+  <div class="card">
+    <h2>疑似零产出（属地搜索词，近 30 天 0 条）</h2>
+    <div id="sug"></div>
+  </div>
+
+  <div class="card">
+    <h2>低产观察 <span class="n">产帖量后 25%，只作提示，不自动停用</span></h2>
+    <div id="weak"></div>
+    <div class="note" id="hint"></div>
+  </div>
+
+  <div class="card">
+    <h2>属地词产帖排行 <span class="n">近 30 天，升序（越靠前越冷）</span></h2>
+    <div id="ranked"></div>
+  </div>
+
+  <div class="card">
+    <h2>其它段落 <span class="n">themes / topics / topic_vocab / trendradar</span></h2>
+    <div id="sections"></div>
+  </div>
+</div>
+<script src="/console.js"></script>
+<script>
+function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]})}
+function tbl(head, rows, empty){
+  if(!rows.length) return '<div class="empty">'+esc(empty||"暂无数据")+'</div>';
+  return '<table><thead><tr>'+head.map(function(h){return '<th>'+h+'</th>'}).join('')+
+    '</tr></thead><tbody>'+rows.join('')+'</tbody></table>';
+}
+fetch('/api/words').then(function(r){return r.json()}).then(function(d){
+  var libs=d.libs||[], sug=d.suggestions||[], weak=d.weak||[], ranked=d.ranked||[];
+  document.getElementById('kpis').innerHTML =
+    '<div class="kpi"><div class="t">词库总数</div><div class="v">'+libs.length+' <small>个</small></div></div>'+
+    '<div class="kpi"><div class="t">属地搜索词</div><div class="v">'+ranked.length+' <small>词</small></div></div>'+
+    '<div class="kpi"><div class="t">近30天零产出</div><div class="v">'+(d.suggestion_total||0)+' <small>词</small></div></div>'+
+    '<div class="kpi"><div class="t">低产观察（后25%）</div><div class="v">'+(d.weak_total||0)+' <small>词</small></div></div>';
+
+  document.getElementById('libs').innerHTML=tbl(['词库','文件','词数','近30天命中','零产出'],
+    libs.map(function(l){
+      return '<tr><td><code>'+esc(l.key)+'</code></td><td>'+esc(l.file)+'</td><td class="num">'+l.words+
+        '</td><td class="num">'+(l.search? (l.hit+' / '+l.words) : '<span style="color:var(--ink-3)">分类词，不参与搜索</span>')+
+        '</td><td class="num">'+(l.search? l.zero : '—')+'</td></tr>';
+    }));
+  var m=d.mtimes||{};
+  document.getElementById('mtimes').textContent='更新时间：'+Object.keys(m).map(function(k){return k+' '+m[k]}).join('；');
+
+  document.getElementById('sug').innerHTML=tbl(['关键词','子类','词类型','档位','标准词','备注'],
+    sug.map(function(s){
+      return '<tr><td><b>'+esc(s.word)+'</b></td><td>'+esc(s.kind)+'</td><td>'+esc(s.type)+'</td><td>'+esc(s.level)+
+        '</td><td>'+esc(s.std)+'</td><td>'+esc(s.note||'')+'</td></tr>';
+    }),'没有零产出词（近 30 天每个属地词都带回帖子）');
+
+  document.getElementById('weak').innerHTML=tbl(['关键词','子类','档位','近30天产帖'],
+    weak.map(function(s){
+      return '<tr><td>'+esc(s.word)+'</td><td>'+esc(s.kind)+'</td><td>'+esc(s.level)+'</td><td class="num">'+s.hits+'</td></tr>';
+    }),'没有低产词');
+  document.getElementById('hint').textContent=d.hint||'';
+
+  var max=ranked.length?ranked[ranked.length-1].hits:1;
+  document.getElementById('ranked').innerHTML=tbl(['关键词','子类','档位','近30天产帖',''],
+    ranked.map(function(s){
+      return '<tr><td>'+esc(s.word)+'</td><td>'+esc(s.kind)+'</td><td>'+esc(s.level)+
+        '</td><td class="num">'+s.hits+'</td><td style="width:45%"><div class="bar"><i style="width:'+
+        (max? (s.hits/max*100).toFixed(0):0)+'%"></i></div></td></tr>';
+    }));
+
+  var sec=d.sections||{}, meta=d.meta||{};
+  document.getElementById('sections').innerHTML=tbl(['段落','条目数'],[
+    '<tr><td>themes（主题组）</td><td class="num">'+sec.themes+'</td></tr>',
+    '<tr><td>topics（议题组）</td><td class="num">'+sec.topics+'</td></tr>',
+    '<tr><td>topic_vocab（议题共享词）</td><td class="num">'+sec.topic_vocab+'</td></tr>',
+    '<tr><td>trendradar（热榜组）</td><td class="num">'+sec.trendradar+'</td></tr>'
+  ])+'<div class="note">真源版本 '+(meta.version||'—')+'，标注更新 '+(meta.updated||'—')+'。改完记得：<code>python scripts/sync_word_sources.py apply</code>，再用 <code>check</code> 验漂移。</div>';
+}).catch(function(e){
+  document.querySelector('.sub').innerHTML='<span class="err">加载失败：'+esc(e)+'</span>';
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>采集运行 · 太原舆情控制台</title>
+<link rel="stylesheet" href="/console.css">
+</head>
+<body data-page="crawl">
+<div class="wrap">
+  <h1>采集运行</h1>
+  <div class="sub">每天各平台采了多少、失败在哪一步。默认看今天，可改日期回看。</div>
+
+  <div class="card" style="display:flex;gap:10px;align-items:center">
+    <label>日期 <input type="date" id="day" style="font:inherit;padding:3px 6px;border:1px solid var(--line-strong);border-radius:6px;background:var(--panel)"></label>
+    <button id="reload" style="font:inherit;font-size:12.5px;padding:5px 11px;border-radius:6px;border:1px solid var(--line-strong);background:var(--panel);cursor:pointer">刷新</button>
+    <span class="note" id="asof" style="margin:0"></span>
+  </div>
+
+  <div class="kpis">
+    <div class="kpi"><div class="t">批次任务</div><div class="v" id="k-jobs">—</div></div>
+    <div class="kpi"><div class="t">今日入库帖</div><div class="v" id="k-posts">—</div></div>
+    <div class="kpi"><div class="t">失败/风控片</div><div class="v" id="k-fail">—</div></div>
+    <div class="kpi"><div class="t">评论抓取</div><div class="v" id="k-cm">—</div></div>
+  </div>
+
+  <div class="card" id="alerts-card" style="display:none">
+    <h2>需要注意</h2>
+    <div id="alerts"></div>
+  </div>
+
+  <div class="card">
+    <h2>批次任务 <span class="n">sentiment.db · job_runs</span></h2>
+    <div id="jobs"></div>
+  </div>
+
+  <div class="card">
+    <h2>平台产量 <span class="n">posts.collected_at，对比前一日</span></h2>
+    <div id="posts"></div>
+  </div>
+
+  <div class="card">
+    <h2>出口与失败 <span class="n">logs/egress_chunks.jsonl</span></h2>
+    <div id="egress"></div>
+    <div id="failures" style="margin-top:10px"></div>
+  </div>
+
+  <div class="card">
+    <h2>评论抓取 <span class="n">comment_crawl_log：期望 vs 实得，止损原因</span></h2>
+    <div id="comments"></div>
+    <div id="reasons" style="margin-top:10px"></div>
+  </div>
+</div>
+<script src="/console.js"></script>
+<script>
+function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]})}
+function tbl(head, rows, empty){
+  if(!rows.length) return '<div class="empty">'+esc(empty||"暂无数据")+'</div>';
+  return '<table><thead><tr>'+head.map(function(h){return '<th>'+h+'</th>'}).join('')+
+    '</tr></thead><tbody>'+rows.join('')+'</tbody></table>';
+}
+var dayEl=document.getElementById('day');
+function today(){var d=new Date();return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')}
+dayEl.value=today();
+
+function load(){
+  var day=dayEl.value||today();
+  document.getElementById('asof').textContent='查询 '+day;
+  fetch('/api/crawl?day='+encodeURIComponent(day)).then(function(r){return r.json()}).then(function(d){
+    var jobs=d.jobs||[], posts=d.posts||[], eg=d.egress||[];
+    document.getElementById('k-jobs').textContent=jobs.length;
+    var tot=posts.reduce(function(a,p){return a+p.n},0);
+    document.getElementById('k-posts').innerHTML=tot+' <small>条</small>';
+    var fails=(d.failures||[]).length;
+    document.getElementById('k-fail').innerHTML=fails+' <small>片</small>';
+    if(fails) document.getElementById('k-fail').parentNode.className='kpi warn';
+
+    document.getElementById('jobs').innerHTML=tbl(['任务','状态','rc','开始','结束','说明'],
+      jobs.map(function(j){
+        var cls=j.status==='done'?'pos':(j.status==='failed'?'bad':'warn');
+        return '<tr><td><code>'+esc(j.job)+'</code></td><td><span class="tag '+cls+'">'+esc(j.status)+'</span></td>'+
+          '<td class="num">'+esc(j.rc)+'</td><td>'+esc((j.started_at||'').slice(11))+'</td><td>'+esc((j.ended_at||'').slice(11))+
+          '</td><td>'+esc(j.reason||'')+'</td></tr>';
+      }),'这天没有批次记录');
+
+    var max=Math.max.apply(null,posts.map(function(p){return Math.max(p.n,p.prev)||0}).concat([1]));
+    document.getElementById('posts').innerHTML=tbl(['平台','当日','前一日','变化'],
+      posts.map(function(p){
+        var dlt=p.n-p.prev, arrow=dlt>0?'▲':(dlt<0?'▼':'—');
+        var cls=dlt<0?'bad':(dlt>0?'pos':'');
+        return '<tr><td>'+esc(p.platform)+'</td><td class="num">'+p.n+'</td><td class="num">'+p.prev+
+          '</td><td><span class="tag '+cls+'">'+arrow+' '+Math.abs(dlt)+'</span> '+
+          '<div class="bar" style="margin-top:4px"><i style="width:'+(p.n/max*100).toFixed(0)+'%"></i></div></td></tr>';
+      }),'这天没有入库');
+
+    document.getElementById('egress').innerHTML=tbl(['平台','出口','片数','手机 MB','失败片'],
+      eg.map(function(x){
+        return '<tr><td>'+esc(x.platform)+'</td><td><span class="tag '+(x.egress==='phone'?'warn':'')+'">'+esc(x.egress||'—')+
+          '</span></td><td class="num">'+x.runs+'</td><td class="num">'+(x.phone_mb||0).toFixed(1)+'</td><td class="num">'+x.fail+'</td></tr>';
+      }),'这天没有分片台账');
+
+    var fr=(d.failures||[]);
+    document.getElementById('failures').innerHTML=fr.length?('<div class="note">失败分片明细（前 30 条）</div>'+
+      tbl(['时间','平台','阶段','片','出口','rc','标记','备注'],fr.map(function(r){
+        return '<tr><td>'+esc((r.ts||'').slice(11))+'</td><td>'+esc(r.platform)+'</td><td>'+esc(r.stage)+
+          '</td><td>'+esc(r.chunk)+'</td><td>'+esc(r.egress||'—')+'</td><td class="num">'+esc(r.rc)+
+          '</td><td>'+esc(r.marker||'—')+'</td><td>'+esc(r.note||'')+'</td></tr>';
+      }))):'';
+
+    document.getElementById('comments').innerHTML=tbl(['平台','帖数','期望评论','实得','熔断'],
+      (d.comments||[]).map(function(c){
+        return '<tr><td>'+esc(c.platform)+'</td><td class="num">'+c.posts+'</td><td class="num">'+(c.expected||0)+
+          '</td><td class="num">'+(c.fetched||0)+'</td><td class="num">'+(c.breaker||0)+'</td></tr>';
+      }),'这天没有评论采集记录');
+    document.getElementById('reasons').innerHTML=(d.comment_reasons||[]).length?'<div class="note">止损原因分布</div>'+
+      tbl(['平台','原因','帖数'],(d.comment_reasons||[]).map(function(r){
+        return '<tr><td>'+esc(r.platform)+'</td><td>'+esc(r.reason||'（正常跑完）')+'</td><td class="num">'+r.n+'</td></tr>';
+      })):'';
+
+    var al=d.alerts||[];
+    document.getElementById('alerts-card').style.display=al.length?'':'none';
+    document.getElementById('alerts').innerHTML=al.map(function(a){return '<div class="err">· '+esc(a)+'</div>'}).join('');
+  }).catch(function(e){
+    document.getElementById('asof').innerHTML='<span class="err">加载失败：'+esc(e)+'</span>';
+  });
+}
+document.getElementById('reload').addEventListener('click',load);
+dayEl.addEventListener('change',load);
+load();
+</script>
+</body>
+</html>

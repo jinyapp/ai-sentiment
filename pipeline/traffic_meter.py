@@ -187,24 +187,30 @@ def phone_usage(save: bool = True) -> dict:
     cur = phone_bytes()
     used = float(st.get("used") or 0)
     last = st.get("last")
+    days = st.get("days") if isinstance(st.get("days"), dict) else {}
+    today = time.strftime("%Y-%m-%d")
     if st.get("month") != month:
-        used, last = 0.0, None            # 换月：重新计
+        used, last, days = 0.0, None, {}    # 换月：重新计
     if cur is not None:
         if isinstance(last, int) and cur >= last:
-            used += cur - last
+            delta = cur - last
+            used += delta
+            # 按天记账（流量页画趋势用）；只保留本月
+            days[today] = float(days.get(today) or 0) + delta
         # cur < last：网卡重插/计数清零，本片增量算不出来，直接以当前值为新基线
         last = cur
     if save:
         try:
             PHONE_STATE.parent.mkdir(parents=True, exist_ok=True)
             PHONE_STATE.write_text(json.dumps(
-                {"month": month, "used": used, "last": last}), encoding="utf-8")
+                {"month": month, "used": used, "last": last, "days": days}), encoding="utf-8")
         except OSError:
             pass
     used_gb = used / (1024 ** 3)
     return {"month": month, "used_gb": used_gb, "quota_gb": quota,
             "exceeded": bool(quota > 0 and used_gb >= quota),
-            "last_gb": (last or 0) / (1024 ** 3)}
+            "last_gb": (last or 0) / (1024 ** 3),
+            "days": {d: round(v / (1024 ** 3), 4) for d, v in sorted(days.items())}}
 
 
 def phone_reset() -> float:

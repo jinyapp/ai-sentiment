@@ -35,6 +35,7 @@ from urllib.parse import parse_qs, urlparse
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "pipeline"), str(ROOT / "scripts")]
 
+import console_api as con  # noqa: E402
 import event_alias as ea  # noqa: E402
 import event_review as er  # noqa: E402
 import llm  # noqa: E402 —— 端点展示与切换（config/llm.yaml）
@@ -44,6 +45,26 @@ QUEUE_FILE = er.QUEUE_JSON   # 与 nightly 共用同一个缓存文件
 
 _lock = threading.Lock()
 _state = {"running": False, "msg": "空闲", "at": ""}
+
+_CTYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+           ".js": "application/javascript; charset=utf-8", ".json": "application/json; charset=utf-8",
+           ".png": "image/png", ".svg": "image/svg+xml", ".ico": "image/x-icon"}
+
+
+def _static_file(path: str):
+    """把 URL 路径映射到 web/ 下的文件；越界或后缀不在白名单就返回 None。"""
+    rel = path.lstrip("/")
+    if not rel or ".." in rel.replace("\\", "/").split("/"):
+        return None
+    f = (WEB / rel).resolve()
+    try:
+        f.relative_to(WEB.resolve())
+    except ValueError:
+        return None
+    ctype = _CTYPES.get(f.suffix.lower())
+    if not ctype or not f.is_file():
+        return None
+    return f, ctype
 
 
 # ---------------------------------------------------------------- 业务包装
@@ -191,6 +212,13 @@ class Handler(BaseHTTPRequestHandler):
             if not f.exists():
                 return self._send(500, b"gov.html missing", "text/plain; charset=utf-8")
             return self._send(200, f.read_bytes(), "text/html; charset=utf-8")
+        # 控制台静态资源（2026-12-09）：/traffic.html、/crawl.html、/words.html、
+        # /console.css，以及日报大屏要的 /data/reports.js。只允许 web/ 下的白名单后缀。
+        if path != "/" and not path.startswith("/api/"):
+            hit = _static_file(path)
+            if hit:
+                f, ctype = hit
+                return self._send(200, f.read_bytes(), ctype)
         try:
             if path == "/api/queue":
                 return self._json(_queue_payload())
@@ -219,6 +247,12 @@ class Handler(BaseHTTPRequestHandler):
                 # 当前端点 + 全部候选（含存活），页面顶部标签与「系统」页共用
                 return self._json({"current": llm.current(),
                                    "endpoints": llm.endpoints()})
+            if path == "/api/traffic":
+                return self._json(con.traffic_payload())
+            if path == "/api/crawl":
+                return self._json(con.crawl_payload((qs.get("day") or [""])[0] or None))
+            if path == "/api/words":
+                return self._json(con.words_payload())
         except (KeyError, ValueError) as exc:
             return self._json({"error": f"{type(exc).__name__}: {exc}"}, 400)
         except Exception as exc:  # noqa: BLE001

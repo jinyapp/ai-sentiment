@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>流量与出口 · 太原舆情控制台</title>
+<link rel="stylesheet" href="/console.css">
+</head>
+<body data-page="traffic">
+<div class="wrap">
+  <h1>流量与出口</h1>
+  <div class="sub">手机流量花在哪、为什么走手机、额度还剩多少。<span id="asof"></span></div>
+
+  <div class="kpis">
+    <div class="kpi" id="k-used"><div class="t">本月手机流量</div><div class="v">—</div></div>
+    <div class="kpi" id="k-left"><div class="t">额度剩余</div><div class="v">—</div></div>
+    <div class="kpi" id="k-proxy"><div class="t">分流代理 7891</div><div class="v">—</div></div>
+    <div class="kpi" id="k-today"><div class="t">今日采集阶段合计</div><div class="v">—</div></div>
+  </div>
+
+  <div class="card">
+    <h2>月度额度 <span class="n">config/network.yaml quota_gb</span></h2>
+    <div class="bar" id="quota-bar"><i style="width:0"></i></div>
+    <div class="note" id="quota-note">—</div>
+    <div id="days" style="margin-top:10px"></div>
+  </div>
+
+  <div class="card">
+    <h2>出口分工 <span class="n">config/egress.yaml</span></h2>
+    <table id="slots"></table>
+    <div class="note" id="policy"></div>
+  </div>
+
+  <div class="card">
+    <h2>分片台账 · 近 7 天 <span class="n">logs/egress_chunks.jsonl</span></h2>
+    <div id="chunks"></div>
+  </div>
+
+  <div class="card">
+    <h2>手机出口按域名 <span class="n">logs/netbind_stats.json（代理启动后累计）</span></h2>
+    <div id="domains"></div>
+  </div>
+
+  <div class="card">
+    <h2>今日阶段用量 <span class="n">logs/traffic_stages.jsonl</span></h2>
+    <div id="stages"></div>
+  </div>
+
+  <div class="card">
+    <h2>最近分片明细</h2>
+    <div id="recent"></div>
+  </div>
+</div>
+<script src="/console.js"></script>
+<script>
+function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]})}
+function mb(n){return (n==null?"—":Number(n).toFixed(n<10?2:1))}
+function tbl(head, rows, empty){
+  if(!rows.length) return '<div class="empty">'+esc(empty||"暂无数据")+'</div>';
+  return '<table><thead><tr>'+head.map(function(h){return '<th>'+h+'</th>'}).join('')+
+    '</tr></thead><tbody>'+rows.join('')+'</tbody></table>';
+}
+
+fetch('/api/traffic').then(function(r){return r.json()}).then(function(d){
+  var q=d.quota||{}, used=q.used_gb||0, quota=q.quota_gb||0;
+  document.getElementById('asof').textContent=' '+(q.month||'');
+  var ku=document.getElementById('k-used');
+  ku.querySelector('.v').innerHTML=mb(used)+' <small>GB / '+(quota||'不限额')+'</small>';
+  var left=Math.max(0,quota-used), kl=document.getElementById('k-left');
+  kl.querySelector('.v').innerHTML=(quota?mb(left):'—')+' <small>GB</small>';
+  if(q.exceeded){ kl.className='kpi bad'; } else if(quota&&left/quota<0.25){ kl.className='kpi warn'; }
+  var pr=d.proxy||{}, kp=document.getElementById('k-proxy');
+  kp.querySelector('.v').innerHTML=pr.alive?'<span class="tag pos">在跑</span>':'<span class="tag bad">未启动</span>';
+  kp.querySelector('.v').innerHTML+=' <small>pid '+(pr.pid||'—')+'</small>';
+  if(!pr.alive) kp.className='kpi bad';
+
+  var todayMb=(d.stages_today||[]).reduce(function(a,x){return a+(x.mb||0)},0);
+  document.getElementById('k-today').querySelector('.v').innerHTML=mb(todayMb)+' <small>MB</small>';
+
+  var pct=quota?Math.min(100,used/quota*100):0;
+  var bar=document.querySelector('#quota-bar i');
+  bar.style.width=pct+'%'; bar.className=pct>=100?'bad':(pct>75?'warn':'');
+  document.getElementById('quota-note').textContent =
+    quota ? ('已用 '+mb(used)+' GB，占额度 '+pct.toFixed(1)+'%；超额后 xhs 与兜底槽位自动退回直连（防烧光套餐）。')
+          : '未配置额度（quota_gb: 0 表示不限额）。';
+
+  var days=q.days||{}, keys=Object.keys(days).sort();
+  var max=Math.max.apply(null,keys.map(function(k){return days[k]}).concat([0.01]));
+  document.getElementById('days').innerHTML = keys.length ? '<table><thead><tr><th>日期</th><th>GB</th><th style="width:55%"></th></tr></thead><tbody>'+
+    keys.map(function(k){var v=days[k];return '<tr><td>'+k+'</td><td class="num">'+mb(v*1024)+' MB</td><td><div class="bar"><i style="width:'+(v/max*100).toFixed(0)+'%"></i></div></td></tr>'}).join('')+
+    '</tbody></table>' : '<div class="empty">本月还没有按天记录（跑一批采集后就有了）</div>';
+
+  document.getElementById('slots').innerHTML='<thead><tr><th>槽位</th><th>平台</th><th class="num">窗口样本</th><th class="num">失败率</th><th>状态</th></tr></thead><tbody>'+
+    (d.slots||[]).map(function(s){
+      var st=s.blocked?'<span class="tag bad">封禁至 '+esc(s.blocked_until)+'</span>':
+        (s.n? '<span class="tag pos">正常</span>' : '<span class="tag">无样本</span>');
+      return '<tr><td><code>'+esc(s.id)+'</code>'+(s.direct?' <span class="tag">直连</span>':'')+'</td><td>'+esc((s.platforms||[]).join("/")||"—")+
+        '</td><td class="num">'+s.n+'</td><td class="num">'+(s.n?((s.rate*100).toFixed(0)+'%'):'—')+'</td><td>'+st+'</td></tr>';
+    }).join('')+'</tbody>';
+  document.getElementById('policy').innerHTML=(d.policy||[]).map(function(p){return '· '+esc(p)}).join('<br>');
+
+  var c=d.chunks_7d||[];
+  document.getElementById('chunks').innerHTML=tbl(['平台','出口','片数','手机 MB','失败片','风控标记'],
+    c.map(function(x){
+      var mk=Object.keys(x.markers||{}).map(function(k){return k+'×'+x.markers[k]}).join('、');
+      return '<tr><td>'+esc(x.platform)+'</td><td><span class="tag '+(x.egress==='phone'?'warn':'')+'">'+esc(x.egress||'—')+'</span></td>'+
+        '<td class="num">'+x.runs+'</td><td class="num">'+mb(x.phone_mb)+'</td><td class="num">'+x.fail+'</td><td>'+esc(mk||'—')+'</td></tr>';
+    }),'近 7 天没有分片台账（埋点今晚批次起生效）');
+
+  var dom=d.domains||{}, hosts=dom.hosts||{}, hk=Object.keys(hosts).slice(0,15);
+  document.getElementById('domains').innerHTML = hk.length ?
+    '<div class="note">自 '+esc(dom.since||'—')+' 起累计 '+mb(dom.total_mb)+' MB / '+(dom.requests||0)+' 个连接</div>'+
+    tbl(['域名','MB','连接数'], hk.map(function(h){
+      return '<tr><td>'+esc(h)+'</td><td class="num">'+mb(hosts[h].mb)+'</td><td class="num">'+hosts[h].req+'</td></tr>';
+    })) : '<div class="empty">代理还没有统计（重启代理后才有；--stats 可命令行看）</div>';
+
+  document.getElementById('stages').innerHTML=tbl(['阶段','次数','MB','耗时(分)'],
+    (d.stages_today||[]).map(function(s){
+      return '<tr><td>'+esc(s.stage)+'</td><td class="num">'+s.runs+'</td><td class="num">'+mb(s.mb)+'</td><td class="num">'+mb(s.minutes)+'</td></tr>';
+    }),'今日还没有阶段打点');
+
+  document.getElementById('recent').innerHTML=tbl(['时间','平台','阶段','片','出口','手机 MB','rc','标记'],
+    (d.chunk_recent||[]).map(function(r){
+      return '<tr><td>'+esc((r.ts||'').slice(5))+'</td><td>'+esc(r.platform)+'</td><td>'+esc(r.stage)+'</td><td>'+esc(r.chunk)+
+        '</td><td>'+esc(r.egress||'—')+'</td><td class="num">'+mb(r.phone_mb)+'</td><td class="num">'+esc(r.rc)+
+        '</td><td>'+esc(r.marker||'—')+'</td></tr>';
+    }),'暂无');
+}).catch(function(e){
+  document.querySelector('.sub').innerHTML='<span class="err">数据加载失败：'+esc(e)+'</span>';
+});
+</script>
+</body>
+</html>
