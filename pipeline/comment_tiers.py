@@ -49,7 +49,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import risk_control as rc_ctl  # noqa: E402
 from db import get_conn, log_run, now_iso  # noqa: E402
-from collect_social import crawl_by_ids, ingest_platform  # noqa: E402
+from collect_social import (DETAIL_PROFILE, DETAIL_PROFILE_BY_PLATFORM,  # noqa: E402
+                           crawl_by_ids, ingest_platform)
 
 # detail 通道的评论页码大小（估算请求量用；实际由平台接口决定）
 PAGE_SIZE = {"dy": 20, "wb": 20, "xhs": 10, "tt": 20}
@@ -146,15 +147,38 @@ def select_tiers(conn, day: str, platforms: list[str] | None = None) -> dict:
         elif b0 <= i <= b1:
             out["base"].append({**r, "_cap": _cap_of("base")})
 
+    # base 分平台截断（2026-12-09）：预算按 (档位, 平台) 各给一份，但帖量不分平台。
+    # 12-09 实测 base·dy 108 帖＝14 片、每片 11.5 分，90 分预算只够 8 片，剩下 6 片
+    # 在到点后被弃；而被弃的长尾帖实采 1.1 条评论/帖（deep 档 28 条/帖）。
+    # 先按平台截断，再叠跨平台的 max_posts_per_day，被砍的进 random 档抽样。
+    dropped: list[dict] = []
+    per_pf = (cfg.get("base") or {}).get("max_posts_per_platform") or {}
+    if per_pf:
+        kept: list[dict] = []
+        kept_n: dict[str, int] = {}
+        for r in out["base"]:
+            lim = per_pf.get(r["platform"])
+            if lim is not None and kept_n.get(r["platform"], 0) >= int(lim):
+                dropped.append(r)
+                continue
+            kept_n[r["platform"]] = kept_n.get(r["platform"], 0) + 1
+            kept.append(r)
+        if dropped:
+            print(f"[tiers] base 分平台截断：丢弃 {len(dropped)} 帖"
+                  f"（上限 {per_pf}），余 {len(kept)} 帖")
+        out["base"] = kept
+
     # base 超上限：按分截断，超出的部分随机补少量，保证长尾没被「按分静默丢弃」
     base_max = int((cfg.get("base") or {}).get("max_posts_per_day", 200) or 0)
     if base_max and len(out["base"]) > base_max:
         head, tail = out["base"][:base_max], out["base"][base_max:]
+        dropped += tail
+        out["base"] = head
+    if dropped:
         rnd = cfg.get("random") or {}
         n = int(rnd.get("size", 20) or 0) if rnd.get("enabled", True) else 0
-        pick = random.Random(day).sample(tail, min(n, len(tail))) if n else []
+        pick = random.Random(day).sample(dropped, min(n, len(dropped))) if n else []
         cap_rand = int(rnd.get("cap", 10) or 10)
-        out["base"] = head
         out["rand"] = [{**r, "_cap": cap_rand} for r in pick]
 
     for t in out:
@@ -217,12 +241,42 @@ def _pages_est(platform: str, n: int) -> int:
     return max(1, -(-max(n, 0) // ps))
 
 
+def _detail_minutes(platform: str, rows: list[dict], sub: bool,
+                    sec_page: float) -> tuple[float, int]:
+    """单平台本档的实际耗时（分钟，含片间停顿）与页数。
+
+    2026-12-09 修正：旧式只算 pages×sec_per_page，把 detail 通道真正的两大开销
+    全漏了 ——「单帖间隔」throttle.crawl_max_sleep_sec（dy 24s / wb 28s）和
+    「片间」detail_gap_sec + inter_run_sleep（dy 240+60~90s、wb 300+60~90s）。
+    12-09 实测 base·dy 108 帖 14 片：旧式估 32 分、实际 154 分，干跑一直以为
+    90 分预算够用，于是每晚都停在半路还以为是风控。这里按 crawl_by_ids 的真实
+    节奏复算：每帖 = 页数×sec_per_page + 固定开销 + 一次单帖间隔；片间 = 停顿+抖动。
+
+    校准（12-08/12-09 实测）：base·dy 8 帖 1 页/帖 → 8×18 + 8×(3+24) = 360s 采集
+    + 240s 片间 + 75s 抖动 ≈ 11.2 分，与日志里 11.5 分/片吻合。
+    """
+    prof = DETAIL_PROFILE_BY_PLATFORM.get(platform, DETAIL_PROFILE)
+    per_page = sec_page * (3.0 if sub else 1.0)
+    t = rc_ctl.section("throttle", prof)
+    sleep_s = float(t.get("crawl_max_sleep_sec", 5) or 0)
+    inter = (float(t.get("inter_run_sleep_sec", 8) or 0)
+             + float(t.get("inter_run_jitter_sec", 7) or 0) / 2.0)
+    b = rc_ctl.section("breaker", prof)
+    chunk_size = max(1, int(b.get("detail_chunk_size", 12) or 12))
+    gap = float(b.get("detail_gap_sec", 0) or 0)
+    pages = sum(_pages_est(r["platform"], min(r["cc"], r["_cap"])) for r in rows)
+    crawl = pages * per_page + len(rows) * (PER_POST_OVERHEAD_S + sleep_s)
+    n_chunks = -(-len(rows) // chunk_size)
+    return (crawl + max(0, n_chunks - 1) * (gap + inter)) / 60.0, pages
+
+
 def estimate(sel: dict) -> dict:
     """按档估算：帖数 / 标称 / 预计抓 / 页数 / 预计分钟。
 
     翻页耗时取 paging.sec_per_page（默认 18s/页，12-04 实测）。开着楼中楼的档
     按 ×3 估——每个带回复的主楼都要单独发请求，实测 24 页≈35 分钟就是这么来的。
-    干跑用这个数判断「今晚跑不跑得完」，别拿 1.5 秒/页的假数自我安慰。
+    片间停顿与单帖间隔按平台档案计入（见 _detail_minutes），干跑的数才对得上
+    真实日志；对不上的话「预算够不够」永远判断错。
     """
     paging = tiers_cfg().get("paging") or {}
     sec_page = float(paging.get("sec_per_page", 18) or 18)
@@ -233,21 +287,20 @@ def estimate(sel: dict) -> dict:
             continue
         ex = sum(r["cc"] for r in rows)
         plan_n = sum(min(r["cc"], r["_cap"]) for r in rows)
-        pages = sum(_pages_est(r["platform"], min(r["cc"], r["_cap"])) for r in rows)
         sub = bool((tiers_cfg().get(tier) or {}).get("sub_comments", False))
-        per_page = sec_page * (3.0 if sub else 1.0)
-        minutes = (pages * per_page + len(rows) * PER_POST_OVERHEAD_S) / 60.0
+        by_pf: dict[str, int] = {}
+        minutes = 0.0
+        pages = 0
+        for r in rows:
+            by_pf[r["platform"]] = by_pf.get(r["platform"], 0) + 1
+        for pf in by_pf:
+            m, p = _detail_minutes(pf, [r for r in rows if r["platform"] == pf],
+                                   sub, sec_page)
+            minutes += m        # 预算是按平台各给一份的，故各平台耗时相加
+            pages += p
         out[tier] = {"posts": len(rows), "expected": ex, "planned": plan_n,
-                     "pages": pages, "minutes": minutes,
-                     "by_platform": _by_platform(rows)}
+                     "pages": pages, "minutes": minutes, "by_platform": by_pf}
     return out
-
-
-def _by_platform(rows: list[dict]) -> dict:
-    d: dict[str, int] = {}
-    for r in rows:
-        d[r["platform"]] = d.get(r["platform"], 0) + 1
-    return d
 
 
 def print_plan(day: str, sel: dict, est: dict) -> None:
@@ -270,6 +323,20 @@ def print_plan(day: str, sel: dict, est: dict) -> None:
     pct = planned * 100.0 / max(total_expected, 1)
     print(f"{'合计':<6}{total_posts:<6}{total_expected:<8}{planned:<8}{pages:<7}{minutes:>6.1f} 分")
     print(f"           覆盖率 {planned}/{total_expected} = {pct:.0f}%（旧口径 12-03 为 12%）")
+
+    # 预算对账（2026-12-09）：估算里加了片间停顿之后，这里直接判「跑不跑得完」。
+    # 预算按 (档位,平台) 各给一份，故逐档比，不拿合计比。
+    budget = float(_cfg().get("backfill_budget_min", 90) or 0)
+    if budget:
+        for tier in TIER_ORDER:
+            e = est.get(tier)
+            if not e:
+                continue
+            over = e["minutes"] - budget
+            if over > 0:
+                share = budget / e["minutes"]
+                print(f"           ⚠ {tier} 预计 {e['minutes']:.0f} 分 > 单批预算 "
+                      f"{budget:.0f} 分：约 {share * 100:.0f}% 能跑完，其余到点弃片")
 
     for head_tier in ("full", "full2"):
         head = sel.get(head_tier) or []

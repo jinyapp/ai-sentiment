@@ -990,8 +990,20 @@ def crawl_by_ids(platform: str, id_or_urls: list[str],
     worst = st["worst_rc"]
     if worst == 0:
         done = st["chunks_done"]
-        print(f"[crawl-byids] {platform}: {done}/{len(chunks)} 片完成（{len(ids)} 条）"
-              + (f"，熔断跳过 {st['chunks_skipped']} 片" if st["chunks_skipped"] else ""))
+        # 弃片原因分开写（2026-12-09）：旧版只要 chunks_skipped 非零就一律印
+        # 「熔断跳过 N 片」，12-09 base·dy 明明是预算到点弃的 6 片，日志却记成熔断，
+        # 交接里据此判成「出口被限流」，整整查错方向一晚。
+        if st["chunks_skipped"]:
+            if st["budget_hit"]:
+                why = "预算到点弃"
+            elif st["breaker_tripped"]:
+                why = "熔断跳过"
+            else:
+                why = "平台冷却跳过"
+            tail = f"，{why} {st['chunks_skipped']} 片"
+        else:
+            tail = ""
+        print(f"[crawl-byids] {platform}: {done}/{len(chunks)} 片完成（{len(ids)} 条）{tail}")
     return 4 if (worst == 0 and st["chunks_skipped"] == len(chunks)) else worst
 
 
