@@ -120,6 +120,99 @@ def stage(label: str, batch: str = ""):
                   f"/ 合计 {row['total_mb']} MB（{dt}s）")
 
 
+# ─────────────────── 手机流量月度额度（2026-12-09）───────────────────
+# 目的：手机热点只承载「少而关键」的请求（xhs、wb-T3），但代码写错/重跑/平台反复
+# 触发时仍可能把套餐烧光。这里按月累计手机网卡的计费字节，超额度就让出口选择把
+# 手机代理这条线整体跳过（采集退回直连），本月底/手动 --phone-reset 才恢复。
+# 口径：手机网卡 recv+sent 累计字节的增量（读 .NET GetIPStatistics，与 egress_lib
+# 同一数据源）；网卡重插导致计数清零时按「归零重算」处理，不虚增。
+PHONE_STATE = ROOT / "logs" / "phone_quota.json"
+
+_PHONE_PS = (
+    "$n=[System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | "
+    "Where-Object { $_.OperationalStatus -eq 'Up' -and ($_.Description -match "
+    "'Apple Mobile Device|Remote NDIS|RNDIS|Mobile Broadband|WWAN|Cellular' -or "
+    "$_.Name -match 'USB|手机') } | Select-Object -First 1; "
+    "if($n){ $s=$n.GetIPStatistics(); \"$($s.BytesReceived) $($s.BytesSent)\" } else { '0 0' }"
+)
+
+
+def phone_bytes() -> int | None:
+    """手机网卡累计收发字节（rx+tx）；网卡不在/读不到返回 None。"""
+    try:
+        r = subprocess.run(
+            [_ps_exe(), "-NoProfile", "-NonInteractive", "-Command", _PHONE_PS],
+            capture_output=True, text=True, timeout=20,
+            encoding="utf-8", errors="replace")
+        parts = (r.stdout or "").strip().split()
+        if len(parts) == 2:
+            return int(parts[0]) + int(parts[1])
+    except Exception as exc:  # noqa: BLE001 —— 额度判断失败不影响采集
+        print(f"[traffic] 手机网卡计数读取失败（忽略）: {exc}")
+    return None
+
+
+def _quota_gb() -> float:
+    """config\\network.yaml 的 quota_gb；0/缺省 = 不限额。"""
+    try:
+        import yaml
+
+        cfg = yaml.safe_load((ROOT / "config" / "network.yaml").read_text(encoding="utf-8")) or {}
+        return float(cfg.get("quota_gb") or 0)
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def phone_usage(save: bool = True) -> dict:
+    """本月手机流量用量与额度。
+
+    返回 {month, used_gb, quota_gb, exceeded, last_gb}；额度为 0 时 exceeded 恒 False。
+    只在进程真的发起请求时调用（每片一次），开销可忽略。
+    """
+    month = time.strftime("%Y-%m")
+    quota = _quota_gb()
+    st = {}
+    try:
+        raw = json.loads(PHONE_STATE.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            st = raw
+    except (OSError, ValueError):
+        st = {}
+
+    cur = phone_bytes()
+    used = float(st.get("used") or 0)
+    last = st.get("last")
+    if st.get("month") != month:
+        used, last = 0.0, None            # 换月：重新计
+    if cur is not None:
+        if isinstance(last, int) and cur >= last:
+            used += cur - last
+        # cur < last：网卡重插/计数清零，本片增量算不出来，直接以当前值为新基线
+        last = cur
+    if save:
+        try:
+            PHONE_STATE.parent.mkdir(parents=True, exist_ok=True)
+            PHONE_STATE.write_text(json.dumps(
+                {"month": month, "used": used, "last": last}), encoding="utf-8")
+        except OSError:
+            pass
+    used_gb = used / (1024 ** 3)
+    return {"month": month, "used_gb": used_gb, "quota_gb": quota,
+            "exceeded": bool(quota > 0 and used_gb >= quota),
+            "last_gb": (last or 0) / (1024 ** 3)}
+
+
+def phone_reset() -> float:
+    """手动清零本月用量（换套餐/换卡/误算时用）。"""
+    st = {"month": time.strftime("%Y-%m"), "used": 0.0, "last": phone_bytes()}
+    try:
+        PHONE_STATE.parent.mkdir(parents=True, exist_ok=True)
+        PHONE_STATE.write_text(json.dumps(st), encoding="utf-8")
+    except OSError:
+        pass
+    return 0.0
+
+
 def report(batch: str | None = None, tail: int = 0) -> str:
     """按阶段汇总（同一阶段多次运行合并），供批次末尾打印/人工复核。"""
     if not STAGE_LOG.exists():
@@ -161,6 +254,18 @@ def report(batch: str | None = None, tail: int = 0) -> str:
 
 if __name__ == "__main__":
     import sys
+
+    if "--phone-usage" in sys.argv:
+        u = phone_usage(save=False)
+        print(f"[phone] {u['month']} 已用 {u['used_gb']:.2f} GB"
+              + (f" / 额度 {u['quota_gb']:.0f} GB" + ("（已超额，采集将退回直连）"
+                                                      if u["exceeded"] else "（正常）")
+                 if u["quota_gb"] else "（未设额度）"))
+        sys.exit(0)
+    if "--phone-reset" in sys.argv:
+        phone_reset()
+        print("[phone] 本月手机流量计数已清零")
+        sys.exit(0)
 
     b = None
     if "--batch" in sys.argv:

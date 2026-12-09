@@ -232,6 +232,25 @@ def _ensure_local_proxy(url: str) -> bool:
     return False
 
 
+def _phone_quota_ok() -> bool:
+    """本月手机流量额度是否还没用完（config\\network.yaml 的 quota_gb，0=不限额）。
+
+    超额后手机出口整条跳过 → 采集退回直连，等换月或 `traffic_meter.py --phone-reset`。
+    """
+    try:
+        import traffic_meter
+
+        u = traffic_meter.phone_usage()
+        if u.get("exceeded"):
+            print(f"[net] 手机流量本月已用 {u['used_gb']:.1f}/{u['quota_gb']:.0f} GB → "
+                  f"本片不走手机（清零：traffic_meter.py --phone-reset）")
+            return False
+        return True
+    except Exception as exc:  # noqa: BLE001 —— 额度判断失败不能拦采集
+        print(f"[net] 手机额度检查失败（按可用处理）：{type(exc).__name__}: {exc}")
+        return True
+
+
 def _proxy_env(platform: str, stage: str | None = None) -> dict | None:
     """该平台走哪条出口 → 厂商 env。
 
@@ -243,9 +262,12 @@ def _proxy_env(platform: str, stage: str | None = None) -> dict | None:
     if picked:
         _PROXY_PICKED[platform] = picked["id"]
         if picked["url"]:
-            # 本机代理（手机流量）探测：127.0.0.1 的 slot 必须先活着，否则整片采集只是
-            # 白挨一轮连接拒绝（2026-12-09 分流改造）。死了就当这条 slot 不存在。
-            if _is_local_proxy(picked["url"]) and not _ensure_local_proxy(picked["url"]):
+            # 本机代理（手机流量）两道闸（2026-12-09）：
+            # ① 月度额度：本月手机流量已超 quota_gb 就直接不走手机（防重跑烧光套餐）；
+            # ② 存活探测：代理没起就自愈拉一次，拉不起来当这条 slot 不存在。
+            if _is_local_proxy(picked["url"]) and not _phone_quota_ok():
+                _PROXY_PICKED.pop(platform, None)
+            elif _is_local_proxy(picked["url"]) and not _ensure_local_proxy(picked["url"]):
                 print(f"[net] slot={picked['id']} 本地代理不在（net_split.ps1 start？）→ 改用直连/默认出口")
                 _PROXY_PICKED.pop(platform, None)
             else:
