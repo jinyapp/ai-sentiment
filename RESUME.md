@@ -402,3 +402,8 @@ wsl.exe -d Ubuntu-22.04 -u root -- systemctl start vllm
 - 闸门：`collect_social._phone_quota_ok()` 在 `_proxy_env` 里先于「代理存活探测」判断——超额则整条手机 slot 跳过，xhs/wb-T3 自动退回直连，等换月或手动清零。自测：模拟 used=11GB/quota=10GB 后 xhs、wb/T3 均返回 None（直连），`--phone-reset` 后恢复。
 - dy：`config\egress.yaml` 增 `dy-main-office`（直连）+ `dy-phone-fallback`（7891），靠 ip_guard 封禁顺延实现「被风控时切手机跑一轮」；注意 dy 历史空结果根因是指纹/签名而非 IP，故仅兜底不常态。自测：模拟 dy-main-office 封禁 60 分钟后 `pick("dy")` 落到 dy-phone-fallback。
 - 现状槽位顺序：xhs-phone → wb-t3-phone(stages T3) → wb-main-office → wb-phone-fallback → dy-main-office → dy-phone-fallback。
+
+### 一之九（2026-12-09）方案 A 落地：wb 不再跨出口 + 兜底延迟 20 分钟
+- 用户拍板 A：wb 全回办公（含 T3），手机只留给 xhs 与兜底，消除「同账号短时换运营商」的 IP 跳变。`config\egress.yaml` 删 `wb-t3-phone`，现为 xhs-phone → wb-main-office → wb-phone-fallback → dy-main-office → dy-phone-fallback。
+- 兜底延迟：`ip_guard` 新增 slot 字段 `fallback_after_min`（现 wb/dy 都设 20）；`report` 封禁时记 `blocked_at`；`pick` 遇到「前一条被封」+ 本 slot 要求延迟时，未满 20 分钟直接抛 EgressBlocked（该片跳过，不采也不换线），满 20 分钟才启用兜底。新增 `_parse_ts()`。
+- 自测：xhs→手机、wb(T3/main)→直连、dy→直连；模拟 wb-main-office 刚封 → EgressBlocked（提示 20 分钟后 16:57 才启用）；把 blocked_at 回拨 25 分钟 → 正常落到 wb-phone-fallback。
