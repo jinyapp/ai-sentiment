@@ -1,0 +1,18 @@
+# ===== 本机出口分流（2026-12-09）=====
+# 目标：舆情采集走手机流量，你自己用电脑（浏览器/飞书/远程）仍走办公有线。
+# 实现：pipeline\netbind.py 在 127.0.0.1:7891 起一个代理，出站 socket 绑到手机网卡 IP；
+#       不改路由表、不需管理员、不影响默认出口。
+# 起停：.\\scripts\\net_split.ps1 start | stop | status
+# 自检：.\.venv\\Scripts\\python.exe pipeline\\netbind.py --check
+
+# 手机网卡识别：按 IPv4 网段匹配（iOS 个人热点固定 172.20.10.x；Android USB 共享 192.168.42.x）
+phone_cidrs: ["172.20.10.", "192.168.42."]
+
+# 手动指定优先（留空=自动识别）；换手机/换网段时可在这里写死
+phone_ip: ""
+
+# 本地代理端口（collect_social 的 egress.yaml slot 里写 http://127.0.0.1:7891 即指到这里）
+port: 7891
+
+# 出口查询页
+check_url: "https://myip.ipip.net"

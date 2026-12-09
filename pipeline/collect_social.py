@@ -178,6 +178,26 @@ PROXY = _proxy_config()  # 模块加载时读取
 _PROXY_PICKED: dict[str, str] = {}   # platform -> slot id（本轮实际出口）
 
 
+def _is_local_proxy(url: str) -> bool:
+    """slot 是否指本机（127.0.0.1/localhost）——只有本机代理才做存活探测。"""
+    return any(h in str(url) for h in ("127.0.0.1", "localhost", "[::1]"))
+
+
+def _local_proxy_alive(url: str, timeout: float = 1.5) -> bool:
+    """本机代理端口能否连上（手机流量分流代理，见 pipeline/netbind.py）。"""
+    try:
+        import socket
+        from urllib.parse import urlsplit
+
+        u = urlsplit(str(url))
+        host, port = u.hostname or "127.0.0.1", u.port or 80
+        with socket.create_connection((host, port), timeout) as s:
+            s.close()
+        return True
+    except OSError:
+        return False
+
+
 def _proxy_env(platform: str) -> dict | None:
     """该平台走哪条出口 → 厂商 env。
 
@@ -189,12 +209,19 @@ def _proxy_env(platform: str) -> dict | None:
     if picked:
         _PROXY_PICKED[platform] = picked["id"]
         if picked["url"]:
-            return {
-                "MC_ENABLE_IP_PROXY": "1",
-                "MC_IP_PROXY_PROVIDER_NAME": "static",
-                "MC_STATIC_PROXY_URL": picked["url"],
-            }
-        return None                            # slot 显式直连
+            # 本机代理（手机流量）探测：127.0.0.1 的 slot 必须先活着，否则整片采集只是
+            # 白挨一轮连接拒绝（2026-12-09 分流改造）。死了就当这条 slot 不存在。
+            if _is_local_proxy(picked["url"]) and not _local_proxy_alive(picked["url"]):
+                print(f"[net] slot={picked['id']} 本地代理不在（net_split.ps1 start？）→ 改用直连/默认出口")
+                _PROXY_PICKED.pop(platform, None)
+            else:
+                return {
+                    "MC_ENABLE_IP_PROXY": "1",
+                    "MC_IP_PROXY_PROVIDER_NAME": "static",
+                    "MC_STATIC_PROXY_URL": picked["url"],
+                }
+        else:
+            return None                        # slot 显式直连
     if not PROXY["enabled"] or not PROXY["static_url"]:
         return None
     if platform not in PROXY["platforms"]:
