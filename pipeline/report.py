@@ -69,6 +69,11 @@ WARN_MIN_HEAT = 30   # 单帖负面入榜门槛（2026-12-08 由 2 提到 30）�
 # 风险=高 或 命中同城热搜的单帖不受此限（宁可多列，不能漏掉真事）。
 WARN_MAX_UNGROUPED = 3   # 未归组负面单帖最多展示条数（原 10，同样为了不让单帖占满榜单）
 
+# 报告层的「同一件事」合并，两条事件日期相隔超过这个天数就不并（2026-12-09）。
+# 气象通稿模板化，摘要字符二元组很容易过 0.30；不设日期闸门会把 10-26 和 11-04
+# 两场大风并成一张卡。7 天取的是「同一轮报道周期」，跨周的同名事件是复发不是并发。
+STORY_GAP_DAYS = 7
+
 # 官媒直采（platform='site'）停摆判定阈值（2026-12-03）。计划任务每 2 小时一轮，
 # 超过该小时数既没有成功运行、也没有新稿入库，即判「没在采」。
 # 起因：任务 ai-sentiment-site 自 2026-11-06 起从未注册成功，报告连续四周把
@@ -936,9 +941,31 @@ def _merge_same_story(evs: list[dict]) -> list[dict]:
         ca, cb = int(a.get("post_count") or 1), int(b.get("post_count") or 1)
         return ca == 1 or cb == 1 or (ca <= 30 and cb <= 30)
 
+    # 同一件事的否决条件（2026-12-09）：这套合并原来是纯文本证据，不看日期也不看
+    # 类型。气象通稿是模板化的，10-26 与 11-04 两场大风的摘要字符二元组 Jaccard
+    # 很容易超过 0.30，于是两张不同场次的预警卡会在报告里并成一张。
+    def _day(e):
+        return str(e.get("last_day") or e.get("first_day") or "")[:10]
+
+    def _not_same(a, b) -> bool:
+        ka, kb = str(a.get("ev_key") or ""), str(b.get("ev_key") or "")
+        if ka and kb and ka != kb:
+            return True                      # 键不同 = 确定两件事
+        ta, tb = str(a.get("ev_type") or ""), str(b.get("ev_type") or "")
+        if ta and tb and ta != tb:
+            return True                      # 类型不同不放行
+        try:
+            da, db = _day(a), _day(b)
+            if da and db and abs((date.fromisoformat(da)
+                                 - date.fromisoformat(db)).days) > STORY_GAP_DAYS:
+                return True                  # 隔了一周还同名的，是复发不是同一件事
+        except ValueError:
+            pass
+        return False
+
     for i in range(n):
         for j in range(i + 1, n):
-            _ok = _small_ok(evs[i], evs[j])
+            _ok = _small_ok(evs[i], evs[j]) and not _not_same(evs[i], evs[j])
             if not _ok:
                 continue
             if ents[i] & ents[j]:
