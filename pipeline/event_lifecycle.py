@@ -84,6 +84,12 @@ LLM_MAX_CAND = 30
 # （12-08 的「太原金屋大厦火灾及后续」vs 11-26 起、12-01 收尾的「太原金屋大厦火灾」，
 # 累计 229 帖被劈成 6 帖的新事件）。
 FOLLOWUP_DAYS = 30
+# 周期性/常驻话题（2026-12-09）：这类名字里的「专名」其实是话题模板，同一模板
+# 一个月能出现好几次而每次都是不同的事——大风蓝色预警、流感流行提示、高速管控、
+# 医疗纠纷、交通事故频发。回测近七周，不加这道闸门会多出 7 例误并。
+_RECUR_WORDS = ("预警", "提示", "通知", "通告", "管控", "管制", "频发", "纠纷", "整治",
+                "排查", "演练", "天气", "气象", "限行", "停水", "停电", "检修", "招聘",
+                "开学", "放假", "社保", "医保", "缴费")
 # 判专名时剔掉的通用词：剩下 >=3 字才算「同一座楼/同一家单位」这种硬证据。
 _GENERIC_TOKENS = ("太原市", "太原", "山西省", "山西", "小店区", "小店", "区", "市", "县",
                    "街道", "社区", "火灾", "事故", "爆炸", "坍塌", "中毒", "车祸", "案件",
@@ -314,6 +320,8 @@ def _match_followup(ev: dict, conn: sqlite3.Connection, day: str,
     name = str(ev.get("name") or "")
     if not name:
         return None
+    if any(w in name for w in _RECUR_WORDS):
+        return None          # 周期性话题，同名不同场次，交给 LLM 或各建一条
     exclude = exclude or set()
     best, best_s = None, 0.0
     for c in _followup_candidates(conn, day):
