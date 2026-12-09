@@ -32,6 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "pipeline")]
 
 DB_PATH = ROOT / "data" / "sentiment.db"
+QUEUE_JSON = ROOT / "data" / "gov_queue.json"   # 治理台待审队列缓存（夜里跑批刷新）
 
 import event_alias as ea  # noqa: E402
 from event_lifecycle import (  # noqa: E402
@@ -463,6 +464,18 @@ def automerge(conn, days: int = 14, apply: bool = False) -> list[dict]:
     return done
 
 
+def nightly(conn, days: int = 30) -> dict:
+    """夜里跑批用：先把够胆量的配对自动并掉，再重扫一遍把剩余配对写进队列缓存。
+
+    放在 events.py 之后、report.py 之前——合并要赶在晚报取值之前生效。
+    """
+    done = automerge(conn, days, apply=True)
+    rows = scan(conn, days, 80, use_llm=True)
+    QUEUE_JSON.parent.mkdir(parents=True, exist_ok=True)
+    QUEUE_JSON.write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
+    return {"merged": len(done), "queue": len(rows)}
+
+
 def remove_post(conn, event_id: int, post_id: str) -> dict:
     """把一条帖从事件里摘掉（只摘归属，帖子本身保留）。"""
     cur = conn.execute("DELETE FROM event_posts WHERE event_id=? AND post_id=?",
@@ -529,6 +542,9 @@ def main() -> int:
     p_undo = sub.add_parser("undo", help="撤销一次合并（按流水快照还原）")
     p_undo.add_argument("log_id", type=int)
 
+    p_night = sub.add_parser("nightly", help="跑批用：自动合并 + 刷新治理台队列")
+    p_night.add_argument("--days", type=int, default=30)
+
     p_log = sub.add_parser("merges", help="列出最近合并流水")
     p_log.add_argument("--limit", type=int, default=20)
 
@@ -555,6 +571,10 @@ def main() -> int:
                   + (f"  (log {r['log_id']}，可撤销)" if r.get("log_id") else "")
                   + (f"  错误：{r['error']}" if r.get("error") else ""))
         print(f"[automerge] {len(rows)} 对" + ("（已写库）" if args.apply else "（预演，加 --apply 才执行）"))
+        return 0
+    if args.cmd == "nightly":
+        r = nightly(conn, args.days)
+        print(f"[nightly] 自动合并 {r['merged']} 对；待审队列 {r['queue']} 对")
         return 0
     if args.cmd == "undo":
         print(json.dumps(undo_merge(conn, args.log_id), ensure_ascii=False))

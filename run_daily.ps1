@@ -45,6 +45,11 @@ $we = (Get-Date).Date.AddHours(20).AddMinutes(30).ToString("yyyy-MM-dd HH:mm:ss"
 # 新补进来的评论要判情绪，否则报告里全是「未判」。预算 400 条 ≈ 2 分钟，只判未判过的样本。
 & $py (Join-Path $root "pipeline\comment_analyze.py") --budget 400 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
 & $py (Join-Path $root "pipeline\events.py") --limit 300 --window-start $ws --window-end $we 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
+# 2026-12-09：事件治理收尾——把「模型判同 + 专名对得上 + 间隔≤7天 + 体量悬殊或都≤25帖」
+# 的配对直接并掉（每条都落 event_merge_log，可撤销），再把剩余待审配对写进
+# data\gov_queue.json 供治理台 http://127.0.0.1:8787 查看。必须排在 report.py 之前，
+# 合并才赶得上晚报取值。LLM 不可用时 scan 自动退化为纯规则队列，合并数变 0，不阻断晚报。
+& $py (Join-Path $root "scripts\event_review.py") nightly --days 30 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
 # 2026-11-16 二次检索扩展：事件确定后拿事件名回搜各平台（real_time 实时流、只采帖
 # 不采评论），相关新帖经规则+LLM 匹配挂回 event_posts 台账；评论由下一步 event_comments
 # 统一补采聚合。锁被占用/平台熔断只丢扩展结果，绝不阻断晚报。

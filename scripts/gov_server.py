@@ -39,7 +39,7 @@ import event_alias as ea  # noqa: E402
 import event_review as er  # noqa: E402
 
 WEB = ROOT / "web"
-QUEUE_FILE = ROOT / "data" / "gov_queue.json"
+QUEUE_FILE = er.QUEUE_JSON   # 与 nightly 共用同一个缓存文件
 
 _lock = threading.Lock()
 _state = {"running": False, "msg": "空闲", "at": ""}
