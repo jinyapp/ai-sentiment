@@ -310,14 +310,28 @@ CREATE TABLE IF NOT EXISTS topics (
 """
 
 
+def _needs_bootstrap() -> bool:
+    """库文件不存在或为 0 字节：这次连接要负责从零建库。"""
+    return (not DB_PATH.exists()) or DB_PATH.stat().st_size == 0
+
+
 def get_conn() -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    bootstrap = _needs_bootstrap()
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     # 并发读（爬取写入期间跑 report/events/analyze）不再 "database is locked"：
     # WAL 模式 + busy_timeout 30s（2026-08-28 补，防 03:00 全量 ingest 与晚报读写互锁）
     conn.execute("PRAGMA busy_timeout=30000")
-    conn.execute("PRAGMA journal_mode=WAL")
+    # 2026-12-09：本机实测对「0 字节新库」用 delete（默认）或 wal，
+    # CREATE TABLE 不报错但页写入被静默丢弃（schema_version 恒 0、文件仍 0 字节）；
+    # memory/off/persist/truncate 四种模式正常。既有库（含 WAL）读写一切正常，
+    # 所以只在新库初始化时绕开，建成后再维持 persist，不再切 WAL。
+    # 探针见 .tmp/_jr.py、_sqlprobe9.py（系统 winsqlite3 同样复现，非 Python 问题）。
+    if bootstrap:
+        conn.execute("PRAGMA journal_mode=persist")
+    else:
+        conn.execute("PRAGMA journal_mode=WAL")
     # 2026-10-21：排序/临时索引一律走内存，不落临时文件。
     # 事故：计划任务会话里 python tempfile 找不到可用临时目录（tempfile.gettempdir()
     # 抛 FileNotFoundError），analyze 的 `ORDER BY 热度 DESC` 需要外部排序 → 建不了
