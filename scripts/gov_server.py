@@ -1,15 +1,19 @@
-"""事件治理台（2026-12-09）：本机 127.0.0.1:8787，单人用，不做登录。
+"""事件治理台 + 运维控制台（2026-12-09）：本机 127.0.0.1:8787，单人用，不做登录。
 
 为什么单独起一个服务：治理动作（合并、判不同、摘帖、改标题）都要落库并重算事件，
 放在只读的 index.html 里做不到。这里也不做权限——只监听本机回环地址，
 别人从内网也连不上。
+
+2026-12-09 扩充为「控制台」：同一个端口静态服务 web/ 下的五张页面（大屏、治理、
+采集运行、流量与出口、词表看板），避免为只读页再开一个服务/端口。
 
 用法：
     python scripts/gov_server.py            # http://127.0.0.1:8787
     python scripts/gov_server.py --port 8790
 
 接口：
-    GET  /                     单页界面
+    GET  /                     日报大屏（web/index.html）
+    GET  /crawl.html /traffic.html /words.html /console.css /console.js   控制台页面
     GET  /api/queue            最近一次扫描的待审配对（缓存文件 data/gov_queue.json）
     POST /api/scan             重新扫描（后台线程，含模型判定时约 2-4 分钟）
     GET  /api/status           扫描进度
@@ -20,6 +24,11 @@
     POST /api/override         人工改判 {id, field, value}，value 为空表示清除
     POST /api/post             摘帖/加帖 {id, post_id, action}
     POST /api/alias            增删别名 {alias, event_id} / {alias, remove:true}
+    GET  /api/llm              当前模型端点 + 候选（含存活）
+    POST /api/llm              切换 {id: llama|strata|remote|auto, force?}
+    GET  /api/traffic          流量与出口（额度/阶段/分片/域名/槽位）
+    GET  /api/crawl?day=       采集运行（job_runs/平台产量/评论/失败分片）
+    GET  /api/words            词表看板（结构/产帖排行/零产出）
 """
 from __future__ import annotations
 
@@ -207,7 +216,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         u = urlparse(self.path)
         path, qs = u.path, parse_qs(u.query)
-        if path in ("/", "/index.html", "/gov.html"):
+        if path == "/":
+            # 首页给日报大屏（一打开就是今天的报告）；治理/采集/流量/词表在顶部导航里
+            f = WEB / "index.html"
+            if not f.exists():
+                f = WEB / "gov.html"
+            return self._send(200, f.read_bytes(), "text/html; charset=utf-8")
+        if path == "/gov.html":
             f = WEB / "gov.html"
             if not f.exists():
                 return self._send(500, b"gov.html missing", "text/plain; charset=utf-8")
