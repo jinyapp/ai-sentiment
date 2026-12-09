@@ -382,6 +382,26 @@ def _match_followup(ev: dict, conn: sqlite3.Connection, day: str,
     return int(best["id"]) if best else None
 
 
+def _recur_conflict(name: str, cand: dict, day: str | None) -> bool:
+    """周期性模板名的「同名不同期」闸门（2026-12-09）。
+
+    「太原大风蓝色预警」这类名字是话题模板，不是身份标识：同一个标题一个月能有
+    好几次，每次是不同的一场天气。名称相似度对它们毫无区分力——完全同名 sim=1.0，
+    旧逻辑走强档直接并进上一期，两场天气就被算成一场（用户 12-09 指出）。
+    判据取「名称含周期词」+「与候选事件断档 >1 天」，与弱档第二证据的时间要求一致：
+    同一场过程连续报道时 last_day 会跟着走，gap 不会超过 1 天。
+    """
+    if not day:
+        return False
+    if not any(w in str(name or "") for w in _RECUR_WORDS):
+        return False
+    try:
+        gap = (date.fromisoformat(day[:10]) - date.fromisoformat(str(cand["last_day"])[:10])).days
+    except (ValueError, KeyError, TypeError):
+        return False
+    return gap > 1
+
+
 def _match_by_name(name: str, cands: list[dict], ev: dict | None = None,
                    day: str | None = None) -> int | None:
     """名称匹配，两档：≥0.92 直接认定；0.60~0.92 需要第二证据。低于 0.60 不碰。
@@ -396,6 +416,8 @@ def _match_by_name(name: str, cands: list[dict], ev: dict | None = None,
         if _accident_conflict(name, c["name"], (ev or {}).get("summary"), c.get("summary"),
                               (ev or {}).get("place"), c.get("place")):
             continue                     # 同城不同场的事故：名称再像也不并
+        if _recur_conflict(name, c, day):
+            continue                     # 周期性模板名且断档：同名也不是同一场
         s = name_sim(name, c["name"])
         if s >= NAME_STRONG:
             return int(c["id"])
@@ -929,8 +951,14 @@ def attach_day(conn: sqlite3.Connection, day: str, events: list[dict],
             left_c = _recent + [c for c in _by_sim if id(c) not in _keep]
         if rest and left_c:
             judge = _llm_judge([events[i] for i in rest], left_c)
+            _byid = {int(c["id"]): c for c in left_c}
             for ni, eid in judge.items():
                 if 0 <= ni < len(rest):
+                    # 模型也会把同名的两次预警当成一场（2026-12-09）：名称档已拦，
+                    # 兜底档同样要拦，否则闸门形同虚设
+                    _c = _byid.get(int(eid))
+                    if _c and _recur_conflict(str(events[rest[ni]].get("name") or ""), _c, day):
+                        continue
                     assigned[rest[ni]] = eid
 
     touched: set[int] = set()
