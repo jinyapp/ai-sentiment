@@ -77,6 +77,7 @@ def load_cfg() -> dict:
             "url": str(s.get("url") or "").strip(),
             "platforms": [str(p).strip().lower() for p in (s.get("platforms") or [])],
             "stages": [str(x).strip() for x in (s.get("stages") or [])],
+            "fallback_after_min": int(s.get("fallback_after_min") or 0),
             "note": str(s.get("note") or ""),
         })
     return cfg
@@ -107,6 +108,16 @@ def _slot_state(state: dict, sid: str) -> dict:
     st.setdefault("events", [])
     st.setdefault("blocked_until", "")
     return st
+
+
+def _parse_ts(s) -> datetime | None:
+    """'%Y-%m-%d %H:%M:%S' → datetime；空/格式不对返回 None。"""
+    if not s:
+        return None
+    try:
+        return datetime.strptime(str(s), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
 
 
 def _blocked_until(st: dict) -> datetime | None:
@@ -164,9 +175,23 @@ def pick(platform: str, stage: str | None = None) -> dict | None:
         s = cands[0]
         return {"id": s["id"], "url": s["url"]}
     state = _load_state()
+    prev_block_at = None
     for s in cands:
-        if not is_blocked(s["id"], cfg, state):
-            return {"id": s["id"], "url": s["url"]}
+        if is_blocked(s["id"], cfg, state):
+            st = state["slots"].get(s["id"]) or {}
+            prev_block_at = _parse_ts(st.get("blocked_at") or st.get("blocked_until"))
+            continue
+        # 兜底延迟（2026-12-09）：主出口刚被封时不要立刻跳另一条出口，否则同一账号
+        # 短时间换运营商更像异常。fallback_after_min=20 表示「被封满 20 分钟才启用兜底」，
+        # 这段窗口内的分片直接跳过，不采也不换线。
+        delay = int(s.get("fallback_after_min") or 0)
+        if delay and prev_block_at:
+            ready = prev_block_at + timedelta(minutes=delay)
+            if _now() < ready:
+                raise EgressBlocked(
+                    f"{s['id']} 兜底冷却中（主出口封于 {_ts(prev_block_at)}，"
+                    f"{delay} 分钟后即 {_ts(ready)} 才启用）")
+        return {"id": s["id"], "url": s["url"]}
     raise EgressBlocked(
         f"{platform} 的 {len(cands)} 条出口全部处于封禁期：" +
         "、".join(s["id"] for s in cands))
@@ -203,6 +228,7 @@ def report(platform: str, slot_id: str, ok: bool, marker: str = "") -> dict | No
     if (cfg.get("enabled") and n >= int(cfg.get("min_samples") or 4)
             and fails / n >= float(cfg.get("fail_rate") or 0.4)):
         st["blocked_until"] = _ts(now + timedelta(minutes=int(cfg.get("cooldown_min") or 90)))
+        st["blocked_at"] = _ts(now)   # 兜底延迟用（fallback_after_min，2026-12-09）
         st["events"] = []          # 封禁后清样本，解封重新算
         tripped = {"slot": slot_id, "platform": platform, "n": n, "fails": fails,
                    "until": st["blocked_until"]}
