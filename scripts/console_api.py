@@ -388,7 +388,8 @@ def bulletin_payload(eid: int | None = None) -> dict:
     try:
         evs = [dict(r) for r in conn.execute(
             """SELECT id, name, ev_type, start_day, end_day, types, level,
-                      posts_total, heat_total, platforms, areas, status
+                      posts_total, heat_total, platforms, areas, status,
+                      ev_key, ev_place, event_id
                  FROM bulletin_events ORDER BY start_day DESC""")]
         for e in evs:
             e["in_ledger"] = conn.execute(

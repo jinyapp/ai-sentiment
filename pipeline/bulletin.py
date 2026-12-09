@@ -166,6 +166,9 @@ CREATE TABLE IF NOT EXISTS bulletin_events(
     platforms   TEXT,
     areas       TEXT,
     status      TEXT DEFAULT 'open',
+    ev_key      TEXT,
+    ev_place    TEXT,
+    event_id    INTEGER,
     created_at  TEXT,
     updated_at  TEXT
 );
@@ -182,6 +185,12 @@ CREATE INDEX IF NOT EXISTS ix_bulletin_post ON bulletin_posts(post_id);
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(DDL)
+    # 2026-12-09 合流：身份键 + 对齐到热点台账的事件 id。老库用 ALTER 补，不动已有数据。
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(bulletin_events)")}
+    for col, ddl in (("ev_key", "TEXT"), ("ev_place", "TEXT"), ("event_id", "INTEGER")):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE bulletin_events ADD COLUMN {col} {ddl}")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_bulletin_evkey ON bulletin_events(ev_key)")
     conn.commit()
 
 
