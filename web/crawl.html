@@ -88,7 +88,8 @@ function load(){
       posts.map(function(p){
         var dlt=p.n-p.prev, arrow=dlt>0?'▲':(dlt<0?'▼':'—');
         var cls=dlt<0?'bad':(dlt>0?'pos':'');
-        return '<tr><td>'+esc(p.platform)+'</td><td class="num">'+p.n+'</td><td class="num">'+p.prev+
+        var hot=(d.hot_only||[]).indexOf(p.platform)>=0?' <span class="tag">仅热榜</span>':'';
+        return '<tr><td>'+esc(p.platform)+hot+'</td><td class="num">'+p.n+'</td><td class="num">'+p.prev+
           '</td><td><span class="tag '+cls+'">'+arrow+' '+Math.abs(dlt)+'</span> '+
           '<div class="bar" style="margin-top:4px"><i style="width:'+(p.n/max*100).toFixed(0)+'%"></i></div></td></tr>';
       }),'这天没有入库');
