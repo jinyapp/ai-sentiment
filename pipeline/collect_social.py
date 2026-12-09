@@ -884,7 +884,7 @@ def crawl_by_ids(platform: str, id_or_urls: list[str],
     breaker.begin_run(platform, "detail")
     budget = rc_ctl.Budget.minutes(
         float(budget_min if budget_min is not None
-              else rc_ctl.section("comments").get("backfill_budget_min", 90)),
+              else rc_ctl.section("comments").get("backfill_budget_min", 80)),
         f"{platform} 评论补齐批（{len(chunks)} 片）")
     st = stats_out if stats_out is not None else {}
     st.update({"ids": len(ids), "chunks_total": len(chunks), "chunks_done": 0,

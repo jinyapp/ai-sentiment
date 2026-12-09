@@ -81,7 +81,8 @@ DEFAULTS: dict = {
         "backfill_top_per_platform": 200,
         "backfill_min_comment_count": 1,
         "backfill_max_comments_per_post": 10,
-        "backfill_budget_min": 90,
+        "backfill_budget_min": 80,          # 18:00 批整组共享（deep/base/rand）
+        "backfill_budget_min_night": 300,   # 夜间批 full / full2 每档各一份
         # 重点帖档（2026-11-09 P2-4）：风险帖/热帖评论上限与判定阈值
         "premium_max_comments_per_post": 50,
         "premium_risk_min": 0.6,

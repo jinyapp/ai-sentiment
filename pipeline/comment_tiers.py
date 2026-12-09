@@ -58,6 +58,9 @@ DEFAULT_PAGE_SIZE = 20
 # 每帖的固定开销（打开详情页、签名、首屏），秒
 PER_POST_OVERHEAD_S = 3.0
 TIER_ORDER = ("full", "full2", "deep", "base", "rand")
+# 夜间档（2026-12-09）：预算单独一组（comments.backfill_budget_min_night），
+# 其余档（deep/base/rand）共用 18:00 批那份（comments.backfill_budget_min）。
+NIGHT_TIERS = ("full", "full2")
 
 
 # ---------------------------------------------------------------- 配置 / 选帖
@@ -325,18 +328,20 @@ def print_plan(day: str, sel: dict, est: dict) -> None:
     print(f"           覆盖率 {planned}/{total_expected} = {pct:.0f}%（旧口径 12-03 为 12%）")
 
     # 预算对账（2026-12-09）：估算里加了片间停顿之后，这里直接判「跑不跑得完」。
-    # 预算按 (档位,平台) 各给一份，故逐档比，不拿合计比。
-    budget = float(_cfg().get("backfill_budget_min", 90) or 0)
-    if budget:
-        for tier in TIER_ORDER:
-            e = est.get(tier)
-            if not e:
-                continue
-            over = e["minutes"] - budget
-            if over > 0:
-                share = budget / e["minutes"]
-                print(f"           ⚠ {tier} 预计 {e['minutes']:.0f} 分 > 单批预算 "
-                      f"{budget:.0f} 分：约 {share * 100:.0f}% 能跑完，其余到点弃片")
+    # 预算分组：夜间档（full/full2）各一份 night，其余档共用一份 evening，
+    # 故逐档比、不拿合计比；同组多档超预算时，后面的档实际会更早被掐。
+    cc = _cfg()
+    evening_b = float(cc.get("backfill_budget_min", 80) or 0)
+    night_b = float(cc.get("backfill_budget_min_night", 300) or 0)
+    for tier in TIER_ORDER:
+        e = est.get(tier)
+        if not e:
+            continue
+        budget = night_b if tier in NIGHT_TIERS else evening_b
+        if budget and e["minutes"] > budget:
+            share = budget / e["minutes"]
+            print(f"           ⚠ {tier} 预计 {e['minutes']:.0f} 分 > 预算 "
+                  f"{budget:.0f} 分：约 {share * 100:.0f}% 能跑完，其余到点弃片")
 
     for head_tier in ("full", "full2"):
         head = sel.get(head_tier) or []
@@ -402,6 +407,22 @@ def run(conn, day: str, tiers: list[str] | None = None,
         print("[tiers] 本次没有要执行的档位（夜间闸/平台过滤后为空），退出")
         return {}
     ensure_log_table(conn)
+    cc = _cfg()
+    # 预算分组（2026-12-09）：同组共享一个截止时间，每次调用传「距截止还剩多少分钟」。
+    # 旧口径是 crawl_by_ids 每调一次各建一份 Budget.minutes(90)，而这里是按
+    # 「档位 × 平台」逐个调用的 —— 四份预算叠起来理论上能跑 6 小时。12-09 从 19:00
+    # 跑到 21:12（越过 jobs.yaml 的 20:20 deadline 52 分钟）就是这么来的，
+    # 而同一批 14 片又只够跑 8 片，两个方向的偏差同时存在。
+    # 现在：18:00 批的 deep/base/rand 共用一份；夜间 full/full2 各一份（窗口 380 分钟兜底）。
+    if budget_min is not None:          # CLI 显式指定：所有组都用这个值
+        evening_min = night_min = float(budget_min)
+    else:
+        evening_min = float(cc.get("backfill_budget_min", 80) or 80)
+        night_min = float(cc.get("backfill_budget_min_night", 300) or 300)
+    evening_dl: datetime | None = None
+    night_dl: dict[str, datetime] = {}
+    print(f"[tiers] 预算：18:00 组 {evening_min:g} 分（deep/base/rand 共享）· "
+          f"夜间档 每档 {night_min:g} 分")
     stats: dict[str, dict] = {}
     for tier in want:
         rows = sel.get(tier) or []
@@ -409,16 +430,29 @@ def run(conn, day: str, tiers: list[str] | None = None,
             continue
         cap = rows[0]["_cap"]
         sub = bool((cfg.get(tier) or {}).get("sub_comments", False))
+        if tier in NIGHT_TIERS:
+            if tier not in night_dl:
+                night_dl[tier] = datetime.now() + timedelta(minutes=night_min)
+        elif evening_dl is None:
+            evening_dl = datetime.now() + timedelta(minutes=evening_min)
         # 全量档按平台拆开跑（crawl_by_ids 一次只服务一个平台）
         for pf in sorted({r["platform"] for r in rows}):
             sub_rows = [r for r in rows if r["platform"] == pf]
             ids = [r["url"] if pf == "xhs" and r.get("url") else r["id"].split(":", 1)[-1]
                    for r in sub_rows]
+            dl = night_dl[tier] if tier in NIGHT_TIERS else evening_dl
+            left = (dl - datetime.now()).total_seconds() / 60.0
+            if left < 2:        # 剩不到 2 分钟起不了一个片，直接记预算耗尽
+                print(f"[tiers] {tier} · {pf} 本组预算已用尽（剩 {left:.1f} 分），跳过")
+                write_log(conn, day, sub_rows, tier, "budget")
+                stats.setdefault(tier, {})[pf] = {
+                    "posts": len(ids), "new_comments": 0, "stop_reason": "budget"}
+                continue
             st: dict = {}
             print(f"[tiers] {tier} · {pf} · {len(ids)} 帖 · 单帖≤{cap} · "
-                  f"楼中楼{'开' if sub else '关'}")
+                  f"楼中楼{'开' if sub else '关'} · 本组余 {left:.0f} 分")
             crawl_by_ids(pf, ids, max_comments=cap, stats_out=st,
-                         budget_min=budget_min, sub_comments=sub)
+                         budget_min=left, sub_comments=sub)
             # 入库必须紧跟采集（坑：crawl_by_ids 只落 jsonl，ingest 在调用方）。
             # 漏了这步 → 日志显示"抓完了"、库里一条没多，对账表还会按入库前的旧数写。
             try:
