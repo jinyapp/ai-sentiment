@@ -225,6 +225,8 @@ def _match_by_entity(ev: dict, cands: list[dict], day: str | None = None,
         return None
     best, best_n = None, 0
     for c in cands:
+        if _accident_conflict(ev.get("name"), c.get("name")):
+            continue                     # 同一小区/同一品牌物业的另一起事故不算同一件
         if day:
             try:
                 gap = (date.fromisoformat(day[:10])
@@ -295,6 +297,25 @@ def _shared_proper(a: str, b: str) -> str:
     return best
 
 
+# 事故类事件的「同城不同场」闸门（2026-12-09）：
+# 12-09 用户发现 3·28「金屋大厦火灾」名下混进了 11·08「豪生国际酒店（柳巷）火灾」
+# 的家属悼念帖。事故名几乎都长成「太原+某楼+火灾」，名称相似度算不出差别，
+# 而 357 的摘要里写着「金屋大厦（豪生国际公寓）」，连模型都被同一个楼名带偏。
+# 判据：两条都含事故词，却没有任何 ≥3 字的非通用专名重合（不同楼、不同街）→
+# 一定是两场事故，不许走名称/实体/模型归并。
+_ACCIDENT_WORDS = ("火灾", "火情", "起火", "爆炸", "坍塌", "中毒", "泄漏", "踩踏")
+
+
+def _accident_conflict(name_a, name_b) -> bool:
+    """两条事件名是不是「同城不同场」的事故（模型/规则都不该把它们并到一起）。"""
+    a, b = _norm(str(name_a or "")), _norm(str(name_b or ""))
+    if not any(w in a for w in _ACCIDENT_WORDS):
+        return False
+    if not any(w in b for w in _ACCIDENT_WORDS):
+        return False
+    return len(_shared_proper(a, b)) < 3
+
+
 def _followup_candidates(conn: sqlite3.Connection, day: str) -> list[dict]:
     """近 FOLLOWUP_DAYS 天出现过的全部事件，含已 closed 的。
 
@@ -349,6 +370,8 @@ def _match_by_name(name: str, cands: list[dict], ev: dict | None = None,
     na = _norm(name)
     best_weak, best_sim = None, 0.0
     for c in cands:
+        if _accident_conflict(name, c["name"]):
+            continue                     # 同城不同场的事故：名称再像也不并
         s = name_sim(name, c["name"])
         if s >= NAME_STRONG:
             return int(c["id"])
@@ -387,6 +410,9 @@ def _llm_judge(new_events: list[dict], cands: list[dict]) -> dict[int, int]:
         "只是标题措辞或报道角度不同）。注意：\n"
         "1) 指向同一个人物/同一地点/同一事件主体才算同一条；\n"
         "2) 同一大类但不同具体事件（两起不同的火灾、两场不同的演唱会）不算同一条；\n"
+        "   同一栋楼、同一品牌物业在不同时间发生的两起事故（例：3·28 金屋大厦火灾 "
+        "与 11·08 豪生酒店火灾）是两件事；旧清单摘要里提到同一个楼名，不能作为"
+        "判同一条的依据；\n"
         "3) 拿不准就不配对。\n"
         '只输出 JSON，不要任何解释文字：{"pairs":[{"new":1,"old":3}]}；'
         '没有配对就输出 {"pairs":[]}。'
@@ -421,6 +447,11 @@ def _llm_judge(new_events: list[dict], cands: list[dict]) -> dict[int, int]:
             except (TypeError, ValueError):
                 continue
             if 1 <= ni <= len(batch) and 1 <= oi <= len(cands):
+                _ne, _ol = batch[ni - 1], cands[oi - 1]
+                if _accident_conflict(_ne.get("name"), _ol.get("name")):
+                    # 模型被同一个楼名带偏（2026-12-09 金屋/豪生实例）：直接驳回
+                    print(f"[lifecycle] 驳回事故配对：{_ne.get('name')} × {_ol.get('name')}")
+                    continue
                 out.setdefault(off + ni - 1, int(cands[oi - 1]["id"]))
                 hits += 1
         print(f"[lifecycle] LLM 判定 批次{off // BATCH + 1}: {len(batch)} 条 → 命中 {hits}")

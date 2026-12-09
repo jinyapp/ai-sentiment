@@ -83,6 +83,9 @@ FINAL_STALE_HOURS = 26.0
 # 单日 1.2 GB / 7 天 6 GB 才算异常（不是日常波动），超了先查哪一阶段最贵。
 TRAFFIC_DAY_WARN_MB = 1200.0
 TRAFFIC_7D_WARN_MB = 6144.0
+# 事件治理台待审积压（2026-12-09 新增）：超过该对数提示一次，催人把队列判完。
+GOV_BACKLOG_ALERT = 10
+GOV_QUEUE_JSON = Path(__file__).resolve().parent.parent / "data" / "gov_queue.json"
 # 按日缺口检测回溯天数（2026-12-03）：关机导致整晚没跑时，「最近一次」类检项抓不到
 MISSED_DAYS_LOOKBACK = 7
 # 零产出告警的去重窗口（2026-09-16）：这类异常是「长期状态」而非瞬时事件，
@@ -225,6 +228,36 @@ def _egress_msgs() -> list[str]:
             f"查 config/egress.yaml 与 logs/ip_guard.json，确认后 python pipeline\\ip_guard.py "
             f"--unblock {r['id']}")
     return out
+
+
+def _gov_backlog_msgs() -> list[str]:
+    """事件治理台待审配对积压（2026-12-09）：data/gov_queue.json 是 scan 的产物，
+    只有人点开治理台才会减少。自动档只并高可信配对，模型判「不同」的配对根本不进
+    自动档，真有同一件事的只能靠人扫队列发现——积压过阈值说明治理台没人看。
+
+    阈值 10 对（用户 2026-12-09 定，原提案 5 对太早）。
+    """
+    try:
+        if not GOV_QUEUE_JSON.exists():
+            return []
+        data = json.loads(GOV_QUEUE_JSON.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        print(f"[health] 待审队列读取失败（忽略）: {exc}")
+        return []
+    pairs = data if isinstance(data, list) else (data.get("pairs") or [])
+    n = len(pairs)
+    if n < GOV_BACKLOG_ALERT:
+        return []
+    # 挑几条最像的写进告警，方便一眼判断要不要现在就去点
+    head = []
+    for p in sorted(pairs, key=lambda x: -(x.get("score") or 0))[:3]:
+        head.append(f"{p.get('a_name') or p.get('a')}↔{p.get('b_name') or p.get('b')}")
+    return [
+        f"事件治理台待审积压 {n} 对（阈值 {GOV_BACKLOG_ALERT}）："
+        f"自动档不会碰这批，可能的同一件事会一直挂在队列里；"
+        f"待审前几对 {'、'.join(head)} —— 开 http://127.0.0.1:8787 逐对判「并进/不同」，"
+        f"队列缓存 data/gov_queue.json（手工重扫：python scripts\\event_review.py scan --days 45 --json data\\gov_queue.json）"
+    ]
 
 
 def _db_stats() -> dict:
@@ -1361,6 +1394,9 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
         alerts.append(msg)
     # 出口封禁（2026-12-08）：按出口算失败率、自动熔断，封的是线不是平台
     for msg in _egress_msgs():
+        alerts.append(msg)
+    # 事件治理台待审积压（2026-12-09）：10 对起提示一次
+    for msg in _gov_backlog_msgs():
         alerts.append(msg)
     # 采集零产出（2026-09-15 巡检收口）：批次在跑、日志新鲜，但 published_at 长期不前移。
     # 与上面的「风控熔断」互补：熔断告警只在 trip 后 12h 内出现且被 3h 去重压制，

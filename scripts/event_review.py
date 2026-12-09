@@ -424,6 +424,14 @@ def auto_reason(p: dict) -> str:
     if p.get("llm") != "same" or p.get("gap_days", 99) > AUTO_GAP:
         return ""
     a, b = p["a"], p["b"]
+    # 事故类闸门（2026-12-09）：同城不同场的事故（3·28 金屋大厦火灾 × 11·08 豪生酒店
+    # 火灾）名称/摘要都只共享「太原+火灾」，模型也常被同一个楼名带偏，绝不自动并。
+    try:
+        from event_lifecycle import _accident_conflict
+        if _accident_conflict(a.get("name"), b.get("name")):
+            return ""
+    except Exception:
+        pass
     big, small = max(a["posts_total"], b["posts_total"]), min(a["posts_total"], b["posts_total"])
     why = p.get("why") or ""
     prop = ""
