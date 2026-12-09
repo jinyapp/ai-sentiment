@@ -48,6 +48,9 @@ OTHER_SX = ("大同", "朔州", "忻州", "吕梁", "晋中", "阳泉", "长治"
 RE_SIGNAL = re.compile(r"(?P<t>" + "|".join(TYPES) + r")(?P<l>" + "|".join(LEVELS) + r")?预警")
 RE_DATE = re.compile(r"(?P<y>\d{4})\s*年\s*(?P<m>\d{1,2})\s*月\s*(?P<d>\d{1,2})\s*日")
 RE_ORG = re.compile(r"([\u4e00-\u9fa5]{2,10}?(?:气象台|气象局))")
+# 属地判定用的宽窗口：贪婪多取几个字，避免「山西省气象台」被截成「省气象台」后看不出省份
+RE_ORG_CTX = re.compile(r"([\u4e00-\u9fa5]{2,12}(?:气象台|气象局))")
+NEUTRAL_ORG = ("中央气象台", "国家气象中心", "中央气象局")
 RE_AREA = re.compile(r"预警区域[:：]?\s*([^\n。；;]{2,100})")
 
 GAP_DAYS = 2      # 相邻两次预警间隔不超过 2 天算同一次过程
@@ -56,9 +59,19 @@ SPAN_DAYS = 4     # 单条过程跨度上限；不设上限时实测会滚成 16
 
 # ---------------------------------------------------------------- 解析
 
-def tier_of(text: str) -> str:
+def tier_of(text: str, org_ctx: str = "") -> str:
     """属地三档。不看 posts.is_local：官方通稿常写「全市」「所有乡、镇（街道）」，
-    正文没有地名字面，会被物化列判成非属地。"""
+    正文没有地名字面，会被物化列判成非属地。
+
+    发布台优先做否决：外地台站（如「彭水自治县气象台」）的原文转发，正文里的
+    乡镇名常与山西地市撞名（彭水有「大同乡」「太原乡」），只按正文判会误判成本地。
+    中央台站不表态，交回正文判断。
+    """
+    if org_ctx and not any(n in org_ctx for n in NEUTRAL_ORG) \
+            and not ("山西" in org_ctx or "太原" in org_ctx
+                     or any(t in org_ctx for t in OTHER_SX)
+                     or any(t in org_ctx for t in TY_DIST)):
+        return "other"
     if any(t in text for t in TY_CITY) or any(t in text for t in TY_DIST):
         return "local"
     if any(t in text for t in OTHER_SX):
@@ -89,14 +102,16 @@ def parse_signal(content: str, published_at: str) -> dict | None:
         day, from_text = pub_day, False
     area = RE_AREA.search(text)
     org = RE_ORG.search(text)
+    org_name = org.group(1) if org else ""
+    ctx = RE_ORG_CTX.search(text)
     return {
         "type": m.group("t"),
         "level": m.group("l") or "",
         "day": day,
         "from_text": from_text,
-        "org": org.group(1) if org else "",
+        "org": org_name,
         "area": area.group(1).strip()[:80] if area else "",
-        "tier": tier_of(text),
+        "tier": tier_of(text, ctx.group(1) if ctx else ""),
     }
 
 
