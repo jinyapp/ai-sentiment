@@ -100,7 +100,7 @@ label.sw{font-size:12px;color:var(--ink-3);display:flex;gap:5px;align-items:cent
       <div class="body" id="merges"></div>
     </section>
     <section>
-      <h2>待审配对 <span class="n" id="qn"></span></h2>
+      <h2>待审配对 <span class="n" id="qn"></span><span class="n" style="margin-left:auto">标「自动合并档」的点「自动合并」就会自己并掉，剩下的才需要你判</span></h2>
       <div class="body" id="queue"></div>
     </section>
   </div>
@@ -161,13 +161,15 @@ function sideHtml(e) {
 function pairHtml(p, i) {
   const a = p.a, b = p.b;
   const llm = p.llm === "same" ? '<span class="tag llm">模型：同一件事</span>' : "";
+  const auto = p.auto ? `<span class="tag a" title="${esc(p.auto)}">自动合并档</span>`
+                      : '<span class="tag" title="体量相当或间隔过长，机器不敢自己动手">需人工</span>';
   return `<div class="pair ${p.tier === "A" ? "tierA" : ""}" data-i="${i}">
     <div class="top">
       <span class="tag ${p.tier === "A" ? "a" : ""}">${p.tier}</span>
       <span>${p.score.toFixed(2)}</span>
       <span>间隔 ${p.gap_days} 天</span>
       <span>${esc(p.why)}</span>
-      ${llm}
+      ${llm}${auto}
     </div>
     <div class="sides">${sideHtml(a)}${sideHtml(b)}</div>
     <div class="acts">

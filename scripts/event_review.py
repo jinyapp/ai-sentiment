@@ -169,9 +169,9 @@ def scan(conn, days: int = 45, limit: int = 60, use_llm: bool = True) -> list[di
     # 想彻底不再问就点「不同事件」，落 event_pair_decision）
     if use_llm and out:
         judged = _llm_pair_judge([{**p, "_a": _detail(conn, p["a"]["id"]),
-                                   "_b": _detail(conn, p["b"]["id"])} for p in out[:60]])
+                                   "_b": _detail(conn, p["b"]["id"])} for p in out[:80]])
         kept = []
-        for i, p in enumerate(out[:60]):
+        for i, p in enumerate(out[:80]):
             v = judged.get(i)
             p["llm"] = v or ""
             if v == "different":
@@ -179,9 +179,13 @@ def scan(conn, days: int = 45, limit: int = 60, use_llm: bool = True) -> list[di
             if v == "same":
                 p["score"] = max(p["score"], 0.95)
             kept.append(p)
-        print(f"[scan] 模型判定 {len(judged)}/{min(len(out), 60)} 对，"
-              f"判不同 {min(len(out), 60) - len(kept)} 条已剔除")
-        out = kept + [p for p in out[60:] if p["tier"] == "A"]
+        for p in kept:
+            # 标出「这条不用你点，机器自己会并」还是「体量相当，得你看一眼」
+            # 标了「自动」说明这条机器够胆自己并；还留在队列里，只是这一轮没跑自动合并
+            p["auto"] = auto_reason(p)
+        print(f"[scan] 模型判定 {len(judged)}/{min(len(out), 80)} 对，"
+              f"判不同 {min(len(out), 80) - len(kept)} 条已剔除")
+        out = kept + [p for p in out[80:] if p["tier"] == "A"]
     return out[:limit]
 
 
@@ -399,34 +403,41 @@ def merges(conn, limit: int = 20) -> list[dict]:
 
 # ---------------------------------------------------------------- 自动合并
 
-AUTO_MAX_SMALL = 30      # 小事件帖数上限：几十帖的大事件不能跟小事件一句话就并
-AUTO_RATIO = 0.35        # 小/大 帖数比上限
+AUTO_MAX_SMALL = 30      # 悬殊档：小事件帖数上限
+AUTO_RATIO = 0.35        # 悬殊档：小/大 帖数比上限
+AUTO_BOTH_SMALL = 25     # 小事件档：两条都不超过这个帖数就直接并（影响面小，并错也补得回来）
 AUTO_GAP = 7             # 间隔上限（天）
 
 
 def auto_reason(p: dict) -> str:
     """能不能不问人就合并。返回理由串（空串＝不能）。
 
-    胆小的三条：模型得判同一件事、两边体量悬殊（小的那条只是个零头）、间隔不超过一周。
-    体量相当的两条（21 帖 vs 14 帖）即便模型说同一件事也不自动并——那种并错了看不出来，
-    而且新闻和评论的统计口径会被搅在一起。
+    两档，都要模型先判「同一件事」、间隔不超一周、并且对得上具体专名：
+
+    · 悬殊档：小的那条只是个零头（≤30 帖且不到大的 35%）。这种并错，把几条帖摘掉就
+      修回来了，不必问人；金屋大厦 6 帖并进 230 帖就属于这一档。
+    · 小事件档：两条都不超过 25 帖。影响面本来就只有几条帖，并错也能撤销，
+      与其让 21 帖 vs 14 帖这种天天排队等人点，不如直接并掉。
+    · 其余（两边都是几十帖的大事件、体量又相当）留人工——并错了看不出，统计口径也会混。
     """
     if p.get("llm") != "same" or p.get("gap_days", 99) > AUTO_GAP:
         return ""
     a, b = p["a"], p["b"]
     big, small = max(a["posts_total"], b["posts_total"]), min(a["posts_total"], b["posts_total"])
-    if small > AUTO_MAX_SMALL or big <= 0 or small / big > AUTO_RATIO:
-        return ""
     why = p.get("why") or ""
-    sim_hit = "名称相似" in why and float(p.get("score") or 0) >= 0.95
     prop = ""
     m = re.search(r"同专名「(.+?)」", why)
     if m:
         prop = m.group(1)
+    sim_hit = "名称相似" in why and float(p.get("score") or 0) >= 0.95
     if not (sim_hit or len(prop) >= 3):
         return ""
-    return (f"模型判同一件事；{small} 帖并入 {big} 帖（{small / big:.0%}）；间隔 {p['gap_days']} 天"
-            + (f"；共享专名「{prop}」" if prop else ""))
+    tail = f"；间隔 {p['gap_days']} 天" + (f"；共享专名「{prop}」" if prop else "")
+    if big > 0 and small <= AUTO_MAX_SMALL and small / big <= AUTO_RATIO:
+        return f"模型判同一件事；{small} 帖并入 {big} 帖（{small / big:.0%}）{tail}"
+    if big <= AUTO_BOTH_SMALL:
+        return f"模型判同一件事；两条都是小事件（{big} / {small} 帖）{tail}"
+    return ""
 
 
 def automerge(conn, days: int = 14, apply: bool = False) -> list[dict]:
