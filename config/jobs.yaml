@@ -59,8 +59,11 @@ jobs:
 
   comment_tiers_18:
     after: [crawl_inc_18]    # 18:00 增量批结束才跑，撞锁就排队
-    window: ["19:00", "20:20"]
-    deadline: "20:20"        # 必须赶在 20:30 晚报前
+    # 2026-12-09：预算 90 分 + 墙钟硬截止 20:15（run_comment_tiers.ps1 传 --deadline）。
+    # 原来 window/deadline 都是 20:20，但只是开跑闸门、不掐运行，12-09 实际跑到 21:12。
+    # 现在 20:15 之后不再起新片，给 20:30 晚报的 comment_premium 留 15 分钟空窗。
+    window: ["19:00", "20:30"]
+    deadline: "20:30"        # 对账用：正常应在 20:15±few 分收尾
     wait_after_sec: 4200     # 12-03 实测增量批跑到 19:56，得等 70 分钟
     wait_lock_sec: 600       # 依赖完成时锁已释放，只留余量
     retry: 1

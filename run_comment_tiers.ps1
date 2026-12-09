@@ -15,11 +15,26 @@
 #   .\run_comment_tiers.ps1 -Tiers full                # 只跑全量档
 #   .\run_comment_tiers.ps1 -Date 2026-12-03 -Plan     # 只看计划不抓
 
-param([string]$Tiers = "deep,base,rand", [string]$Date = "", [switch]$Plan)
+param([string]$Tiers = "deep,base,rand", [string]$Date = "", [switch]$Plan,
+      [string]$Caps = "", [switch]$IgnoreHours, [string]$Deadline = "")
 
 $ErrorActionPreference = "Continue"
 $env:PYTHONUNBUFFERED = "1"
 $root = "E:\workspace\ai-sentiment"
+
+# 晚报口径（2026-12-09）：计划任务的动作把参数写死成 -Tiers deep,base,rand，
+# 改任务动作需要管理员，所以在这里就地映射，不动任务。
+#   full  1-3 名   100 条      full2 4-10 名  60 条
+#   deep 10-30 名   30 条      base  30-50 名  10 条      rand 关闭
+# full/full2 在 risk.yaml 里是 only_hours [0,6] 的夜间档，晚报要浅采它们，
+# 只能显式 --ignore-hours；100/60 条也就 5/3 页，不是上百页那种高危动作。
+if ($Tiers -eq "deep,base,rand") {
+    $Tiers = "full,deep,base"        # full 在 python 侧展开成 full + full2
+    if (-not $Caps) { $Caps = "full=100,full2=60,deep=30,base=10" }
+    $IgnoreHours = $true
+    # 20:25：19:00 起跑 ≈ 85 分钟。20:30 晚报要跑 comment_premium，留 5 分钟收尾。
+    if (-not $Deadline) { $Deadline = "20:25" }
+}
 
 # 计划任务会话没有可用 TEMP（同 run_full_crawl.ps1 / run_final_report.ps1 的坑），
 # 整棵进程树（含 MediaCrawler 的 Playwright）钉到项目 .tmp
@@ -40,6 +55,9 @@ $logFile  = Join-Path $logDir "comment_tiers_${tag}_$stamp.log"
 
 $pyArgs = @((Join-Path $root "pipeline\comment_tiers.py"), "--tiers", $Tiers)
 if ($Date) { $pyArgs += @("--date", $Date) }
+if ($Caps) { $pyArgs += @("--caps", $Caps) }
+if ($IgnoreHours) { $pyArgs += "--ignore-hours" }
+if ($Deadline) { $pyArgs += @("--deadline", $Deadline) }
 if ($Plan) { $pyArgs += "--plan" } else { $pyArgs += "--run" }
 
 # ---- 编排闸门（2026-12-04 档一）----

@@ -95,14 +95,23 @@ def _cap_of(tier: str) -> int:
     return pages * 40          # 40 是各平台单页上限取大，防 hash 上限被低估
 
 
-def select_tiers(conn, day: str, platforms: list[str] | None = None) -> dict:
+def select_tiers(conn, day: str, platforms: list[str] | None = None,
+                 caps: dict[str, int] | None = None) -> dict:
     """返回 {tier: [post rows]}，每条带 _rank / _score / _cap。
 
     排序范围是**当日全部属地帖**（跨平台统一排名，不按平台各取 Top10）——
     「前 10 热点」应该是全市的 10 条，不是每平台 10 条。
     候选只取标称评论 ≥1 的帖：标称 0 的帖采了也是空，12-03 有 432 个这样的帖。
+
+    caps（2026-12-09）：按档覆盖单帖上限。同一档位在晚报批和夜间批要不同的深度
+    （full 晚报 100 条 / 夜间 2400 条），而配置里的 cap 只有一个值，靠运行时覆盖区分。
     """
     cfg = tiers_cfg()
+
+    def cap_for(t: str) -> int:
+        if caps and t in caps:
+            return int(caps[t])
+        return _cap_of(t)
     w = cfg.get("score_weights") or {}
     min_cc = int(_cfg().get("backfill_min_comment_count", 1))
     rows = conn.execute(
@@ -142,13 +151,13 @@ def select_tiers(conn, day: str, platforms: list[str] | None = None) -> dict:
     for r in rows:
         i = r["_rank"] - 1
         if f0 <= i <= f1:
-            out["full"].append({**r, "_cap": _cap_of("full")})
+            out["full"].append({**r, "_cap": cap_for("full")})
         elif f2_0 <= i <= f2_1:
-            out["full2"].append({**r, "_cap": _cap_of("full2")})
+            out["full2"].append({**r, "_cap": cap_for("full2")})
         elif d0 <= i <= d1:
-            out["deep"].append({**r, "_cap": _cap_of("deep")})
+            out["deep"].append({**r, "_cap": cap_for("deep")})
         elif b0 <= i <= b1:
-            out["base"].append({**r, "_cap": _cap_of("base")})
+            out["base"].append({**r, "_cap": cap_for("base")})
 
     # base 分平台截断（2026-12-09）：预算按 (档位, 平台) 各给一份，但帖量不分平台。
     # 12-09 实测 base·dy 108 帖＝14 片、每片 11.5 分，90 分预算只够 8 片，剩下 6 片
@@ -306,7 +315,7 @@ def estimate(sel: dict) -> dict:
     return out
 
 
-def print_plan(day: str, sel: dict, est: dict) -> None:
+def print_plan(day: str, sel: dict, est: dict, evening_all: bool = False) -> None:
     total_posts = sum(r["posts"] for r in est.values())
     all_rows = [r for t in TIER_ORDER for r in (sel.get(t) or [])]
     total_expected = sum(r["cc"] for r in all_rows)
@@ -328,20 +337,28 @@ def print_plan(day: str, sel: dict, est: dict) -> None:
     print(f"           覆盖率 {planned}/{total_expected} = {pct:.0f}%（旧口径 12-03 为 12%）")
 
     # 预算对账（2026-12-09）：估算里加了片间停顿之后，这里直接判「跑不跑得完」。
-    # 预算分组：夜间档（full/full2）各一份 night，其余档共用一份 evening，
-    # 故逐档比、不拿合计比；同组多档超预算时，后面的档实际会更早被掐。
+    # 预算分组：夜间档（full/full2）各一份 night，其余档共用一份 evening。
+    # 组内必须按**累计**比：逐档比的话 14.8/22.1/30.6/25.6 每档都小于 90，
+    # 合计 93.1 却已经超出——12-09 干跑就是因为这条一直不告警，才误以为 78 分够用。
     cc = _cfg()
-    evening_b = float(cc.get("backfill_budget_min", 80) or 0)
+    evening_b = float(cc.get("backfill_budget_min", 90) or 0)
     night_b = float(cc.get("backfill_budget_min_night", 300) or 0)
+
+    def _in_night(t: str) -> bool:
+        return (t in NIGHT_TIERS) and not evening_all
+    evening_sum = sum(e["minutes"] for t, e in est.items() if not _in_night(t))
+    if evening_b and evening_sum > evening_b:
+        share = evening_b / evening_sum
+        print(f"           ⚠ 18:00 组合计预计 {evening_sum:.0f} 分 > 预算 {evening_b:.0f} 分："
+              f"约 {share * 100:.0f}% 能跑完，尾部档位（base）到点弃片")
     for tier in TIER_ORDER:
         e = est.get(tier)
-        if not e:
+        if not e or not _in_night(tier):
             continue
-        budget = night_b if tier in NIGHT_TIERS else evening_b
-        if budget and e["minutes"] > budget:
-            share = budget / e["minutes"]
+        if night_b and e["minutes"] > night_b:
+            share = night_b / e["minutes"]
             print(f"           ⚠ {tier} 预计 {e['minutes']:.0f} 分 > 预算 "
-                  f"{budget:.0f} 分：约 {share * 100:.0f}% 能跑完，其余到点弃片")
+                  f"{night_b:.0f} 分：约 {share * 100:.0f}% 能跑完，其余到点弃片")
 
     for head_tier in ("full", "full2"):
         head = sel.get(head_tier) or []
@@ -375,8 +392,15 @@ def expand_tiers(tiers: list[str]) -> list[str]:
 
 
 def run(conn, day: str, tiers: list[str] | None = None,
-        platforms: list[str] | None = None, budget_min: float | None = None) -> dict:
-    """按档采集。tiers 缺省 = full,deep,base（rand 随 base 一起）。"""
+        platforms: list[str] | None = None, budget_min: float | None = None,
+        caps: dict[str, int] | None = None, ignore_hours: bool = False,
+        wall_deadline: str | None = None) -> dict:
+    """按档采集。tiers 缺省 = full,deep,base（rand 随 base 一起）。
+
+    caps / ignore_hours / wall_deadline 是 2026-12-09 晚报批的入口：
+    晚报批要在 19:00~20:15 里采 full/full2（配置里它们是 0~6 点的夜间档），
+    并只取浅层（100/60 条）。用参数显式声明，不靠改配置的单一 cap 值。
+    """
     cfg = tiers_cfg()
     if not cfg.get("enabled", True):
         print("[tiers] comments.tiers.enabled=false，跳过分层采集")
@@ -384,6 +408,7 @@ def run(conn, day: str, tiers: list[str] | None = None,
     # 夜间闸（2026-12-04）：深挖档单帖上百页连续翻页，白天跑必吃 216。
     # 12-04 09:00 实测：40 分钟触发 dy 账号级风控，detail 停跑到次日 00:00。
     # 逐档读自己的 only_hours（full / full2 都是夜间档），没配的档不受限。
+    # ignore_hours=true 时不看这道闸——晚报批只浅采 100/60 条，不是上百页那种动作。
     hour = datetime.now().hour
     if tiers is None:
         tiers = ["full", "full2", "deep", "base", "rand"]
@@ -392,12 +417,12 @@ def run(conn, day: str, tiers: list[str] | None = None,
     gated = []
     for t in list(tiers):
         oh = (cfg.get(t) or {}).get("only_hours")
-        if oh and not (int(oh[0]) <= hour < int(oh[1])):
+        if oh and not ignore_hours and not (int(oh[0]) <= hour < int(oh[1])):
             gated.append(f"{t}（只跑 {oh[0]:02d}:00~{oh[1]:02d}:00，现在 {hour:02d} 点）")
             tiers = [x for x in tiers if x != t]
     if gated:
         print("[tiers] 夜间闸跳过：" + "、".join(gated))
-    sel = select_tiers(conn, day, platforms)
+    sel = select_tiers(conn, day, platforms, caps=caps)
     # 注意：tiers 为 None 才取默认全部档；空列表必须视为「没有要跑的档」并直接返回，
     # 否则会退回默认值把 full 档也跑起来（2026-12-04 踩过：夜间闸跳过 full 后
     # 传进来空列表，反而把 10 帖全量又跑了一遍）。
@@ -417,12 +442,34 @@ def run(conn, day: str, tiers: list[str] | None = None,
     if budget_min is not None:          # CLI 显式指定：所有组都用这个值
         evening_min = night_min = float(budget_min)
     else:
-        evening_min = float(cc.get("backfill_budget_min", 80) or 80)
+        evening_min = float(cc.get("backfill_budget_min", 90) or 90)
         night_min = float(cc.get("backfill_budget_min_night", 300) or 300)
     evening_dl: datetime | None = None
     night_dl: dict[str, datetime] = {}
-    print(f"[tiers] 预算：18:00 组 {evening_min:g} 分（deep/base/rand 共享）· "
+    print(f"[tiers] 预算：18:00 组 {evening_min:g} 分（各档共享）· "
           f"夜间档 每档 {night_min:g} 分")
+    # 墙钟硬截止（2026-12-09）：预算原来是相对时间（now + N 分），帖量暴涨时
+    # 19:00 开跑能一路顶到 21:00，跟 20:30 晚报的 comment_premium 抢同一账号。
+    # 这里再叠一个绝对时刻，两者取早——预算只是上限，不是允许它跑到那儿。
+    # 同时：有墙钟 = 晚报批，full/full2 也归 18:00 组（它们只是浅采 top 帖，
+    # 不能按夜间档拿 300 分钟，否则永远撞不到截止）。
+    wall_dt: datetime | None = None
+    if wall_deadline:
+        try:
+            hh, mm = wall_deadline.split(":")
+            _now = datetime.now()
+            wall_dt = _now.replace(hour=int(hh), minute=int(mm),
+                                   second=0, microsecond=0)
+            # 跨零点：23:40 算「00:20」指的是次日，不是 16 小时前
+            if wall_dt < _now - timedelta(hours=12):
+                wall_dt += timedelta(days=1)
+            if wall_dt <= _now:
+                print(f"[tiers] 墙钟截止 {wall_deadline} 已过，本次不启动采集")
+                wall_dt = _now - timedelta(minutes=1)
+            else:
+                print(f"[tiers] 墙钟截止 {wall_deadline}（全档共享）")
+        except ValueError:
+            print(f"[tiers] --deadline 格式应为 HH:MM，收到 {wall_deadline!r}，忽略")
     stats: dict[str, dict] = {}
     for tier in want:
         rows = sel.get(tier) or []
@@ -430,17 +477,20 @@ def run(conn, day: str, tiers: list[str] | None = None,
             continue
         cap = rows[0]["_cap"]
         sub = bool((cfg.get(tier) or {}).get("sub_comments", False))
-        if tier in NIGHT_TIERS:
+        night_group = (tier in NIGHT_TIERS) and wall_dt is None
+        if night_group:
             if tier not in night_dl:
                 night_dl[tier] = datetime.now() + timedelta(minutes=night_min)
         elif evening_dl is None:
             evening_dl = datetime.now() + timedelta(minutes=evening_min)
+            if wall_dt is not None and wall_dt < evening_dl:
+                evening_dl = wall_dt
         # 全量档按平台拆开跑（crawl_by_ids 一次只服务一个平台）
         for pf in sorted({r["platform"] for r in rows}):
             sub_rows = [r for r in rows if r["platform"] == pf]
             ids = [r["url"] if pf == "xhs" and r.get("url") else r["id"].split(":", 1)[-1]
                    for r in sub_rows]
-            dl = night_dl[tier] if tier in NIGHT_TIERS else evening_dl
+            dl = night_dl[tier] if night_group else evening_dl
             left = (dl - datetime.now()).total_seconds() / 60.0
             if left < 2:        # 剩不到 2 分钟起不了一个片，直接记预算耗尽
                 print(f"[tiers] {tier} · {pf} 本组预算已用尽（剩 {left:.1f} 分），跳过")
@@ -482,19 +532,33 @@ def main() -> int:
     ap.add_argument("--tiers", help="限定档位，逗号分隔：full,deep,base,rand")
     ap.add_argument("--platforms", help="限定平台，逗号分隔：dy,wb,xhs")
     ap.add_argument("--budget-min", type=float, help="本档预算（分钟），到点放弃剩余")
+    ap.add_argument("--caps", help="按档覆盖单帖上限，如 full=100,full2=60,deep=30,base=10")
+    ap.add_argument("--ignore-hours", action="store_true",
+                    help="忽略 only_hours 夜间闸（晚报批浅采 top 帖时用）")
+    ap.add_argument("--deadline", help="墙钟硬截止 HH:MM，到点不再起新片（与预算取早）")
     a = ap.parse_args()
     day = a.date or (_date.today() - timedelta(days=1)).isoformat()
     pfs = [x.strip() for x in a.platforms.split(",")] if a.platforms else None
     tiers = [x.strip() for x in a.tiers.split(",")] if a.tiers else None
+    caps: dict[str, int] = {}
+    if a.caps:
+        for kv in a.caps.split(","):
+            k, _, v = kv.partition("=")
+            if not v.strip():
+                print(f"[tiers] --caps 项 {kv!r} 缺值，忽略")
+                continue
+            caps[k.strip()] = int(v)
     conn = get_conn()
-    sel = select_tiers(conn, day, pfs)
+    sel = select_tiers(conn, day, pfs, caps=caps or None)
     if tiers:
         # 干跑也要跟执行同口径（full 展开成 full+full2），否则表里永远显示全部档，
         # 看不出「今晚实际会抓哪几档」。
         sel = {t: v for t, v in sel.items() if t in expand_tiers(tiers)}
-    print_plan(day, sel, estimate(sel))
+    print_plan(day, sel, estimate(sel), evening_all=bool(a.deadline or a.ignore_hours))
     if a.run:
-        run(conn, day, tiers=tiers, platforms=pfs, budget_min=a.budget_min)
+        run(conn, day, tiers=tiers, platforms=pfs, budget_min=a.budget_min,
+            caps=caps or None, ignore_hours=a.ignore_hours,
+            wall_deadline=a.deadline)
     elif not a.plan:
         print("\n（只出计划未采集；加 --run 执行）")
     return 0
