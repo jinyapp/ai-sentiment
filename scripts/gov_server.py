@@ -134,14 +134,14 @@ def _events(q: str, limit: int = 60) -> list[dict]:
         if q:
             rows = conn.execute(
                 """SELECT id, name, name_latest, first_day, last_day, posts_total,
-                          heat_total, sentiment, risk, status
+                          heat_total, sentiment, risk, status, ev_type, ev_key
                      FROM events WHERE name LIKE ? OR IFNULL(summary,'') LIKE ?
                     ORDER BY last_day DESC, heat_total DESC LIMIT ?""",
                 (f"%{q}%", f"%{q}%", limit)).fetchall()
         else:
             rows = conn.execute(
                 """SELECT id, name, name_latest, first_day, last_day, posts_total,
-                          heat_total, sentiment, risk, status
+                          heat_total, sentiment, risk, status, ev_type, ev_key
                      FROM events ORDER BY last_day DESC, heat_total DESC LIMIT ?""",
                 (limit,)).fetchall()
         return [dict(r) for r in rows]

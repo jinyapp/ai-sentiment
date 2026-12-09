@@ -71,6 +71,9 @@ input[type=text]:focus{outline:2px solid #cfe0f3;outline-offset:-1px}
 .chip{display:inline-block;font-size:11px;padding:1px 7px;border-radius:10px;margin:0 4px 4px 0;
   background:var(--neu-soft);color:var(--neu);font-family:var(--mono)}
 .chip button{border:none;background:none;padding:0 0 0 4px;color:inherit;font-size:11px}
+.tag{display:inline-block;font-size:10px;line-height:14px;padding:0 5px;border-radius:7px;
+  background:var(--accent-soft, #e8f0fb);color:var(--accent, #2b6cb0);font-family:var(--mono);
+  vertical-align:middle;margin-left:2px}
 .posts{max-height:340px;overflow:auto;border-top:1px solid var(--line)}
 .post{padding:8px 14px;border-bottom:1px solid var(--line);font-size:12.5px}
 .post .h{display:flex;gap:8px;align-items:center;color:var(--ink-3);font-family:var(--mono);font-size:11px}
@@ -283,8 +286,8 @@ async function doSearch() {
   const j = await api("/api/events?limit=60&q=" + encodeURIComponent(q));
   $("#elist").innerHTML = (j.items || []).map((e) => `
     <div class="eitem" data-id="${e.id}">
-      <div>${esc(e.name)}</div>
-      <div class="m">#${e.id} · ${esc(e.first_day)}~${esc(e.last_day)} · ${e.posts_total} 帖 · ${esc(e.sentiment || "")} · ${esc(e.status || "")}</div>
+      <div>${esc(e.name)}${e.ev_key ? ' <span class="tag">键</span>' : ""}</div>
+      <div class="m">#${e.id} · ${esc(e.first_day)}~${esc(e.last_day)} · ${e.posts_total} 帖 · ${esc(e.ev_type || "未分类")} · ${esc(e.status || "")}</div>
     </div>`).join("") || '<div class="body hint">没搜到。</div>';
 }
 $("#btnSearch").onclick = doSearch;
@@ -314,6 +317,8 @@ function renderDetail(d) {
       <div class="k">规模</div><div class="v">${e.posts_total} 帖 · 热度 ${e.heat_total ?? 0} · ${esc(e.status || "")}</div>
       <div class="k">模型判断</div><div class="v">${esc(e.sentiment || "-")} · ${esc(e.risk || "-")}</div>
       <div class="k">地点</div><div class="v">${e.place ? esc(e.place) : '<span style="color:var(--ink-3)">未识别（可在下方「地点」一行手工填）</span>'}</div>
+      <div class="k">事件类型</div><div class="v">${esc(e.ev_type || "未分类")}${e.merge_policy ? ` · 合并策略 ${esc(e.merge_policy)}` : ""}</div>
+      <div class="k">身份键</div><div class="v">${e.ev_key ? `<code style="font-size:11.5px">${esc(e.ev_key)}</code>` : '<span style="color:var(--ink-3)">未建键（要素不全或类型不参与建键）</span>'}${e.ev_place ? ` · 属地 ${esc(e.ev_place)}` : ""}</div>
     </div>`;
   const rows = FIELDS.map(([f, label]) => {
     const o = ov[f];
