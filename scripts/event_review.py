@@ -396,6 +396,31 @@ def undo_merge(conn, log_id: int) -> dict:
     return {"undone": int(log_id), "restored": dup, "keeper": keeper}
 
 
+def redo_merge(conn, log_id: int) -> dict:
+    """把撤销过的合并再合回去（2026-12-09）：撤销只该是 reversible，不是判决。
+
+    撤销时会落一条 `later` 判定，扫描队列里不再出现这对——那是为了防今晚自动合并
+    照着同样理由再并一次，代价是「撤销点错了」之后再也没入口。这里给它一条回头路：
+    清掉那条 later、用原记录里的 dup/keeper 重新并一遍，并照常写新流水（旧记录保留
+    undone=1 的历史事实，不篡改）。
+    """
+    row = conn.execute("SELECT * FROM event_merge_log WHERE id=?", (int(log_id),)).fetchone()
+    if not row:
+        raise ValueError("没有这条合并记录")
+    if not row["undone"]:
+        raise ValueError("这条合并还在生效，没有可恢复的东西")
+    dup, keeper = int(row["dup"]), int(row["keeper"])
+    for eid, who in ((dup, "被并事件"), (keeper, "宿主事件")):
+        if not conn.execute("SELECT 1 FROM events WHERE id=?", (eid,)).fetchone():
+            raise ValueError(f"{who} #{eid} 已不存在，可能又被别的操作处理过")
+    ea.decide_pair(conn, dup, keeper, "same",
+                   note=f"撤销合并 #{int(log_id)} 后人工恢复")
+    res = merge(conn, dup, keeper, mode="manual",
+                reason=f"恢复合并 #{int(log_id)}（撤销后误操作回滚）")
+    res["restored_from"] = int(log_id)
+    return res
+
+
 def merges(conn, limit: int = 20) -> list[dict]:
     return [dict(r) for r in conn.execute(
         """SELECT id, at, dup, keeper, mode, dup_name, keeper_name, reason, undone
@@ -428,7 +453,9 @@ def auto_reason(p: dict) -> str:
     # 火灾）名称/摘要都只共享「太原+火灾」，模型也常被同一个楼名带偏，绝不自动并。
     try:
         from event_lifecycle import _accident_conflict
-        if _accident_conflict(a.get("name"), b.get("name")):
+        if _accident_conflict(a.get("name"), b.get("name"),
+                              a.get("summary"), b.get("summary"),
+                              a.get("place"), b.get("place")):
             return ""
     except Exception:
         pass

@@ -215,12 +215,21 @@ async function loadMerges() {
         <span class="tag ${m.mode === "auto" ? "a" : ""}">${m.mode === "auto" ? "自动" : "人工"}</span>
         <span class="n" title="${esc(m.reason || "")}">${esc(m.dup_name)} → #${m.keeper} ${esc(m.keeper_name)}</span>
         <span class="t">${esc(m.at.slice(5, 16))}</span>
-        ${m.undone ? '<span class="t">已撤销</span>'
+        ${m.undone ? `<span class="t">已撤销</span><button data-redo="${m.id}">恢复合并</button>`
                    : `<button class="danger" data-undo="${m.id}">撤销</button>`}
       </div>`).join("") : '<div class="hint">还没有合并记录。</div>';
   } catch (e) { $("#merges").innerHTML = '<div class="hint">读取失败：' + esc(e.message) + "</div>"; }
 }
 $("#merges").addEventListener("click", async (ev) => {
+  const rb = ev.target.closest("button[data-redo]");
+  if (rb) {
+    if (!confirm("把这次合并再合回去？会用原记录里的两条事件重新并一遍，并新写一条合并流水（旧的撤销记录保留）。")) return;
+    try {
+      await post("/api/redo", {id: +rb.dataset.redo});
+      toast("已恢复合并"); loadMerges(); loadQueue();
+    } catch (e) { toast("恢复失败：" + e.message); }
+    return;
+  }
   const b = ev.target.closest("button[data-undo]"); if (!b) return;
   if (!confirm("撤销这次合并？两条事件会各自恢复成合并前的样子（成员帖、逐日数据一起还原）。")) return;
   try {
@@ -286,7 +295,7 @@ $("#elist").addEventListener("click", (e) => {
 });
 
 const FIELDS = [["name","标题"],["sentiment","情感"],["risk","风险"],["owner","责任主体"],
-                ["summary","摘要"],["suggestion","建议"]];
+                ["place","地点"],["summary","摘要"],["suggestion","建议"]];
 
 async function openEvent(id) {
   try {
@@ -303,6 +312,7 @@ function renderDetail(d) {
       <div class="k">周期</div><div class="v">${esc(e.first_day)} ~ ${esc(e.last_day)}</div>
       <div class="k">规模</div><div class="v">${e.posts_total} 帖 · 热度 ${e.heat_total ?? 0} · ${esc(e.status || "")}</div>
       <div class="k">模型判断</div><div class="v">${esc(e.sentiment || "-")} · ${esc(e.risk || "-")}</div>
+      <div class="k">地点</div><div class="v">${e.place ? esc(e.place) : '<span style="color:var(--ink-3)">未识别（可在下方「地点」一行手工填）</span>'}</div>
     </div>`;
   const rows = FIELDS.map(([f, label]) => {
     const o = ov[f];

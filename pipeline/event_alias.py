@@ -88,7 +88,7 @@ def resolve(conn: sqlite3.Connection, name: str) -> int | None:
 
 # ---------------------------------------------------------------- 人工改判覆盖
 
-OVERRIDE_FIELDS = ("name", "sentiment", "risk", "summary", "suggestion", "owner")
+OVERRIDE_FIELDS = ("name", "sentiment", "risk", "summary", "suggestion", "owner", "place")
 
 
 def set_override(conn: sqlite3.Connection, event_id: int, field: str,

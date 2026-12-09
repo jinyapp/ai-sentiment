@@ -225,7 +225,9 @@ def _match_by_entity(ev: dict, cands: list[dict], day: str | None = None,
         return None
     best, best_n = None, 0
     for c in cands:
-        if _accident_conflict(ev.get("name"), c.get("name")):
+        if _accident_conflict(ev.get("name"), c.get("name"),
+                              ev.get("summary"), c.get("summary"),
+                              ev.get("place"), c.get("place")):
             continue                     # 同一小区/同一品牌物业的另一起事故不算同一件
         if day:
             try:
@@ -306,13 +308,34 @@ def _shared_proper(a: str, b: str) -> str:
 _ACCIDENT_WORDS = ("火灾", "火情", "起火", "爆炸", "坍塌", "中毒", "泄漏", "踩踏")
 
 
-def _accident_conflict(name_a, name_b) -> bool:
-    """两条事件名是不是「同城不同场」的事故（模型/规则都不该把它们并到一起）。"""
+def _accident_conflict(name_a, name_b, sum_a=None, sum_b=None,
+                       place_a=None, place_b=None) -> bool:
+    """两条事件名是不是「同城不同场」的事故（模型/规则都不该把它们并到一起）。
+
+    两条判据取并集（2026-12-09 补地点判据）：
+    1) 两边区县都认得出来、却不在同一个区县 → 一定是两场事故（金屋大厦在小店区
+       亲贤北街、豪生国际公寓在迎泽区柳巷街道，旧逻辑只比名字，看不出来）；
+       区县优先取事件表的 place 字段（模型归组时给的），没有再从名称/摘要里抽；
+    2) 名字除通用词外没有任何 ≥3 字专名重合 → 不同楼/不同街，也是两场。
+    """
     a, b = _norm(str(name_a or "")), _norm(str(name_b or ""))
     if not any(w in a for w in _ACCIDENT_WORDS):
         return False
     if not any(w in b for w in _ACCIDENT_WORDS):
         return False
+    try:
+        from event_place import districts as _districts
+    except ImportError:  # 作为包导入时
+        from .event_place import districts as _districts
+    da = _districts(a, sum_a, place_a)
+    db = _districts(b, sum_b, place_b)
+    if da and db:
+        if not (da & db):
+            return True
+        # 同一个区：名字有包含关系（「X火灾」↔「X火灾及后续」）就放行，
+        # 其余仍要求 ≥3 字专名重合——同区两栋楼的两起火灾仍然是两件事。
+        if a and b and (a in b or b in a):
+            return False
     return len(_shared_proper(a, b)) < 3
 
 
@@ -370,7 +393,8 @@ def _match_by_name(name: str, cands: list[dict], ev: dict | None = None,
     na = _norm(name)
     best_weak, best_sim = None, 0.0
     for c in cands:
-        if _accident_conflict(name, c["name"]):
+        if _accident_conflict(name, c["name"], (ev or {}).get("summary"), c.get("summary"),
+                              (ev or {}).get("place"), c.get("place")):
             continue                     # 同城不同场的事故：名称再像也不并
         s = name_sim(name, c["name"])
         if s >= NAME_STRONG:
@@ -448,7 +472,9 @@ def _llm_judge(new_events: list[dict], cands: list[dict]) -> dict[int, int]:
                 continue
             if 1 <= ni <= len(batch) and 1 <= oi <= len(cands):
                 _ne, _ol = batch[ni - 1], cands[oi - 1]
-                if _accident_conflict(_ne.get("name"), _ol.get("name")):
+                if _accident_conflict(_ne.get("name"), _ol.get("name"),
+                                     _ne.get("summary"), _ol.get("summary"),
+                                     _ne.get("place"), _ol.get("place")):
                     # 模型被同一个楼名带偏（2026-12-09 金屋/豪生实例）：直接驳回
                     print(f"[lifecycle] 驳回事故配对：{_ne.get('name')} × {_ol.get('name')}")
                     continue
@@ -559,6 +585,24 @@ def _recompute(conn: sqlite3.Connection, eid: int, run_day: str,
                  status=excluded.status""",
             (eid, d, by_day[d]["n"], cum_p, by_day[d]["heat"], cum_h, "active"))
     conn.commit()
+    # 地点（2026-12-09）：模型归组时给的 place 优先；没有就用规则从名称/摘要/关键词抽，
+    # 只填空值——已有人工值（override）与模型值都不覆盖。
+    try:
+        from event_place import label as _place_label
+    except ImportError:
+        from .event_place import label as _place_label
+    if ev and str(ev.get("place") or "").strip():
+        conn.execute(
+            "UPDATE events SET place=? WHERE id=? AND (place IS NULL OR TRIM(place)='')",
+            (str(ev["place"]).strip()[:40], eid))
+        conn.commit()
+    _prow = conn.execute("SELECT name, summary, keywords, place FROM events WHERE id=?",
+                         (eid,)).fetchone()
+    if _prow and not str(_prow["place"] or "").strip():
+        _guess = _place_label(_prow["name"], _prow["summary"], _prow["keywords"])
+        if _guess:
+            conn.execute("UPDATE events SET place=? WHERE id=?", (_guess, eid))
+            conn.commit()
     # 人工改判覆盖（2026-12-09）：上面按模型结果改写过的字段，若治理台有人工值，
     # 在这里盖回去。放在最后，重跑多少次都不会把人工判断冲掉。
     try:
@@ -589,15 +633,16 @@ def _insert_event(conn: sqlite3.Connection, day: str, ev: dict,
         """INSERT INTO events(name, name_latest, sentiment, risk, summary, suggestion,
                               keywords, platforms, first_seen, last_seen, first_day, last_day,
                               active_days, posts_total, heat_total, heat_peak, status,
-                              owner, created_at, updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                              owner, place, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (_nm[:30], _nm[:30],
          str(ev.get("sentiment") or ""), str(ev.get("risk") or ""),
          str(ev.get("summary") or ""), str(ev.get("suggestion") or ""),
          json.dumps(_keywords(ev), ensure_ascii=False), platforms,
          pub[0] if pub else f"{day} 00:00:00", pub[-1] if pub else f"{day} 00:00:00",
          days[0], days[-1], len(days), len(members), heat, heat, "active",
-         str(ev.get("owner") or "").strip()[:30] or None, now, now))
+         str(ev.get("owner") or "").strip()[:30] or None,
+         (str(ev.get("place") or "").strip()[:40] or None), now, now))
     eid = int(cur.lastrowid)
     for r in members:
         conn.execute("INSERT OR IGNORE INTO event_posts(event_id, post_id, day) VALUES (?,?,?)",

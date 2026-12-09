@@ -139,7 +139,9 @@ def build_prompt(chunk, idx: int, total: int) -> list[dict]:
         "2) 对每个事件给出：事件名（8字内）、涉及的帖子 id 列表、总评论数、"
         "主导情感(正面/中性/负面/争议)、风险等级(高/中/低)、一句话事件摘要、一条处置建议、"
         "责任主体（该事件指向的职能单位/企业/机构，如 市住建局/迎泽区政府/太原地铁/涉事公交公司；"
-        "跨单位或看不出主体时给空字符串，不要猜）。\n"
+        "跨单位或看不出主体时给空字符串，不要猜）、地点（\`区县＋街道或地标\`，"
+        "如「小店区亲贤北街」「迎泽区柳巷」「杏花岭区万达广场」；帖子里看不出地点就给空字符串，"
+        "不要拿「太原」顶替，也不要写省份）。\n"
         "事件名的写法：「属地/主体 + 事件」的名词短语，例如「太原金屋大厦火灾」「平遥丸子黑作坊曝光」"
         "「太原小区物业费纠纷」。不要写成评论句——「引发热议」「引发担忧」「持续发酵」「最新进展」"
         "「网友直呼离谱」这类尾巴一律不要；不要用问号、感叹号、引号；"
@@ -147,7 +149,8 @@ def build_prompt(chunk, idx: int, total: int) -> list[dict]:
         "只输出一个 JSON 对象，不要输出任何其他文字，格式：\n"
         '{"events": [{"name": "事件名", "post_ids": ["id1","id2"], '
         '"post_count": 2, "total_comments": 123, "sentiment": "负面", '
-        '"risk": "高", "summary": "……", "suggestion": "……", "owner": "……"}]}\n'
+        '"risk": "高", "summary": "……", "suggestion": "……", "owner": "……", '
+        '"place": "区县＋街道/地标或空"}]}\n'
         "注意：post_ids 必须原样使用清单中的 id；post_count 必须等于 post_ids 长度；"
         "没有可归组的事件则 events 为空数组。" % (idx, total, len(chunk))
     )
@@ -232,6 +235,9 @@ def _normalize(evs, valid_ids: set) -> list[dict]:
             "summary": str(ev.get("summary") or "")[:200],
             "suggestion": str(ev.get("suggestion") or "")[:200],
             "owner": str(ev.get("owner") or "").strip()[:30] or None,
+            # 地点（2026-12-09）：模型给的「区县＋街道/地标」，空串表示看不出，
+            # 落库前由 event_lifecycle 再回退一层规则抽取，不用「太原」凑数。
+            "place": str(ev.get("place") or "").strip()[:40] or None,
         })
     out.sort(key=lambda e: e["total_comments"], reverse=True)
     return out

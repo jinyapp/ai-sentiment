@@ -125,6 +125,13 @@ def _event_detail(eid: int) -> dict:
         if not row:
             raise ValueError("事件不存在")
         ev = dict(row)
+        # 地点（2026-12-09）：区县+地标折算，只做展示与人工判断依据；
+        # 归组侧的硬约束在 event_lifecycle._accident_conflict()。
+        try:
+            import event_place as _ep
+            ev["place"] = _ep.label(ev.get("name"), ev.get("summary"), ev.get("keywords"))
+        except Exception:  # noqa: BLE001
+            ev["place"] = ""
         posts = [dict(r) for r in conn.execute(
             """SELECT p.id, p.platform, p.published_at, p.liked_count, p.comment_count,
                       p.content, ep.day
@@ -248,6 +255,13 @@ class Handler(BaseHTTPRequestHandler):
                 conn = er.connect()
                 try:
                     return self._json({"ok": True, **er.undo_merge(conn, int(body["id"]))})
+                finally:
+                    conn.close()
+            if path == "/api/redo":
+                # 撤销点错了：把这次合并按原记录再合回去（2026-12-09）
+                conn = er.connect()
+                try:
+                    return self._json({"ok": True, **er.redo_merge(conn, int(body["id"]))})
                 finally:
                     conn.close()
             if path == "/api/diff":

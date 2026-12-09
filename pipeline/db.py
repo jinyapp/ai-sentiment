@@ -218,6 +218,7 @@ CREATE TABLE IF NOT EXISTS events (
   heat_total  INTEGER DEFAULT 0,          -- 累计互动热度（按当前 posts 计数重算）
   heat_peak   INTEGER DEFAULT 0,          -- 单日最高热度
   status      TEXT DEFAULT 'active',      -- active 今日有新帖 / cooling 3 天内活跃 / closed 已平息
+  place       TEXT,                       -- 事件地点（2026-12-09）：区县+街道/地标，模型归组时给，缺省回退规则抽取
   created_at  TEXT NOT NULL,
   updated_at  TEXT NOT NULL
 );
@@ -452,6 +453,11 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # 2026-12-07：跨期主题线归属（topics 表）。只关联不合并，事件本身口径不变。
         conn.execute("ALTER TABLE events ADD COLUMN topic_id INTEGER")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_events_topic ON events(topic_id)")
+        conn.commit()
+    if ecols and "place" not in ecols:
+        # 2026-12-09：事件地点（区县＋街道/地标）。归组时由模型给出，缺省由
+        # event_place 从名称/摘要回退抽取；用途是防「同城不同场」的错误归并。
+        conn.execute("ALTER TABLE events ADD COLUMN place TEXT")
         conn.commit()
     ocols = {r[1] for r in conn.execute("PRAGMA table_info(event_override)")}
     if ocols and "orig" not in ocols:
