@@ -340,6 +340,7 @@ function renderDetail(d) {
       <div class="h"><span>${esc(p.platform)}</span><span>${esc(String(p.published_at || "").slice(0,16))}</span>
         <span>赞 ${p.liked_count ?? 0}</span><span>评 ${p.comment_count ?? 0}</span>
         ${p.kw_flag ? `<span class="tag warn" title="采集关键词「${esc(p.keyword || "")}」与事件主题无交集，疑似误吸附">词不相关</span>` : ""}
+        <button class="x" data-act="movepost" data-pid="${esc(p.id)}">移入</button>
         <button class="x" data-act="rmpost" data-pid="${esc(p.id)}">摘出</button></div>
       <div class="c">${esc((p.content || "").slice(0, 220))}</div>
     </div>`).join("");
@@ -382,6 +383,13 @@ $("#detail").addEventListener("click", async (ev) => {
       await post("/api/override", {id, field:f, value:val});
       toast(act === "clear" ? "已撤销，回到模型判断" : "已改判（重算也会保留）");
       openEvent(id); return;
+    }
+    if (act === "movepost") {
+      const pid = btn.dataset.pid;
+      const to = prompt("移到哪个事件？填事件编号（当前 #" + id + "）");
+      if (!to || +to === id) return;
+      await post("/api/post", {id:+to, post_id:pid, action:"add"});
+      toast("已移到 #" + to); openEvent(id); return;
     }
     if (act === "rmpost") {
       const pid = btn.dataset.pid;
