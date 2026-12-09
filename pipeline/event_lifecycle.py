@@ -177,20 +177,43 @@ def candidates(conn: sqlite3.Connection, day: str) -> list[dict]:
 # --------------------------------------------------------------------------- 三级匹配
 
 def _match_by_posts(conn: sqlite3.Connection, post_ids: list[str],
-                    cand_ids: set[int]) -> int | None:
-    """帖子重叠：成员帖已挂在某事件下 → 同一事件（取重叠最多者）。"""
+                    cand_ids: set[int], ev_key: str | None = None) -> int | None:
+    """帖子重叠：成员帖已挂在某事件下 → 同一事件（取重叠最多者）。
+
+    身份键闸门（2026-12-09）：两边键都存在且不同，说明是两件确定不同的事，
+    哪怕共享一条转发帖也不许并——这是整条链路最靠前、原本毫无闸门的一道。
+    """
     ids = [p for p in post_ids if p]
     if not ids:
         return None
     qm = ",".join("?" * len(ids))
     rows = conn.execute(
         f"""SELECT event_id, COUNT(*) c FROM event_posts
-             WHERE post_id IN ({qm}) GROUP BY event_id ORDER BY c DESC LIMIT 1""",
+             WHERE post_id IN ({qm}) GROUP BY event_id ORDER BY c DESC LIMIT 8""",
         ids).fetchall()
     for r in rows:
-        if not cand_ids or r["event_id"] in cand_ids:
-            return int(r["event_id"])
+        eid = int(r["event_id"])
+        if cand_ids and eid not in cand_ids:
+            continue
+        if ev_key:
+            row = conn.execute("SELECT ev_key FROM events WHERE id=?", (eid,)).fetchone()
+            ckey = row["ev_key"] if row else None
+            if ckey and ckey != ev_key:
+                continue
+        return eid
     return None
+
+
+def _potential_key(ev: dict, day: str | None = None) -> str | None:
+    """算出这条待归属事件的身份键（不落库），供匹配阶段做否决用。"""
+    try:
+        from evkeys import build as _evbuild
+    except ImportError:
+        from .evkeys import build as _evbuild
+    try:
+        return _evbuild(ev, day).get("ev_key")
+    except Exception:  # noqa: BLE001 —— 键算不出来就不表态
+        return None
 
 
 # 机构实体（2026-12-08）：判「两条事件是不是同一件事」。只收有专名的单位，
@@ -920,7 +943,8 @@ def attach_day(conn: sqlite3.Connection, day: str, events: list[dict],
     for i, ev in enumerate(events):
         if i in assigned:
             continue
-        eid = _match_by_posts(conn, [str(p) for p in ev.get("post_ids", [])], cand_ids)
+        eid = _match_by_posts(conn, [str(p) for p in ev.get("post_ids", [])], cand_ids,
+                              ev_key=_potential_key(ev, day))
         if eid:
             assigned[i] = eid
     # 同机构实体（2026-12-08）：名称不像、帖子不重叠，但写着同一家公司/学校/
