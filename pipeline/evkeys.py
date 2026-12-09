@@ -11,12 +11,17 @@
 并/会拆多少」再切换。
 
 键格式（各类型都按「最能唯一定位这件事」的字段拼，用 | 分隔）：
-  weather  台站|灾种|起日         太原市气象台|大风+寒潮|2026-11-20
+  weather  属地层级|灾种|过程首日    太原市|大风+寒潮|2026-11-20
   accident 区县|地点名|日           迎泽区|豪生国际公寓|2026-11-08
   notice   发文单位|事项|生效日     太原供水|停水|2026-12-10
   dispute  责任主体|事由            北京升运建筑公司|欠薪
   topic    slug                     taiyuan-snow-2026
   other    无（不建键，仍走旧逻辑）
+
+weather 的发布台取「层级」而不是台站名：2026-12-09 实测，9 条气象事件里 5 条内部
+台站跨层级（#244 一条事件里 11 个台站，含古交/阳曲/娄烦等区县台与交城/吕梁等外地
+转发），按台站名建键会被转发帖撕成十几个键。中央台与外地台不建键——它们发的是全国
+或外省预报，'中央|大风|某日' 会把当天全国的天气并成一件。
 
 merge_policy 与 ev_type 分开存，因为「是不是同一件事」和「要不要跨期归并」不是
 同一个问题：话题有身份（slug 稳定）但跨期只追加不换身份；汇总性事件（"多起火灾"）
@@ -60,6 +65,21 @@ def norm_type(v) -> str:
         if k and k in t:
             return out
     return "other"
+
+
+def norm_issuer(s) -> str:
+    """发布台归到层级，只保留太原市 / 山西省两级；中央、外地返回空（不建键）。"""
+    s = str(s or "")
+    if not s:
+        return ""
+    if "中央" in s or "国家气象" in s:
+        return ""
+    if any(c in s for c in ("小店", "迎泽", "杏花岭", "尖草坪", "万柏林", "晋源",
+                            "清徐", "阳曲", "娄烦", "古交")) or "太原" in s:
+        return "太原市"
+    if "山西" in s:
+        return "山西省"
+    return ""
 
 
 def norm_place(*texts) -> str | None:
@@ -108,6 +128,7 @@ def build(ev: dict, day: str | None = None) -> dict:
     if et == "weather":
         types = [t for t in re.split(r"[,，、/+ ]+", str(parts.get("types") or "")) if t]
         types = sorted({_clean(t, 8) for t in types if _clean(t, 8)})
+        issuer = norm_issuer(issuer)
         if issuer and types and d:
             key = f"{issuer}|{'+'.join(types)}|{d}"
     elif et == "accident":
