@@ -214,9 +214,11 @@ def _event_detail(eid: int) -> dict:
         # 归组侧的硬约束在 event_lifecycle._accident_conflict()。
         try:
             import event_place as _ep
-            ev["place"] = _ep.label(ev.get("name"), ev.get("summary"), ev.get("keywords"))
+            # 现算为空时退回库里存的 place（拆帖重算可能把地名线索删掉了）
+            ev["place"] = (_ep.label(ev.get("name"), ev.get("summary"), ev.get("keywords"))
+                           or ev.get("place") or "")
         except Exception:  # noqa: BLE001
-            ev["place"] = ""
+            ev["place"] = ev.get("place") or ""
         posts = [dict(r) for r in conn.execute(
             """SELECT p.id, p.platform, p.published_at, p.liked_count, p.comment_count,
                       p.keyword, p.content, ep.day
