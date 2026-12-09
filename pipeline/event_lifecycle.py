@@ -528,6 +528,13 @@ def _recompute(conn: sqlite3.Connection, eid: int, run_day: str,
                  status=excluded.status""",
             (eid, d, by_day[d]["n"], cum_p, by_day[d]["heat"], cum_h, "active"))
     conn.commit()
+    # 人工改判覆盖（2026-12-09）：上面按模型结果改写过的字段，若治理台有人工值，
+    # 在这里盖回去。放在最后，重跑多少次都不会把人工判断冲掉。
+    try:
+        from event_alias import apply_overrides as _apply_ov
+    except ImportError:
+        from .event_alias import apply_overrides as _apply_ov
+    _apply_ov(conn, eid)
 
 
 def _norm_event_name(name) -> str:
@@ -766,7 +773,19 @@ def attach_day(conn: sqlite3.Connection, day: str, events: list[dict],
     cand_ids = {int(c["id"]) for c in cands}
 
     assigned: dict[int, int] = {}      # events 下标 → eid
+    # 人工别名（2026-12-09）：优先级最高。同一栋楼/同一家单位会有多个叫法，
+    # 名称相似度和实体抽取都认不出来，只在治理台登记一次就一劳永逸。
+    try:
+        from event_alias import resolve as _alias_resolve
+    except ImportError:
+        from .event_alias import resolve as _alias_resolve
     for i, ev in enumerate(events):
+        _aeid = _alias_resolve(conn, str(ev.get("name") or ""))
+        if _aeid and conn.execute("SELECT 1 FROM events WHERE id=?", (_aeid,)).fetchone():
+            assigned[i] = _aeid
+    for i, ev in enumerate(events):
+        if i in assigned:
+            continue
         eid = _match_by_posts(conn, [str(p) for p in ev.get("post_ids", [])], cand_ids)
         if eid:
             assigned[i] = eid

@@ -223,6 +223,34 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_last_day ON events(last_day, status);
 CREATE INDEX IF NOT EXISTS idx_events_first_day ON events(first_day);
+-- 事件别名（2026-12-09）：同一件事在不同稿件里有多个叫法（金屋大厦 / 豪生国际公寓 /
+-- 茂业天地），靠名称相似度永远对不上，只能人工登记。匹配时先按别名归一，再走其它规则。
+CREATE TABLE IF NOT EXISTS event_alias (
+  alias      TEXT PRIMARY KEY,        -- 规范化后的事件名/关键词（去标点、去空格）
+  event_id   INTEGER NOT NULL,
+  note       TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_event_alias_eid ON event_alias(event_id);
+-- 人工改判覆盖（2026-12-09）：events.py 每次重跑都会按模型结果改写事件名/情感/风险/
+-- 摘要，人工在治理台改的内容会被冲掉。这里存覆盖值，_recompute 落库后再盖回去。
+CREATE TABLE IF NOT EXISTS event_override (
+  event_id   INTEGER NOT NULL,
+  field      TEXT NOT NULL,           -- name | sentiment | risk | summary | suggestion | owner
+  value      TEXT,
+  note       TEXT,
+  decided_at TEXT NOT NULL,
+  PRIMARY KEY (event_id, field)
+);
+-- 配对判定（2026-12-09）：治理台里点「不同事件」要留痕，否则每天都会重新问同一对。
+CREATE TABLE IF NOT EXISTS event_pair_decision (
+  a_id       INTEGER NOT NULL,        -- 两条事件 id，约定 a_id < b_id
+  b_id       INTEGER NOT NULL,
+  verdict    TEXT NOT NULL,           -- same | different | later
+  note       TEXT,
+  decided_at TEXT NOT NULL,
+  PRIMARY KEY (a_id, b_id)
+);
 -- 事件成员帖（多对多；一条帖子只属于一个事件）
 CREATE TABLE IF NOT EXISTS event_posts (
   event_id INTEGER NOT NULL,
@@ -409,6 +437,12 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # 2026-12-07：跨期主题线归属（topics 表）。只关联不合并，事件本身口径不变。
         conn.execute("ALTER TABLE events ADD COLUMN topic_id INTEGER")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_events_topic ON events(topic_id)")
+        conn.commit()
+    ocols = {r[1] for r in conn.execute("PRAGMA table_info(event_override)")}
+    if ocols and "orig" not in ocols:
+        # 2026-12-09：人工改判要能撤销。risk/owner 这类字段 _recompute 根本不动，
+        # 只清掉覆盖记录等于把「低」永久写死在库里，所以登记时先记下当时的原值。
+        conn.execute("ALTER TABLE event_override ADD COLUMN orig TEXT")
         conn.commit()
     ccols = {r[1] for r in conn.execute("PRAGMA table_info(comment_sentiments)")}
     if ccols and "points" not in ccols:

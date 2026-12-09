@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>事件治理台 · 太原舆情</title>
+<style>
+:root{
+  --bg:#f4f3ef;--panel:#ffffff;--panel-2:#faf9f6;--line:#e3e0d8;--line-strong:#cfcbc0;
+  --ink:#1b1b1a;--ink-2:#4a4a46;--ink-3:#8a8880;
+  --neg:#b23a34;--neg-soft:#fbf0ee;--warn:#9a6a1c;--warn-soft:#fbf4e8;
+  --pos:#2f6f4f;--pos-soft:#eef6f1;--neu:#5d6b7a;--neu-soft:#eff2f5;
+  --accent:#2b4a6f;--radius:8px;
+  --mono:ui-monospace,SFMono-Regular,"Cascadia Mono",Menlo,Consolas,monospace;
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:13.5px;line-height:1.6}
+header{position:sticky;top:0;z-index:9;background:var(--panel);border-bottom:1px solid var(--line);
+  padding:10px 18px;display:flex;align-items:center;gap:14px}
+header h1{font-size:15px;margin:0;font-weight:600;letter-spacing:.4px}
+header .status{color:var(--ink-3);font-size:12px}
+header .spacer{flex:1}
+button{font-family:inherit;font-size:12.5px;padding:5px 11px;border-radius:6px;
+  border:1px solid var(--line-strong);background:var(--panel);color:var(--ink-2);cursor:pointer}
+button:hover{background:var(--panel-2);color:var(--ink)}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button.primary:hover{filter:brightness(1.1);color:#fff}
+button.danger{color:var(--neg);border-color:#e0c3bf}
+button.danger:hover{background:var(--neg-soft)}
+button:disabled{opacity:.45;cursor:not-allowed}
+main{display:grid;grid-template-columns:1.35fr 1fr;gap:16px;padding:16px 18px 60px;align-items:start}
+@media (max-width:1100px){main{grid-template-columns:1fr}}
+section{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
+section > h2{margin:0;padding:10px 14px;font-size:13px;font-weight:600;border-bottom:1px solid var(--line);
+  background:var(--panel-2);display:flex;align-items:center;gap:8px}
+section > h2 .n{color:var(--ink-3);font-weight:400}
+.body{padding:12px 14px}
+.hint{color:var(--ink-3);font-size:12px}
+.pair{border:1px solid var(--line);border-radius:var(--radius);margin-bottom:10px;background:var(--panel-2)}
+.pair.tierA{border-left:3px solid var(--accent)}
+.pair .top{display:flex;gap:10px;align-items:center;padding:8px 12px;border-bottom:1px dashed var(--line);
+  font-size:12px;color:var(--ink-3);flex-wrap:wrap}
+.tag{font-family:var(--mono);font-size:11px;padding:1px 6px;border-radius:4px;background:var(--neu-soft);color:var(--neu)}
+.tag.a{background:var(--accent);color:#fff}
+.tag.llm{background:var(--pos-soft);color:var(--pos)}
+.sides{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:10px 12px}
+.side{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:8px 10px}
+.side .name{font-weight:600;margin-bottom:2px}
+.side .meta{font-family:var(--mono);font-size:11px;color:var(--ink-3)}
+.side .sum{color:var(--ink-2);font-size:12px;margin-top:4px;max-height:3.2em;overflow:hidden}
+.acts{display:flex;gap:8px;padding:0 12px 10px;flex-wrap:wrap}
+.search{display:flex;gap:8px;padding:10px 14px;border-bottom:1px solid var(--line)}
+input[type=text]{flex:1;font-family:inherit;font-size:13px;padding:6px 10px;border-radius:6px;
+  border:1px solid var(--line-strong);background:var(--panel);color:var(--ink)}
+input[type=text]:focus{outline:2px solid #cfe0f3;outline-offset:-1px}
+.elist{max-height:230px;overflow:auto}
+.eitem{padding:7px 14px;border-bottom:1px solid var(--line);cursor:pointer;font-size:12.5px}
+.eitem:hover{background:var(--panel-2)}
+.eitem.on{background:#eef3f9}
+.eitem .m{font-family:var(--mono);font-size:11px;color:var(--ink-3)}
+.kv{display:grid;grid-template-columns:70px 1fr;gap:4px 10px;font-size:12.5px;margin-bottom:10px}
+.kv .k{color:var(--ink-3)}
+.kv .v{color:var(--ink-2);word-break:break-all}
+.chip{display:inline-block;font-size:11px;padding:1px 7px;border-radius:10px;margin:0 4px 4px 0;
+  background:var(--neu-soft);color:var(--neu);font-family:var(--mono)}
+.chip button{border:none;background:none;padding:0 0 0 4px;color:inherit;font-size:11px}
+.posts{max-height:340px;overflow:auto;border-top:1px solid var(--line)}
+.post{padding:8px 14px;border-bottom:1px solid var(--line);font-size:12.5px}
+.post .h{display:flex;gap:8px;align-items:center;color:var(--ink-3);font-family:var(--mono);font-size:11px}
+.post .c{margin-top:3px;color:var(--ink-2)}
+.post .x{margin-left:auto}
+.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#1b1b1a;color:#fff;
+  padding:8px 16px;border-radius:8px;font-size:12.5px;opacity:0;transition:.2s;pointer-events:none;z-index:99}
+.toast.on{opacity:.95}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px}
+label.sw{font-size:12px;color:var(--ink-3);display:flex;gap:5px;align-items:center}
+</style>
+</head>
+<body>
+<header>
+  <h1>事件治理台</h1>
+  <span class="status" id="stat">就绪</span>
+  <span class="spacer"></span>
+  <label class="sw"><input type="checkbox" id="useLlm" checked> 模型判对</label>
+  <button id="btnScan">重新扫描</button>
+</header>
+
+<main>
+  <section>
+    <h2>待审配对 <span class="n" id="qn"></span></h2>
+    <div class="body" id="queue"></div>
+  </section>
+
+  <section>
+    <h2>事件</h2>
+    <div class="search">
+      <input type="text" id="q" placeholder="搜事件名 / 摘要，回车">
+      <button id="btnSearch">搜索</button>
+    </div>
+    <div class="elist" id="elist"></div>
+    <div id="detail"><div class="body hint">在上面点一条事件看成员帖、别名、人工改判。</div></div>
+  </section>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+
+function toast(msg) {
+  const t = $("#toast"); t.textContent = msg; t.classList.add("on");
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("on"), 1800);
+}
+async function api(path, opt) {
+  const r = await fetch(path, opt);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || j.error) throw new Error(j.error || ("HTTP " + r.status));
+  return j;
+}
+const post = (p, body) => api(p, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
+
+/* ---------------- 队列 ---------------- */
+async function loadQueue() {
+  const box = $("#queue");
+  box.innerHTML = '<div class="hint">读取中…</div>';
+  try {
+    const j = await api("/api/queue");
+    const items = j.items || [];
+    $("#qn").textContent = items.length ? items.length + " 对" : "";
+    if (!items.length) {
+      box.innerHTML = '<div class="hint">' + esc(j.note || "没有待审配对。") + "</div>";
+      return;
+    }
+    box.innerHTML = items.map((p, i) => pairHtml(p, i)).join("");
+  } catch (e) {
+    box.innerHTML = '<div class="hint">读取失败：' + esc(e.message) + "</div>";
+  }
+}
+function sideHtml(e) {
+  return `<div class="side">
+    <div class="name">${esc(e.name)}</div>
+    <div class="meta">#${e.id} · ${esc(e.first_day)}~${esc(e.last_day)} · ${e.posts_total} 帖 · 热度 ${e.heat_total ?? 0}</div>
+    ${e.summary ? `<div class="sum">${esc(e.summary)}</div>` : ""}
+  </div>`;
+}
+function pairHtml(p, i) {
+  const a = p.a, b = p.b;
+  const llm = p.llm === "same" ? '<span class="tag llm">模型：同一件事</span>' : "";
+  return `<div class="pair ${p.tier === "A" ? "tierA" : ""}" data-i="${i}">
+    <div class="top">
+      <span class="tag ${p.tier === "A" ? "a" : ""}">${p.tier}</span>
+      <span>${p.score.toFixed(2)}</span>
+      <span>间隔 ${p.gap_days} 天</span>
+      <span>${esc(p.why)}</span>
+      ${llm}
+    </div>
+    <div class="sides">${sideHtml(a)}${sideHtml(b)}</div>
+    <div class="acts">
+      <button class="primary" data-act="keepA" data-a="${a.id}" data-b="${b.id}">并进 #${a.id}</button>
+      <button class="primary" data-act="keepB" data-a="${a.id}" data-b="${b.id}">并进 #${b.id}</button>
+      <button data-act="diff" data-a="${a.id}" data-b="${b.id}">不是同一件事</button>
+      <button data-act="open" data-id="${a.id}">看 #${a.id}</button>
+      <button data-act="open" data-id="${b.id}">看 #${b.id}</button>
+      <button data-act="skip" data-i="${i}">稍后</button>
+    </div>
+  </div>`;
+}
+$("#queue").addEventListener("click", async (ev) => {
+  const btn = ev.target.closest("button");
+  if (!btn) return;
+  const act = btn.dataset.act;
+  try {
+    if (act === "skip") { btn.closest(".pair").style.opacity = .35; return; }
+    if (act === "open") { return openEvent(+btn.dataset.id); }
+    if (act === "diff") {
+      if (!confirm(`确认 #${btn.dataset.a} 与 #${btn.dataset.b} 不是同一件事？\n以后不再出现在队列里。`)) return;
+      await post("/api/diff", {a:+btn.dataset.a, b:+btn.dataset.b});
+      toast("已记录"); btn.closest(".pair").remove(); return;
+    }
+    const keeper = act === "keepA" ? +btn.dataset.a : +btn.dataset.b;
+    const dup = act === "keepA" ? +btn.dataset.b : +btn.dataset.a;
+    if (!confirm(`把 #${dup} 合并进 #${keep}？\n成员帖会全部搬过去，#${dup} 删除，名字自动登记为别名。`)) return;
+    const r = await post("/api/merge", {dup, keeper});
+    toast(`已合并：#${r.merged} → #${r.keeper.id}（${r.keeper.posts_total} 帖）`);
+    btn.closest(".pair").remove();
+    openEvent(keeper);
+  } catch (e) { toast("失败：" + e.message); }
+});
+
+/* ---------------- 扫描 ---------------- */
+let poll = null;
+$("#btnScan").onclick = async () => {
+  try {
+    await post("/api/scan", {days:45, llm: $("#useLlm").checked});
+    $("#btnScan").disabled = true;
+    poll = setInterval(checkStatus, 3000);
+    checkStatus();
+  } catch (e) { toast("启动失败：" + e.message); }
+};
+async function checkStatus() {
+  try {
+    const s = await api("/api/status");
+    $("#stat").textContent = s.msg || "";
+    if (!s.running) {
+      clearInterval(poll); $("#btnScan").disabled = false;
+      await loadQueue();
+    }
+  } catch (e) { /* 忽略 */ }
+}
+
+/* ---------------- 事件列表 / 详情 ---------------- */
+async function doSearch() {
+  const q = $("#q").value.trim();
+  const j = await api("/api/events?limit=60&q=" + encodeURIComponent(q));
+  $("#elist").innerHTML = (j.items || []).map((e) => `
+    <div class="eitem" data-id="${e.id}">
+      <div>${esc(e.name)}</div>
+      <div class="m">#${e.id} · ${esc(e.first_day)}~${esc(e.last_day)} · ${e.posts_total} 帖 · ${esc(e.sentiment || "")} · ${esc(e.status || "")}</div>
+    </div>`).join("") || '<div class="body hint">没搜到。</div>';
+}
+$("#btnSearch").onclick = doSearch;
+$("#q").addEventListener("keydown", (e) => { if (e.key === "Enter") doSearch(); });
+$("#elist").addEventListener("click", (e) => {
+  const it = e.target.closest(".eitem"); if (!it) return;
+  document.querySelectorAll(".eitem").forEach((x) => x.classList.remove("on"));
+  it.classList.add("on"); location.hash = "e" + it.dataset.id; openEvent(+it.dataset.id);
+});
+
+const FIELDS = [["name","标题"],["sentiment","情感"],["risk","风险"],["owner","责任主体"],
+                ["summary","摘要"],["suggestion","建议"]];
+
+async function openEvent(id) {
+  try {
+    const d = await api("/api/event?id=" + id);
+    renderDetail(d);
+  } catch (e) { toast("读取失败：" + e.message); }
+}
+function renderDetail(d) {
+  const e = d.event;
+  const ov = Object.fromEntries((d.overrides || []).map((o) => [o.field, o]));
+  const kv = `
+    <div class="kv">
+      <div class="k">编号</div><div class="v">#${e.id}</div>
+      <div class="k">周期</div><div class="v">${esc(e.first_day)} ~ ${esc(e.last_day)}</div>
+      <div class="k">规模</div><div class="v">${e.posts_total} 帖 · 热度 ${e.heat_total ?? 0} · ${esc(e.status || "")}</div>
+      <div class="k">模型判断</div><div class="v">${esc(e.sentiment || "-")} · ${esc(e.risk || "-")}</div>
+    </div>`;
+  const rows = FIELDS.map(([f, label]) => {
+    const o = ov[f];
+    return `<div class="row">
+      <span style="width:56px;color:var(--ink-3);font-size:12px">${label}</span>
+      <input type="text" data-f="${f}" value="${esc(o ? o.value : (e[f] ?? ""))}" style="min-width:0">
+      <button data-act="save" data-f="${f}">${o ? "改" : "改判"}</button>
+      ${o ? `<button class="danger" data-act="clear" data-f="${f}">撤销</button>` : ""}
+    </div>`;
+  }).join("");
+  const als = (d.aliases || []).map((a) => `<span class="chip">${esc(a.alias)}<button data-act="rmalias" data-alias="${esc(a.alias)}">×</button></span>`).join("");
+  const posts = (d.posts || []).map((p) => `
+    <div class="post">
+      <div class="h"><span>${esc(p.platform)}</span><span>${esc(String(p.published_at || "").slice(0,16))}</span>
+        <span>赞 ${p.liked_count ?? 0}</span><span>评 ${p.comment_count ?? 0}</span>
+        <button class="x" data-act="rmpost" data-pid="${esc(p.id)}">摘出</button></div>
+      <div class="c">${esc((p.content || "").slice(0, 220))}</div>
+    </div>`).join("");
+  $("#detail").innerHTML = `
+    <div class="body">
+      ${kv}
+      <div class="row" style="margin:6px 0 12px">
+        <span style="color:var(--ink-3);font-size:12px">别名</span>
+        <input type="text" id="newAlias" placeholder="同一件事的另一种叫法" style="flex:1;min-width:120px">
+        <button data-act="addalias">登记</button>
+      </div>
+      <div style="margin-bottom:8px">${als || '<span class="hint">还没有别名</span>'}</div>
+      ${rows}
+    </div>
+    <div class="posts">${posts || '<div class="body hint">没有成员帖</div>'}</div>`;
+  $("#detail").dataset.id = e.id;
+}
+$("#detail").addEventListener("click", async (ev) => {
+  const btn = ev.target.closest("button"); if (!btn) return;
+  const id = +$("#detail").dataset.id;
+  const act = btn.dataset.act;
+  try {
+    if (act === "save" || act === "clear") {
+      const f = btn.dataset.f;
+      const val = act === "clear" ? "" : document.querySelector(`#detail input[data-f="${f}"]`).value;
+      await post("/api/override", {id, field:f, value:val});
+      toast(act === "clear" ? "已撤销，回到模型判断" : "已改判（重算也会保留）");
+      openEvent(id); return;
+    }
+    if (act === "rmpost") {
+      const pid = btn.dataset.pid;
+      if (!confirm("把这条帖从事件里摘出？（帖子本身保留，只是不再算进这个事件）")) return;
+      await post("/api/post", {id, post_id:pid, action:"remove"});
+      toast("已摘出"); openEvent(id); return;
+    }
+    if (act === "addalias") {
+      const v = $("#newAlias").value.trim();
+      if (!v) return;
+      await post("/api/alias", {alias:v, event_id:id});
+      toast("别名已登记"); openEvent(id); return;
+    }
+    if (act === "rmalias") {
+      await post("/api/alias", {alias:btn.dataset.alias, remove:true});
+      toast("已删除别名"); openEvent(id); return;
+    }
+  } catch (e) { toast("失败：" + e.message); }
+});
+
+/* ---------------- 启动 ---------------- */
+loadQueue();
+doSearch();
+checkStatus();
+if (location.hash.startsWith("#e")) openEvent(+location.hash.slice(2));
+</script>
+</body>
+</html>
