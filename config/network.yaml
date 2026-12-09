@@ -14,5 +14,10 @@ phone_ip: ""
 # 本地代理端口（collect_social 的 egress.yaml slot 里写 http://127.0.0.1:7891 即指到这里）
 port: 7891
 
+# 手机流量月度额度（GB）。0 = 不限额。超了之后出口选择会跳过手机代理、采集自动
+# 退回直连（本月不再走手机，除非手动清零），防止重跑/误配把套餐烧光。
+# 查看与清零：python pipeline\traffic_meter.py --phone-usage | --phone-reset
+quota_gb: 10
+
 # 出口查询页
 check_url: "https://myip.ipip.net"
