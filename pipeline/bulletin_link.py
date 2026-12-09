@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+import re
 import sqlite3
 from collections import Counter
 from datetime import datetime
@@ -44,7 +45,6 @@ def _org(conn: sqlite3.Connection, bid: int) -> str:
     rows = conn.execute(
         """SELECT p.content FROM bulletin_posts b JOIN posts p ON p.id=b.post_id
             WHERE b.bulletin_id=?""", (bid,)).fetchall()
-    import re
     orgs = Counter()
     for r in rows:
         for m in re.finditer(r"([\u4e00-\u9fa5]{2,10}?(?:气象台|气象局))", r[0] or ""):
@@ -52,22 +52,33 @@ def _org(conn: sqlite3.Connection, bid: int) -> str:
     return orgs.most_common(1)[0][0] if orgs else ""
 
 
-def _primary_type(conn: sqlite3.Connection, bid: int, start: str, types: str) -> str:
-    """起手灾种：取开始那天帖子里出现最多的预警类型。
+_WX = ("大风|沙尘|大雾|霾|暴雨|暴雪|寒潮|高温|霜冻|雷电|道路结冰|冰雹|强对流")
+_RE_NAME_TYPES = re.compile(rf"((?:{_WX})(?:·(?:{_WX}))*)(?:蓝色|黄色|橙色|红色)预警")
 
-    不能把整条过程的所有灾种都塞进键——11-04 那条过程横跨 5 天、并了 6 种灾种，
-    键变成「大雾+大风+寒潮+暴雪+道路结冰+高温」，跟任何一条实际预警都对不上。
-    一个天气过程有起手信号，用它当身份比用并集可靠。
+
+def _primary_type(conn: sqlite3.Connection, bid: int, start: str, types: str,
+                  name: str = "") -> str:
+    """主灾种：优先取事件名里排第一的那个（event_name 按全程出现次数排序），
+    名字里取不到再看开始那天帖子里最多的类型。
+
+    不能把整条过程的所有灾种都塞进键——11-04 那条横跨 5 天、并了 6 种灾种，键会变成
+    「大雾+大风+寒潮+暴雪+道路结冰+高温」，跟任何一条实际预警都对不上；也不能只看
+    开始那天：10-26 那条开局是霜冻、第二天才转大风，只看开始日会把「太原大风蓝色
+    预警」的键写成大雾，两边对不上。
     """
+    m = _RE_NAME_TYPES.search(name or "")
+    if m:
+        first = m.group(1).split("·")[0].strip()
+        if first:
+            return first
     rows = conn.execute(
         """SELECT p.content FROM bulletin_posts b JOIN posts p ON p.id=b.post_id
             WHERE b.bulletin_id=? AND substr(p.published_at,1,10)=?""", (bid, start)).fetchall()
-    import re
     cnt = Counter()
     for r in rows:
-        for m in re.finditer(r"(大风|沙尘|大雾|霾|暴雨|暴雪|寒潮|高温|霜冻|雷电|"
-                             r"道路结冰|冰雹|强对流)预警", r[0] or ""):
-            cnt[m.group(1)] += 1
+        for mm in re.finditer(r"(大风|沙尘|大雾|霾|暴雨|暴雪|寒潮|高温|霜冻|雷电|"
+                              r"道路结冰|冰雹|强对流)预警", r[0] or ""):
+            cnt[mm.group(1)] += 1
     if cnt:
         return cnt.most_common(1)[0][0]
     return (types.split(",")[0] if types else "")
@@ -89,9 +100,9 @@ def build_keys(conn: sqlite3.Connection) -> int:
     """给全部公告事件写 ev_key / ev_place。缺发布台或缺本地台站的不建键。"""
     n = 0
     for r in conn.execute(
-            "SELECT id, start_day, types, areas FROM bulletin_events").fetchall():
-        bid, start, types, areas = r[0], r[1], r[2] or "", r[3] or ""
-        ptype = _primary_type(conn, bid, start, types)
+            "SELECT id, name, start_day, types, areas FROM bulletin_events").fetchall():
+        bid, nm, start, types, areas = r[0], r[1] or "", r[2], r[3] or "", r[4] or ""
+        ptype = _primary_type(conn, bid, start, types, nm)
         issuer = _local_issuer(_org(conn, bid))
         k = ev_build({"ev_type": "weather",
                       "key_parts": {"issuer": issuer, "types": ptype, "date": start},
@@ -133,7 +144,17 @@ def link(conn: sqlite3.Connection) -> dict:
             multi += 1
     conn.commit()
 
-    # 回写键：一条公告事件只对应一个热点事件、该事件尚未有键、且名字确实是预警。
+    # 「一对一」要双向看：公告事件只能挂一个热点事件，热点事件也只能被一条公告
+    # 事件认领。只看前者会漏掉 #244 —— 它同时被 #18（11-15~19）和 #19（11-20~23）
+    # 认领，是两场天气并成一条，给谁写键都等于替它认了个错身份。
+    owners: dict[int, set[int]] = {}
+    for bid, hits in overlap.items():
+        if len({e for e, _ in hits}) == 1:
+            owners.setdefault(hits[0][0], set()).add(bid)
+    one_to_one = [(b, e) for e, bs in owners.items() if len(bs) == 1 for b in bs]
+    multi_b = sum(1 for hits in overlap.values() if len({e for e, _ in hits}) > 1)
+    multi_e = sum(1 for bs in owners.values() if len(bs) > 1)
+    multi = multi_b + multi_e
     # 「名字是预警」这条不能省：12-06 那条公告按帖子重叠对到了 #560「太原初雪清雪
     # 除冰与交通保障」（524 帖的综合话题），把天气身份写给它会污染那条事件的语义。
     wrote = 0
