@@ -388,3 +388,11 @@ wsl.exe -d Ubuntu-22.04 -u root -- systemctl start vllm
 - `run_full_crawl.ps1` / `run_inc_18.ps1`：默认改「分流」模式（不再 `Enter-CrawlerEgress` 整机切，改为 `net_split.ps1 ensure`）；要旧行为设 `AI_EGRESS_MODE=whole`。健康检查里的 `Invoke-EgressReconcile` 保留不动（接管手工 bind 的现场）。
 - 实测：经 7891 出口 = 联通 218.26.81.124，直连 = 移动 111.53.225.234；拉 5MB 文件，手机网卡 rx +4.97MB（经代理）/ +0.00MB（直连）。
 - 边界：只覆盖 HTTP(S) 的 API 层。CDP 真实 Chrome（登录态、页面加载）不认代理，仍在办公网；要浏览器也走手机，只能整机切或另开带 `--proxy-server` 的独立 Chrome。
+
+### 一之七（2026-12-09）出口再细分：xhs 常态手机、wb 只 T3 走手机、主体办公+461 兜底
+- 用户拍板：xhs 常态走手机；wb 只 T3 同城热搜词走手机；wb 属地词搜索/评论主体平时直连办公，真被 461 挡住再切手机跑一轮。
+- 为此给出口选择加了「阶段」维度（此前只有平台）：`ip_guard.slots_for(platform, cfg, stage)`，slot 写 `stages: ["T3"]` 表示只对该阶段生效，不写则全阶段适用；`load_cfg` 保留 `stages` 字段。
+- 贯通：`collect_social.crawl(..., stage=None)` → `_mc_run_once(..., stage)` → `_proxy_env(platform, stage)`；`weibo_city_hot.crawl_t3_hot_topics` 两处 `crawl(..., stage="T3")`（popular 主搜与实时流补搜都算 T3）。`crawl_by_ids`（评论补齐）不带阶段，按平台默认走。
+- `config\egress.yaml`（gitignore）现在四条：`xhs-phone`(7891)、`wb-t3-phone`(7891, stages T3)、`wb-main-office`(直连)、`wb-phone-fallback`(7891)，顺序即优先级；`enabled: true` 只为让「③被封→顺延④」自动生效（阈值沿用 4 片/40%/90 分钟）。
+- 自测：`pick` xhs→xhs-phone、wb/T3→wb-t3-phone、wb/main→直连、dy→None；模拟 wb-main-office 封禁 60 分钟后 `pick("wb","main")` 自动落到 wb-phone-fallback，T3 不受影响。
+- 已知残余风险（当初反对按阶段切的理由，现按用户决定保留）：同一批里 T3 与主体走不同运营商出口，平台侧会看到同账号短时 IP 跳变；缓解点是每个分片是独立子进程、片内出口一致，且 T3 与主体本就是不同搜索流。
