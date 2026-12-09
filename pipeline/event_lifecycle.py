@@ -621,6 +621,27 @@ def _norm_event_name(name) -> str:
     return normalize_name(name) or str(name or "")[:30]
 
 
+def _unique_name(conn: sqlite3.Connection, nm: str, day: str) -> str:
+    """同名事件去重（2026-12-09）：台账里已有同名时给新事件补日期后缀。
+
+    「太原大风蓝色预警」「太原交通事故频发」这类模板名每月都出现，名称相似度又
+    极高，跨月会并存两条一模一样的名字（实测 #8/#244、#198/#516），报告和台账
+    里没法区分是哪一次。补「（11月8日）」既不破坏原名，又能一眼分开。
+    """
+    row = conn.execute("SELECT id FROM events WHERE name=? LIMIT 1", (nm[:30],)).fetchone()
+    if not row:
+        return nm[:30]
+    try:
+        d = date.fromisoformat(day[:10])
+        tag = f"（{d.month}月{d.day}日）"
+    except (ValueError, TypeError):
+        return nm[:30]
+    alt = (nm[:28] + tag)[:30]
+    if conn.execute("SELECT id FROM events WHERE name=? LIMIT 1", (alt,)).fetchone():
+        alt = (nm[:26] + tag + f"#{day[5:7]}{day[8:10]}")[:30]
+    return alt
+
+
 def _insert_event(conn: sqlite3.Connection, day: str, ev: dict,
                   members: list[sqlite3.Row]) -> int:
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -628,7 +649,7 @@ def _insert_event(conn: sqlite3.Connection, day: str, ev: dict,
     days = sorted({_day_of(r["published_at"], day) for r in members})
     heat = sum(_heat(r) for r in members)
     platforms = "·".join(sorted({str(r["platform"] or "") for r in members if r["platform"]}))
-    _nm = _norm_event_name(ev.get("name") or "未命名事件")
+    _nm = _unique_name(conn, _norm_event_name(ev.get("name") or "未命名事件"), day)
     cur = conn.execute(
         """INSERT INTO events(name, name_latest, sentiment, risk, summary, suggestion,
                               keywords, platforms, first_seen, last_seen, first_day, last_day,
