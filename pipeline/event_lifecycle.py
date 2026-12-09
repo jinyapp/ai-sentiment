@@ -79,6 +79,18 @@ WEAK_BIGRAM = 0.55   # 弱档第二证据：二元组 Jaccard 下限
 LLM_MAX_NEW = 25     # LLM 判定时每侧最多送多少条（控 token）
 LLM_MAX_CAND = 30
 
+# 后续/复发（2026-12-09）：同一起事件隔几天再起一波，名称几乎一样、还带「及后续」
+# 这种尾巴，但中间停了几天。弱档要求 gap<=1 天接不住，会把它肢解成两条独立事件
+# （12-08 的「太原金屋大厦火灾及后续」vs 11-26 起、12-01 收尾的「太原金屋大厦火灾」，
+# 累计 229 帖被劈成 6 帖的新事件）。
+FOLLOWUP_DAYS = 30
+# 判专名时剔掉的通用词：剩下 >=3 字才算「同一座楼/同一家单位」这种硬证据。
+_GENERIC_TOKENS = ("太原市", "太原", "山西省", "山西", "小店区", "小店", "区", "市", "县",
+                   "街道", "社区", "火灾", "事故", "爆炸", "坍塌", "中毒", "车祸", "案件",
+                   "通报", "后续", "事件", "情况", "关注", "救援", "处置", "调查", "现场",
+                   "发生", "引发", "受伤", "遇难", "死亡", "伤亡", "人员", "视频", "曝光",
+                   "网民", "网友", "回应", "官方", "发布", "进展", "处理", "隐患")
+
 
 # --------------------------------------------------------------------------- 基础工具
 
@@ -256,6 +268,66 @@ def _second_evidence(ev: dict | None, cand: dict, na: str, day: str | None) -> b
     if o1 and o2 and o1 == o2:
         return True
     return _bigram_jac(na, _norm(cand.get("name"))) >= WEAK_BIGRAM
+
+
+def _shared_proper(a: str, b: str) -> str:
+    """两个事件名的最长公共片段，剥掉通用词后还剩什么。
+
+    只用最长公共子串，不用集合交集——「太原」两字几乎每条都有，
+    交集算出来的专名全是噪声。剥剩 >=3 字才当作「同一座楼/同一家单位」。
+    """
+    import difflib
+    na, nb = _norm(a), _norm(b)
+    sm = difflib.SequenceMatcher(None, na, nb, autojunk=False)
+    best = ""
+    for blk in sm.get_matching_blocks():
+        seg = na[blk.a:blk.a + blk.size]
+        if len(seg) > len(best):
+            best = seg
+    for g in _GENERIC_TOKENS:
+        best = best.replace(g, "")
+    return best
+
+
+def _followup_candidates(conn: sqlite3.Connection, day: str) -> list[dict]:
+    """近 FOLLOWUP_DAYS 天出现过的全部事件，含已 closed 的。
+
+    candidates() 只回 7 天内、且要求 last_day 在窗口里；「停了几天又起来」的事件
+    正好落在窗口外，所以后续匹配单独查一份更宽的名单。
+    """
+    since = (date.fromisoformat(day) - timedelta(days=FOLLOWUP_DAYS)).isoformat()
+    rows = conn.execute(
+        """SELECT * FROM events
+            WHERE last_day >= ? AND first_day <= ?
+            ORDER BY last_day DESC, id DESC""",
+        (since, day[:10])).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _match_followup(ev: dict, conn: sqlite3.Connection, day: str,
+                    exclude: set[int] | None = None) -> int | None:
+    """后续/复发：名称高度相似 + 共享专名 → 并回原事件。
+
+    门槛比名称弱档严（0.75 + 专名 >=3 字），因为允许的间隔从 1 天放到 30 天：
+    没有专名兜底的话，「太原某小区电动车起火」这种模板名会和一个月前的另一起火灾串上。
+    """
+    name = str(ev.get("name") or "")
+    if not name:
+        return None
+    exclude = exclude or set()
+    best, best_s = None, 0.0
+    for c in _followup_candidates(conn, day):
+        cid = int(c["id"])
+        if cid in exclude:
+            continue
+        s = name_sim(name, c["name"])
+        if s < 0.75:
+            continue
+        if len(_shared_proper(name, c["name"])) < 3:
+            continue
+        if s > best_s:
+            best, best_s = c, s
+    return int(best["id"]) if best else None
 
 
 def _match_by_name(name: str, cands: list[dict], ev: dict | None = None,
@@ -705,11 +777,32 @@ def attach_day(conn: sqlite3.Connection, day: str, events: list[dict],
         eid = _match_by_name(str(ev.get("name") or ""), cands, ev, day)
         if eid and eid not in assigned.values():
             assigned[i] = eid
+    # 后续/复发（2026-12-09）：名称几乎一样、带「及后续」尾巴、中间停了几天的事件，
+    # 前两道都接不住（弱档要求 gap<=1 天；候选池只有 7 天）。这里按「专名 + 高相似」
+    # 并回原事件，让累计帖数/热度接上，而不是另起一条 6 帖的新事件。
+    for i, ev in enumerate(events):
+        if i in assigned:
+            continue
+        eid = _match_followup(ev, conn, day, exclude=set(assigned.values()))
+        if eid and eid not in assigned.values():
+            assigned[i] = eid
     # LLM 语义判定（兜底）
     if use_llm:
         rest = [i for i in range(len(events)) if i not in assigned]
         taken = set(assigned.values())
         left_c = [c for c in cands if int(c["id"]) not in taken]
+        # 候选不是「最近 30 条」（2026-12-09）：12-08 有 172 个候选，11-26 起的
+        # 金屋大厦火灾排到 30 名开外，模型压根没看到它。改成「最近 12 条 + 名称最像的 12 条」。
+        if len(left_c) > LLM_MAX_CAND:
+            _recent = left_c[:12]
+            _names = [str(events[i].get("name") or "") for i in rest]
+
+            def _best_sim(c):
+                return max((name_sim(n, c["name"]) for n in _names), default=0.0)
+
+            _by_sim = sorted(left_c, key=lambda c: -_best_sim(c))[:12]
+            _keep = {id(c) for c in _recent}
+            left_c = _recent + [c for c in _by_sim if id(c) not in _keep]
         if rest and left_c:
             judge = _llm_judge([events[i] for i in rest], left_c)
             for ni, eid in judge.items():

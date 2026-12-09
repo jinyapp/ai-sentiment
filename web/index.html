@@ -1234,7 +1234,11 @@
             (e.days_span > 1
               ? '<span class="badge life" title="首现 ' + esc(e.first_day) + '，已持续 ' + e.days_span +
                 ' 天（末次 ' + esc(e.last_active || "") + '），累计 ' +
-                (e.cum_posts || e.post_count || 1) + ' 帖">第' + e.day_index + '天</span>'
+                (e.cum_posts || e.post_count || 1) + ' 帖">第' + e.day_index + '天' +
+                // 2026-12-09：本期只进来 1 帖的持续事件，光写「第13天」看不出规模，
+                // 「1 帖」看着像当天冒出来的孤立帖；把累计直接写在徽标上。
+                (Number(e.cum_posts || 0) > Number(e.post_count || 1)
+                  ? ' · 累计' + e.cum_posts + '帖' : '') + '</span>'
               : (e.single_day
                 ? '<span class="badge od" title="只在 ' + esc(e.first_day || "") +
                   ' 这一天有帖，之后没有新增：是一次性热点，不是持续发酵">仅 1 天</span>'
@@ -1244,9 +1248,10 @@
           "</div>" +
           (showSum ? '<div class="ev-m" style="display:block;color:var(--ink-2)">' + esc(sum) + "</div>" : "") +
           '<div class="ev-m">' +
-            "<span><b>" + ((e.post_count||1) + (e.dup_posts||0)) + "</b> 帖" +
+            "<span>" + (Number(e.cum_posts || 0) > Number(e.post_count || 1) ? "本期 " : "") +
+              "<b>" + ((e.post_count||1) + (e.dup_posts||0)) + "</b> 帖</span>" +
               (e.dup_posts ? '<span class="ev-dup" title="同一段文字被反复发帖，已按内容合并计数">· 同文 ' +
-                e.dup_posts + "</span>" : "") + "</span>" +
+                e.dup_posts + "</span>" : "") +
             "<span>" + esc(e.platforms || "-") + "</span>" +
             "<span>综合热度 <b>" + num(e.score) + "</b></span>" +
             "<span>首发 " + fmtTime(e.first_ts) + "</span>" +

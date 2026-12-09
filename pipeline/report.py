@@ -2175,7 +2175,13 @@ def build_report(conn, day: str, now: datetime | None = None,
     for e in llm_evs:
         # 2026-11-06：events.json 里的单帖高热事件（single=True/仅 1 帖）标「单帖」，
         # 不能冒充「多帖归组」——读者据此判断事件是否多源扩散。
-        e["source"] = "单帖" if (e.get("post_count") == 1 or e.get("single")) else "多帖归组"
+        # 2026-12-09：老事件当天只进来 1 帖时不能标「单帖」。金屋大厦火灾第 13 天只剩
+        # 1 条监控视频帖，累计 230 帖，标成「单帖」会让读者以为这是当天冒出来的孤立帖。
+        # 只有「当日新建且只有 1 帖」才算单帖。
+        _single = (e.get("post_count") == 1 or e.get("single"))
+        if _single and int(e.get("day_index") or 1) > 1:
+            _single = False          # 老事件当天只进来 1 帖，仍是「多帖归组」
+        e["source"] = "单帖" if _single else "多帖归组"
         # 2026-12-08：事件名规范化（去句末标点、截断）。LLM 常把整句摘要当名字，
         # 近 100 个负面事件里 31 个带句号、超 40 字，标题栏和台账读起来像正文。
         e["name"] = _norm_ev_name(e.get("name"))
