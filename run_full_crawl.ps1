@@ -24,15 +24,24 @@ $gate = $LASTEXITCODE
     Out-File -Append -FilePath $logFile -Encoding utf8
 if ($gate -ne 0) { exit 0 }
 
-# 占出口：切到手机热点（无手机网卡时记录告警，批次继续跑）
+# 出口（2026-12-09 改分流）：默认不再整机切手机，只让采集 API 层走 127.0.0.1:7891
+# （pipeline\netbind.py 出站绑手机网卡），默认路由保持办公有线——批跑 6~8 小时期间
+# 你在这台机器上的办公、会议、远程都不吃手机流量。要旧行为（全机走手机）：AI_EGRESS_MODE=whole
 $code = 0
 $egressOk = $false
-try {
-    . (Join-Path $root "scripts\egress_lib.ps1")
-    Enter-CrawlerEgress -Job "full" -LogFile $logFile
-    $egressOk = $true
-} catch {
-    "[egress] 占出口失败，本批按当前网络继续: $($_.Exception.Message)" | Out-File -Append -FilePath $logFile -Encoding utf8
+$egressMode = if ($env:AI_EGRESS_MODE) { $env:AI_EGRESS_MODE.ToLower() } else { "split" }
+if ($egressMode -eq "whole") {
+    try {
+        . (Join-Path $root "scripts\egress_lib.ps1")
+        Enter-CrawlerEgress -Job "full" -LogFile $logFile
+        $egressOk = $true
+    } catch {
+        "[egress] 占出口失败，本批按当前网络继续: $($_.Exception.Message)" | Out-File -Append -FilePath $logFile -Encoding utf8
+    }
+} else {
+    "[egress] 分流模式：采集 API 走手机（127.0.0.1:7891），全机默认出口保持办公网" |
+        Out-File -Append -FilePath $logFile -Encoding utf8
+    try { & (Join-Path $root "scripts\net_split.ps1") ensure | Out-File -Append -FilePath $logFile -Encoding utf8 } catch { }
 }
 
 try {

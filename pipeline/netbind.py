@@ -29,6 +29,7 @@ Chrome 浏览器层（CDP 登录态）不走代理，仍在办公网——要给
 from __future__ import annotations
 
 import argparse
+import os
 import http.client
 import re
 import select
@@ -210,9 +211,16 @@ def serve(port: int, cfg: dict | None = None) -> None:
         print("[netbind] 手机网卡没有 IPv4（热点/数据线断了？）→ 代理不启动")
         sys.exit(2)
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    # 不用 SO_REUSEADDR：Windows 上它允许两个进程同时监听同一端口，会出现「双代理抢连接」
+    # 导致偶发 10054（2026-12-09 自测踩到）。这里要的是「已在跑就别再起」。
     srv.bind(("127.0.0.1", port))
     srv.listen(128)
+    # 自己写 pid，方便被自愈拉起（collect_social._ensure_local_proxy）后 net_split.ps1 stop 也能停掉
+    try:
+        (ROOT / "logs").mkdir(exist_ok=True)
+        (ROOT / "logs" / "netbind.pid").write_text(str(os.getpid()), encoding="ascii")
+    except OSError:
+        pass
     print(f"[netbind] 监听 127.0.0.1:{port} → 绑定源地址 {ip}（手机流量）；其余流量仍走默认路由")
     while True:
         c, _ = srv.accept()
@@ -237,7 +245,12 @@ def main() -> None:
         print(f"手机出口    : {egress_ip(ip) if ip else '—'}")
         return
     if a.serve:
-        serve(a.port or int(cfg["port"]), cfg)
+        port = a.port or int(cfg["port"])
+        try:
+            serve(port, cfg)
+        except OSError as exc:
+            print(f"[netbind] 端口 {port} 已被占用（多半已有一个代理在跑）：{exc}")
+            sys.exit(0)
         return
     ap.print_help()
 

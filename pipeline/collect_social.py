@@ -186,7 +186,6 @@ def _is_local_proxy(url: str) -> bool:
 def _local_proxy_alive(url: str, timeout: float = 1.5) -> bool:
     """本机代理端口能否连上（手机流量分流代理，见 pipeline/netbind.py）。"""
     try:
-        import socket
         from urllib.parse import urlsplit
 
         u = urlsplit(str(url))
@@ -196,6 +195,41 @@ def _local_proxy_alive(url: str, timeout: float = 1.5) -> bool:
         return True
     except OSError:
         return False
+
+
+_SPAWN_TRIED: set[str] = set()
+
+
+def _ensure_local_proxy(url: str) -> bool:
+    """本地分流代理没起就自己拉起一次（每个进程只试一次）。
+
+    采集批次无人值守，手机热点常在、代理进程却可能因重启没了；这里自愈比让整片
+    采集白跑一轮划算。拉不起来就返回 False，调用方退回直连。
+    """
+    if _local_proxy_alive(url):
+        return True
+    if url in _SPAWN_TRIED:
+        return False
+    _SPAWN_TRIED.add(url)
+    try:
+        from urllib.parse import urlsplit
+
+        port = urlsplit(url).port or 7891
+        root = Path(__file__).resolve().parent.parent
+        subprocess.Popen(
+            [sys.executable, str(root / "pipeline" / "netbind.py"), "--serve", "--port", str(port)],
+            cwd=str(root), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=0x00000008 if os.name == "nt" else 0,  # DETACHED_PROCESS
+        )
+    except Exception as exc:
+        print(f"[net] 拉起本地代理失败：{exc}")
+        return False
+    for _ in range(8):
+        time.sleep(0.5)
+        if _local_proxy_alive(url):
+            print(f"[net] 本地分流代理已自愈启动：{url}")
+            return True
+    return False
 
 
 def _proxy_env(platform: str) -> dict | None:
@@ -211,7 +245,7 @@ def _proxy_env(platform: str) -> dict | None:
         if picked["url"]:
             # 本机代理（手机流量）探测：127.0.0.1 的 slot 必须先活着，否则整片采集只是
             # 白挨一轮连接拒绝（2026-12-09 分流改造）。死了就当这条 slot 不存在。
-            if _is_local_proxy(picked["url"]) and not _local_proxy_alive(picked["url"]):
+            if _is_local_proxy(picked["url"]) and not _ensure_local_proxy(picked["url"]):
                 print(f"[net] slot={picked['id']} 本地代理不在（net_split.ps1 start？）→ 改用直连/默认出口")
                 _PROXY_PICKED.pop(platform, None)
             else:

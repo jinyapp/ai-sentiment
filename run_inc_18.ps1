@@ -27,12 +27,22 @@ if ($gate -ne 0) { exit 0 }
 
 $code = 0
 $egressOk = $false
-try {
-    . (Join-Path $root "scripts\egress_lib.ps1")
-    Enter-CrawlerEgress -Job "inc18" -LogFile $logFile
-    $egressOk = $true
-} catch {
-    "[egress] 占出口失败，本批按当前网络继续: $($_.Exception.Message)" | Out-File -Append -FilePath $logFile -Encoding utf8
+# 2026-12-09 出口分流：默认「分流」——默认路由留在办公有线，只有采集 API 层经
+# 127.0.0.1:7891（pipeline\netbind.py，出站绑手机网卡）走手机流量。批跑期间你在电脑上
+# 办公/开会/远程都不再吃手机流量。要回到旧的「整批全机走手机」：设 AI_EGRESS_MODE=whole。
+$egressMode = if ($env:AI_EGRESS_MODE) { $env:AI_EGRESS_MODE.ToLower() } else { "split" }
+if ($egressMode -eq "whole") {
+    try {
+        . (Join-Path $root "scripts\egress_lib.ps1")
+        Enter-CrawlerEgress -Job "inc18" -LogFile $logFile
+        $egressOk = $true
+    } catch {
+        "[egress] 占出口失败，本批按当前网络继续: $($_.Exception.Message)" | Out-File -Append -FilePath $logFile -Encoding utf8
+    }
+} else {
+    "[egress] 分流模式：采集 API 走手机（127.0.0.1:7891），全机默认出口保持办公网" |
+        Out-File -Append -FilePath $logFile -Encoding utf8
+    try { & (Join-Path $root "scripts\net_split.ps1") ensure | Out-File -Append -FilePath $logFile -Encoding utf8 } catch { }
 }
 
 try {

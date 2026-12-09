@@ -378,3 +378,13 @@ wsl.exe -d Ubuntu-22.04 -u root -- systemctl start vllm
   2. 两个事件的摘要都走 `event_override` 人工改写（357 去掉「豪生国际公寓」的错误括注，并写明与 11·8 是两起事故；156 补入家属悼念与市委书记表态），以后重跑不会被模型冲掉；
   3. 加硬闸门 `event_lifecycle._accident_conflict()`：两条名字都含事故词（火灾/火情/爆炸/坍塌/中毒/泄漏/踩踏）却没有任何 ≥3 字非通用专名重合 → 一律不许归并，接入 `_match_by_name`、`_match_by_entity`、`_match_followup` 与 LLM 判定结果的人工驳回，`event_review.auto_reason` 也拒绝自动并；LLM 提示词补「同一楼在不同时间的两起事故是两件事，摘要提到同一楼名不能作为依据」。
 - **词云「米国伟」**：根因是官媒稿正文尾部的署名段（`［图片新闻］太原晚报 贾鹏 米国伟`、`记者 徐方伟 通讯员 杨润德 崔莉霞`）被 jieba 切成 2~3 字人名，同批噪声还有「版权所有/主办/涉企/侵权/专区/掌握/提供/推动/进入/集中/场所」。`word_cloud.py` 改为**分词前剥署名**：`_RE_FOOTER` 从「版权所有/涉企侵权/主办：/ICP备」处整段截断，`_RE_BYLINE` 吃「媒体名＋记者/通讯员/摄影＋2~4 字人名」，`_RE_CREDIT_NAME` 兜住无媒体名前缀的署名；停用词补官媒排版词与公文套话。用 `web/data/reports.js` 里 103 天 payload 重算词云并回写（备份 `reports.js.bak-20261209`），`agg.js` 同步重建；12-08 热词已无记者名。
+
+### 一之六（2026-12-09）出口分流：采集走手机流量，办公仍走有线
+- 用户问「整机连热点是不是电脑干什么都走手机流量，能不能只让舆情系统的某些任务走手机」。查证：批结束后 `net_egress` 已把默认路由还回办公网（默认出口 = 办公 111.53.225.234 移动；手机网卡 = 218.26.81.124 联通），但**批跑期间是整机切**，6~8 小时里在这台机器上办公照样吃手机流量；且手机网卡 IPv6 绑定已关（`ms_tcpip6 = False`）、无 ::/0 默认路由，所以不存在「IPv6 偷偷走手机」。
+- 新增 `pipeline\netbind.py`：本地 HTTP 代理（默认 127.0.0.1:7891），每条出站 socket 用 `source_address` 绑到手机网卡 IP（Windows 按源地址选路，实测可用）。**不动路由表、不需管理员**，只影响显式走这个代理的请求；CONNECT 隧道 + 普通 HTTP 都支持。
+- 新增 `scripts\net_split.ps1 start|stop|restart|ensure|status`（ensure 幂等，供批次脚本调用）；代理自己写 `logs\netbind.pid`，自愈拉起后也能被 stop 停掉。坑：Windows 上 `SO_REUSEADDR` 会让两个进程同时监听同端口、偶发 10054，已改成不用它 + 端口占用直接退出。
+- `config\egress.yaml`（gitignore）加 slot `phone-hotspot` → `http://127.0.0.1:7891`，平台 `wb`/`xhs`（这两家 API 层原走 proxy.yaml 静态代理，现改走手机）；`dy` 不挂（空结果根因是指纹不是 IP）。
+- `collect_social._proxy_env`：slot 指本机时先探活，死了自愈拉起一次（每进程一次），仍失败就退回直连——不会让整片采集白挨一轮连接拒绝。
+- `run_full_crawl.ps1` / `run_inc_18.ps1`：默认改「分流」模式（不再 `Enter-CrawlerEgress` 整机切，改为 `net_split.ps1 ensure`）；要旧行为设 `AI_EGRESS_MODE=whole`。健康检查里的 `Invoke-EgressReconcile` 保留不动（接管手工 bind 的现场）。
+- 实测：经 7891 出口 = 联通 218.26.81.124，直连 = 移动 111.53.225.234；拉 5MB 文件，手机网卡 rx +4.97MB（经代理）/ +0.00MB（直连）。
+- 边界：只覆盖 HTTP(S) 的 API 层。CDP 真实 Chrome（登录态、页面加载）不认代理，仍在办公网；要浏览器也走手机，只能整机切或另开带 `--proxy-server` 的独立 Chrome。
