@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sqlite3
 import sys
 from datetime import date, datetime
@@ -272,11 +273,26 @@ def _judge_round(pairs: list[dict], idxs: list[int], batch: int,
 
 # ---------------------------------------------------------------- 合并 / 判定
 
-def merge(conn, dup: int, keeper: int) -> dict:
+def _snapshot(conn, dup: int) -> dict:
+    """把一条事件完整序列化，供撤销时原样写回。"""
+    def rows(sql: str) -> list[dict]:
+        return [dict(r) for r in conn.execute(sql, (dup,))]
+    ev = conn.execute("SELECT * FROM events WHERE id=?", (dup,)).fetchone()
+    return {
+        "event": dict(ev) if ev else None,
+        "posts": rows("SELECT post_id, day FROM event_posts WHERE event_id=?"),
+        "days": rows("SELECT * FROM event_days WHERE event_id=?"),
+        "stats": rows("SELECT * FROM event_comment_stats WHERE event_id=?"),
+        "overrides": rows("SELECT * FROM event_override WHERE event_id=?"),
+        "aliases": rows("SELECT alias, note, created_at FROM event_alias WHERE event_id=?"),
+    }
+
+
+def merge(conn, dup: int, keeper: int, mode: str = "manual", reason: str = "") -> dict:
     """把 dup 并进 keeper：成员帖、评论聚合、逐日快照全部改挂，dup 删掉。
 
-    合并后自动把被并事件的名字登记成 keeper 的别名，下次同样的标题直接归位，
-    不必等人工再判一次。
+    合并前把 dup 整条序列化进 event_merge_log，撤销时按快照写回；
+    合并后把 dup 的名字登记成 keeper 的别名，下次同样的标题直接归位。
     """
     dup, keeper = int(dup), int(keeper)
     if dup == keeper:
@@ -285,6 +301,14 @@ def merge(conn, dup: int, keeper: int) -> dict:
     b = conn.execute("SELECT * FROM events WHERE id=?", (keeper,)).fetchone()
     if not a or not b:
         raise ValueError("事件不存在")
+    snap = _snapshot(conn, dup)
+    alias_key = ea.norm(a["name"])
+    conn.execute(
+        """INSERT INTO event_merge_log(at, dup, keeper, mode, dup_name, keeper_name,
+                                      reason, snapshot) VALUES (?,?,?,?,?,?,?,?)""",
+        (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), dup, keeper, mode,
+         a["name"], b["name"], reason, json.dumps(snap, ensure_ascii=False)))
+    log_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
     conn.execute(
         """INSERT OR IGNORE INTO event_posts(event_id, post_id, day)
            SELECT ?, post_id, day FROM event_posts WHERE event_id=?""", (keeper, dup))
@@ -298,13 +322,134 @@ def merge(conn, dup: int, keeper: int) -> dict:
     conn.commit()
     _recompute(conn, keeper, datetime.now().strftime("%Y-%m-%d"))
     refresh_all_status(conn, datetime.now().strftime("%Y-%m-%d"))
-    alias_key = ea.norm(a["name"])
     if alias_key:
         ea.add(conn, alias_key, keeper, note=f"由合并 {dup}→{keeper} 自动登记")
     after = dict(conn.execute(
         "SELECT id, name, first_day, last_day, posts_total, heat_total, status"
         " FROM events WHERE id=?", (keeper,)).fetchone())
-    return {"merged": dup, "keeper": after, "alias": alias_key}
+    return {"merged": dup, "keeper": after, "alias": alias_key, "log_id": log_id}
+
+
+def undo_merge(conn, log_id: int) -> dict:
+    """按快照把一次合并撤回：事件、成员帖、逐日、评论聚合、覆盖、别名全部还原。"""
+    row = conn.execute("SELECT * FROM event_merge_log WHERE id=?", (int(log_id),)).fetchone()
+    if not row:
+        raise ValueError("没有这条合并记录")
+    if row["undone"]:
+        raise ValueError("这条合并已经撤回过")
+    snap = json.loads(row["snapshot"] or "{}")
+    ev, dup, keeper = snap.get("event"), int(row["dup"]), int(row["keeper"])
+    if not ev:
+        raise ValueError("快照里没有事件主体，无法还原")
+    posts = snap.get("posts") or []
+    if posts:
+        q = ",".join("?" * len(posts))
+        conn.execute(f"DELETE FROM event_posts WHERE event_id=? AND post_id IN ({q})",
+                     (keeper, *[p["post_id"] for p in posts]))
+    cols = [c for c in ev if c != "id"]
+    conn.execute(f"INSERT OR REPLACE INTO events(id, {', '.join(cols)}) "
+                 f"VALUES ({', '.join('?' * (len(cols) + 1))})",
+                 (ev["id"], *[ev[c] for c in cols]))
+    for p in posts:
+        conn.execute("INSERT OR IGNORE INTO event_posts(event_id, post_id, day) VALUES (?,?,?)",
+                     (dup, p["post_id"], p["day"]))
+    for d in snap.get("days") or []:
+        conn.execute("INSERT OR REPLACE INTO event_days(event_id, day, new_posts, cum_posts,"
+                     " day_heat, cum_heat, status) VALUES (?,?,?,?,?,?,?)",
+                     (dup, d["day"], d.get("new_posts"), d.get("cum_posts"),
+                      d.get("day_heat"), d.get("cum_heat"), d.get("status")))
+    for s in snap.get("stats") or []:
+        conn.execute("INSERT OR REPLACE INTO event_comment_stats(event_id, day, total_comments,"
+                     " judged, neg_share, digest, viewpoints, demands, risk_signal, updated_at,"
+                     " leads) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                     (dup, s["day"], s.get("total_comments"), s.get("judged"),
+                      s.get("neg_share"), s.get("digest"), s.get("viewpoints"),
+                      s.get("demands"), s.get("risk_signal"), s.get("updated_at"),
+                      s.get("leads")))
+    for o in snap.get("overrides") or []:
+        conn.execute("INSERT OR REPLACE INTO event_override(event_id, field, value, note,"
+                     " decided_at) VALUES (?,?,?,?,?)",
+                     (dup, o["field"], o.get("value"), o.get("note"), o.get("decided_at")))
+    for al in snap.get("aliases") or []:
+        conn.execute("INSERT OR IGNORE INTO event_alias(alias, event_id, note, created_at)"
+                     " VALUES (?,?,?,?)",
+                     (al["alias"], dup, al.get("note"), al.get("created_at")))
+    # 合并时自动登记的那条别名撤掉（否则下次同名帖还会被引到 keeper）
+    auto_alias = ea.norm(row["dup_name"] or "")
+    if auto_alias:
+        conn.execute("DELETE FROM event_alias WHERE alias=? AND event_id=?",
+                     (auto_alias, keeper))
+    conn.execute("UPDATE event_merge_log SET undone=1 WHERE id=?", (int(log_id),))
+    # 撤销等于「别再自动并这一对」：落一条 later，扫描队列里不再出现，
+    # 否则今晚的自动合并会照着同样的理由再并一次。
+    ea.decide_pair(conn, dup, keeper, "later", note=f"撤销合并 #{int(log_id)}")
+    conn.commit()
+    today = datetime.now().strftime("%Y-%m-%d")
+    _recompute(conn, dup, today)
+    _recompute(conn, keeper, today)
+    refresh_all_status(conn, today)
+    return {"undone": int(log_id), "restored": dup, "keeper": keeper}
+
+
+def merges(conn, limit: int = 20) -> list[dict]:
+    return [dict(r) for r in conn.execute(
+        """SELECT id, at, dup, keeper, mode, dup_name, keeper_name, reason, undone
+             FROM event_merge_log ORDER BY id DESC LIMIT ?""", (int(limit),))]
+
+
+# ---------------------------------------------------------------- 自动合并
+
+AUTO_MAX_SMALL = 30      # 小事件帖数上限：几十帖的大事件不能跟小事件一句话就并
+AUTO_RATIO = 0.35        # 小/大 帖数比上限
+AUTO_GAP = 7             # 间隔上限（天）
+
+
+def auto_reason(p: dict) -> str:
+    """能不能不问人就合并。返回理由串（空串＝不能）。
+
+    胆小的三条：模型得判同一件事、两边体量悬殊（小的那条只是个零头）、间隔不超过一周。
+    体量相当的两条（21 帖 vs 14 帖）即便模型说同一件事也不自动并——那种并错了看不出来，
+    而且新闻和评论的统计口径会被搅在一起。
+    """
+    if p.get("llm") != "same" or p.get("gap_days", 99) > AUTO_GAP:
+        return ""
+    a, b = p["a"], p["b"]
+    big, small = max(a["posts_total"], b["posts_total"]), min(a["posts_total"], b["posts_total"])
+    if small > AUTO_MAX_SMALL or big <= 0 or small / big > AUTO_RATIO:
+        return ""
+    why = p.get("why") or ""
+    sim_hit = "名称相似" in why and float(p.get("score") or 0) >= 0.95
+    prop = ""
+    m = re.search(r"同专名「(.+?)」", why)
+    if m:
+        prop = m.group(1)
+    if not (sim_hit or len(prop) >= 3):
+        return ""
+    return (f"模型判同一件事；{small} 帖并入 {big} 帖（{small / big:.0%}）；间隔 {p['gap_days']} 天"
+            + (f"；共享专名「{prop}」" if prop else ""))
+
+
+def automerge(conn, days: int = 14, apply: bool = False) -> list[dict]:
+    """扫一遍最近 days 天，把够胆量的配对直接合并（写流水，可撤销）。"""
+    rows = scan(conn, days, 60, use_llm=True)
+    done = []
+    for p in rows:
+        reason = auto_reason(p)
+        if not reason:
+            continue
+        a, b = p["a"], p["b"]
+        # 留帖多的那条当 keeper
+        dup, keeper = (b["id"], a["id"]) if a["posts_total"] >= b["posts_total"] else (a["id"], b["id"])
+        item = {"dup": dup, "dup_name": (b if dup == b["id"] else a)["name"],
+                "keeper": keeper, "reason": reason}
+        if apply:
+            try:
+                r = merge(conn, dup, keeper, mode="auto", reason=reason)
+                item["log_id"] = r["log_id"]
+            except ValueError as exc:
+                item["error"] = str(exc)
+        done.append(item)
+    return done
 
 
 def remove_post(conn, event_id: int, post_id: str) -> dict:
@@ -366,6 +511,16 @@ def main() -> int:
     p_posts.add_argument("--remove")
     p_posts.add_argument("--add")
 
+    p_auto = sub.add_parser("automerge", help="体量悬殊且模型判同的对直接并掉（可撤销）")
+    p_auto.add_argument("--days", type=int, default=14)
+    p_auto.add_argument("--apply", action="store_true", help="不写库只预演")
+
+    p_undo = sub.add_parser("undo", help="撤销一次合并（按流水快照还原）")
+    p_undo.add_argument("log_id", type=int)
+
+    p_log = sub.add_parser("merges", help="列出最近合并流水")
+    p_log.add_argument("--limit", type=int, default=20)
+
     args = ap.parse_args()
     conn = connect()
 
@@ -380,6 +535,24 @@ def main() -> int:
         if args.json_out:
             Path(args.json_out).write_text(json.dumps(rows, ensure_ascii=False, indent=1),
                                            encoding="utf-8")
+        return 0
+    if args.cmd == "automerge":
+        rows = automerge(conn, args.days, apply=args.apply)
+        for r in rows:
+            tag = "已合并" if args.apply and "log_id" in r else ("预演" if not args.apply else "失败")
+            print(f"[{tag}] {r['dup']} {r['dup_name']}  →  {r['keeper']}  {r['reason']}"
+                  + (f"  (log {r['log_id']}，可撤销)" if r.get("log_id") else "")
+                  + (f"  错误：{r['error']}" if r.get("error") else ""))
+        print(f"[automerge] {len(rows)} 对" + ("（已写库）" if args.apply else "（预演，加 --apply 才执行）"))
+        return 0
+    if args.cmd == "undo":
+        print(json.dumps(undo_merge(conn, args.log_id), ensure_ascii=False))
+        return 0
+    if args.cmd == "merges":
+        for r in merges(conn, args.limit):
+            flag = "已撤销" if r["undone"] else "有效"
+            print(f"#{r['id']} {r['at']} [{r['mode']}/{flag}] {r['dup']} {r['dup_name']}"
+                  f" → {r['keeper']} {r['keeper_name']}  {r['reason'] or ''}")
         return 0
     if args.cmd == "merge":
         print(json.dumps(merge(conn, args.dup, args.keeper), ensure_ascii=False))

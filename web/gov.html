@@ -30,6 +30,12 @@ button.danger{color:var(--neg);border-color:#e0c3bf}
 button.danger:hover{background:var(--neg-soft)}
 button:disabled{opacity:.45;cursor:not-allowed}
 main{display:grid;grid-template-columns:1.35fr 1fr;gap:16px;padding:16px 18px 60px;align-items:start}
+.col{display:flex;flex-direction:column;gap:16px;min-width:0}
+.mrow{display:flex;gap:8px;align-items:center;padding:6px 0;border-bottom:1px dashed var(--line);font-size:12.5px}
+.mrow:last-child{border-bottom:none}
+.mrow .t{font-family:var(--mono);font-size:11px;color:var(--ink-3)}
+.mrow .n{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mrow.off{opacity:.45;text-decoration:line-through}
 @media (max-width:1100px){main{grid-template-columns:1fr}}
 section{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
 section > h2{margin:0;padding:10px 14px;font-size:13px;font-weight:600;border-bottom:1px solid var(--line);
@@ -83,14 +89,21 @@ label.sw{font-size:12px;color:var(--ink-3);display:flex;gap:5px;align-items:cent
   <span class="status" id="stat">就绪</span>
   <span class="spacer"></span>
   <label class="sw"><input type="checkbox" id="useLlm" checked> 模型判对</label>
+  <button id="btnAuto" title="只并体量悬殊、模型判同、间隔一周内的配对，可撤销">自动合并</button>
   <button id="btnScan">重新扫描</button>
 </header>
 
 <main>
-  <section>
-    <h2>待审配对 <span class="n" id="qn"></span></h2>
-    <div class="body" id="queue"></div>
-  </section>
+  <div class="col">
+    <section>
+      <h2>最近合并 <span class="n">自动合并的都在这里，点「撤销」原样还原</span></h2>
+      <div class="body" id="merges"></div>
+    </section>
+    <section>
+      <h2>待审配对 <span class="n" id="qn"></span></h2>
+      <div class="body" id="queue"></div>
+    </section>
+  </div>
 
   <section>
     <h2>事件</h2>
@@ -188,6 +201,48 @@ $("#queue").addEventListener("click", async (ev) => {
     openEvent(keeper);
   } catch (e) { toast("失败：" + e.message); }
 });
+
+/* ---------------- 最近合并 ---------------- */
+async function loadMerges() {
+  try {
+    const j = await api("/api/merges");
+    const items = j.items || [];
+    $("#merges").innerHTML = items.length ? items.map((m) => `
+      <div class="mrow ${m.undone ? "off" : ""}">
+        <span class="t">#${m.id}</span>
+        <span class="tag ${m.mode === "auto" ? "a" : ""}">${m.mode === "auto" ? "自动" : "人工"}</span>
+        <span class="n" title="${esc(m.reason || "")}">${esc(m.dup_name)} → #${m.keeper} ${esc(m.keeper_name)}</span>
+        <span class="t">${esc(m.at.slice(5, 16))}</span>
+        ${m.undone ? '<span class="t">已撤销</span>'
+                   : `<button class="danger" data-undo="${m.id}">撤销</button>`}
+      </div>`).join("") : '<div class="hint">还没有合并记录。</div>';
+  } catch (e) { $("#merges").innerHTML = '<div class="hint">读取失败：' + esc(e.message) + "</div>"; }
+}
+$("#merges").addEventListener("click", async (ev) => {
+  const b = ev.target.closest("button[data-undo]"); if (!b) return;
+  if (!confirm("撤销这次合并？两条事件会各自恢复成合并前的样子（成员帖、逐日数据一起还原）。")) return;
+  try {
+    await post("/api/undo", {id: +b.dataset.undo});
+    toast("已撤销"); loadMerges(); loadQueue();
+  } catch (e) { toast("撤销失败：" + e.message); }
+});
+
+/* ---------------- 自动合并 ---------------- */
+$("#btnAuto").onclick = async () => {
+  if (!confirm("自动合并：把「模型判同一件事 + 小的那条帖数不到大的 35% + 间隔 7 天内」的配对直接并掉。\n每一条都会留流水，随时可撤销。继续？")) return;
+  try {
+    await post("/api/automerge", {days: 45});
+    $("#btnAuto").disabled = true;
+    poll = setInterval(async () => {
+      const s = await api("/api/status");
+      $("#stat").textContent = s.msg || "";
+      if (!s.running) {
+        clearInterval(poll); $("#btnAuto").disabled = false;
+        await loadQueue(); await loadMerges();
+      }
+    }, 3000);
+  } catch (e) { toast("启动失败：" + e.message); }
+};
 
 /* ---------------- 扫描 ---------------- */
 let poll = null;
@@ -311,6 +366,7 @@ $("#detail").addEventListener("click", async (ev) => {
 
 /* ---------------- 启动 ---------------- */
 loadQueue();
+loadMerges();
 doSearch();
 checkStatus();
 if (location.hash.startsWith("#e")) openEvent(+location.hash.slice(2));

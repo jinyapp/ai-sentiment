@@ -74,6 +74,29 @@ def _scan_job(days: int, use_llm: bool) -> None:
             conn.close()
 
 
+def _auto_job(days: int) -> None:
+    conn = None
+    try:
+        conn = er.connect()
+        done = er.automerge(conn, days, apply=True)
+        # 合并完顺手把队列刷新一遍（被并掉的配对自然消失）
+        try:
+            fresh = er.scan(conn, days, 60, use_llm=True)
+            QUEUE_FILE.write_text(json.dumps(fresh, ensure_ascii=False, indent=1),
+                                  encoding="utf-8")
+        except Exception:  # noqa: BLE001  队列刷新失败不影响合并结果
+            pass
+        with _lock:
+            _state.update(running=False, msg=f"自动合并 {len(done)} 对")
+    except Exception as exc:  # noqa: BLE001
+        with _lock:
+            _state.update(running=False, msg=f"失败：{type(exc).__name__}: {exc}")
+        traceback.print_exc()
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def _events(q: str, limit: int = 60) -> list[dict]:
     conn = er.connect()
     try:
@@ -178,6 +201,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"items": ea.list_all(conn)})
                 finally:
                     conn.close()
+            if path == "/api/merges":
+                conn = er.connect()
+                try:
+                    return self._json({"items": er.merges(conn, 30)})
+                finally:
+                    conn.close()
         except (KeyError, ValueError) as exc:
             return self._json({"error": f"{type(exc).__name__}: {exc}"}, 400)
         except Exception as exc:  # noqa: BLE001
@@ -202,7 +231,23 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/merge":
                 conn = er.connect()
                 try:
-                    return self._json({"ok": True, **er.merge(conn, body["dup"], body["keeper"])})
+                    return self._json({"ok": True,
+                                       **er.merge(conn, body["dup"], body["keeper"],
+                                                  reason="治理台人工合并")})
+                finally:
+                    conn.close()
+            if path == "/api/automerge":
+                with _lock:
+                    if _state["running"]:
+                        return self._json({"ok": False, "msg": "已有任务在跑"})
+                    _state.update(running=True, msg="自动合并中…")
+                threading.Thread(target=_auto_job,
+                                 args=(int(body.get("days") or 30),), daemon=True).start()
+                return self._json({"ok": True, "msg": "已开始"})
+            if path == "/api/undo":
+                conn = er.connect()
+                try:
+                    return self._json({"ok": True, **er.undo_merge(conn, int(body["id"]))})
                 finally:
                     conn.close()
             if path == "/api/diff":

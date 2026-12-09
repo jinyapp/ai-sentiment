@@ -251,6 +251,21 @@ CREATE TABLE IF NOT EXISTS event_pair_decision (
   decided_at TEXT NOT NULL,
   PRIMARY KEY (a_id, b_id)
 );
+-- 合并流水（2026-12-09）：自动合并要能撤回。合并等于删事件 + 搬帖，撤不回来就没人
+-- 敢让机器自动动手，所以删之前把整条事件（含成员帖、逐日快照、覆盖、别名）序列化进
+-- snapshot，undo 时原样写回。
+CREATE TABLE IF NOT EXISTS event_merge_log (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  at         TEXT NOT NULL,
+  dup        INTEGER NOT NULL,
+  keeper     INTEGER NOT NULL,
+  mode       TEXT NOT NULL,           -- auto | manual
+  dup_name   TEXT,
+  keeper_name TEXT,
+  reason     TEXT,
+  snapshot   TEXT,                    -- JSON：事件行 + 成员帖 + 逐日 + 评论聚合 + 覆盖 + 别名
+  undone     INTEGER DEFAULT 0
+);
 -- 事件成员帖（多对多；一条帖子只属于一个事件）
 CREATE TABLE IF NOT EXISTS event_posts (
   event_id INTEGER NOT NULL,
