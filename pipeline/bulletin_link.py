@@ -39,6 +39,11 @@ CREATE TABLE IF NOT EXISTS bulletin_event_link(
 );
 """
 
+# 最少重叠帖数。2026-12-09 实测：正常配对是 4~15 帖，#27（10-31~11-01）只和 #104
+# 重叠 2 帖就写了键，证据太薄。这里用绝对帖数而不是比例——两个台账对同一帖的计数
+# 口径不同（公告侧一帖算一条，热点侧可能已归到别的批），比例阈值会随分母漂。
+MIN_OVERLAP = 3
+
 
 def _org(conn: sqlite3.Connection, bid: int) -> str:
     """这条公告事件里出现最多的发布台（气象台/气象局）。"""
@@ -151,7 +156,9 @@ def link(conn: sqlite3.Connection) -> dict:
     for bid, hits in overlap.items():
         if len({e for e, _ in hits}) == 1:
             owners.setdefault(hits[0][0], set()).add(bid)
-    one_to_one = [(b, e) for e, bs in owners.items() if len(bs) == 1 for b in bs]
+    cnt = {(b, e): c for b, hits in overlap.items() for e, c in hits}
+    one_to_one = [(b, e) for e, bs in owners.items() if len(bs) == 1 for b in bs
+                  if cnt.get((b, e), 0) >= MIN_OVERLAP]
     multi_b = sum(1 for hits in overlap.values() if len({e for e, _ in hits}) > 1)
     multi_e = sum(1 for bs in owners.values() if len(bs) > 1)
     multi = multi_b + multi_e
@@ -173,8 +180,25 @@ def link(conn: sqlite3.Connection) -> dict:
             (row[0], row[1], eid))
         wrote += cur.rowcount
     conn.commit()
+
+    # 门槛提高后，上一轮写进去的键可能已经失去依据（#104 就是重叠 2 帖写的）。
+    # 只撤「键值确实等于某条公告事件、且本轮没有通过门槛的配对」的那些，避免误伤
+    # 以后由别的通道写的键。
+    qualified = {(b, e) for b, e in one_to_one}
+    revoked = 0
+    for bid, eid in [(b, e) for b in overlap for e, c in overlap[b]]:
+        if (bid, eid) in qualified:
+            continue
+        row = conn.execute("SELECT ev_key FROM bulletin_events WHERE id=?", (bid,)).fetchone()
+        if not row or not row[0]:
+            continue
+        cur = conn.execute("UPDATE events SET ev_key=NULL WHERE id=? AND ev_key=?",
+                           (eid, row[0]))
+        revoked += cur.rowcount
+    conn.commit()
     return {"with_overlap": len(overlap), "pairs": sum(len(v) for v in overlap.values()),
-            "one_to_one": len(one_to_one), "multi": multi, "events_keyed": wrote}
+            "one_to_one": len(one_to_one), "multi": multi,
+            "events_keyed": wrote, "revoked": revoked}
 
 
 def main() -> int:
@@ -191,7 +215,8 @@ def main() -> int:
     st = link(conn)
     print(f"[bulletin_link] 公告事件 {n} 条已生成身份键")
     print(f"[bulletin_link] 与热点台账有重叠 {st['with_overlap']} 条，配对数 {st['pairs']}，"
-          f"一对多 {st['multi']}，回写事件键 {st['events_keyed']} 个")
+          f"一对多 {st['multi']}，回写事件键 {st['events_keyed']} 个，"
+          f"撤回 {st.get('revoked', 0)} 个")
     for r in conn.execute(
             """SELECT b.id,b.name,b.ev_key,b.event_id,e.name,e.ev_key
                  FROM bulletin_events b LEFT JOIN events e ON e.id=b.event_id
