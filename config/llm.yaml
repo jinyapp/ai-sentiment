@@ -1,0 +1,27 @@
+# ===== 舆情系统的推理服务端点（2026-12-09）=====
+# 谁在读：pipeline\llm.py 的 current()/base_url()/model_name()。
+# 页面切换：管理台「系统」页或 POST /api/llm {"id": "strata"}，写回本文件的 active。
+# 环境变量 LLM_BASE_URL 优先级最高（临时调试/单次跑批用），一旦设置就忽略本文件。
+#
+# active 语义：
+#   auto     —— 按 endpoints 顺序探活，第一个通的就用；都不通则用第一个（由 llm 去唤醒）
+#   具体 id  —— 强制用这条；它不通时 chat() 会报错，不会偷偷换
+#
+# 本机双栈（D:\ai-tools\switch-local-stack.ps1）不能共存，谁在跑取决于你切到哪一栈。
+active: auto
+
+endpoints:
+  - id: llama
+    name: "llama.cpp Qwen3.8-27B"
+    base_url: "http://localhost:8000/v1"
+    note: "本地 llama.cpp 栈（计划任务 LlamaServerKeepAlive 守护，冷启动较快）"
+
+  - id: strata
+    name: "Strata Flash-Next 125B"
+    base_url: "http://localhost:8081/v1"
+    note: "本地 Strata 栈（switch-local-stack.ps1 -To strata；跑它时 8000 会空出来）"
+
+  - id: remote
+    name: "远程 qwen-token-plan"
+    base_url: ""
+    note: "远程接口；base_url 与 model 填好后才会被探活，留空表示暂未配置"

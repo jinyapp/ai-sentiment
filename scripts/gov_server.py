@@ -37,6 +37,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "pipeline"), str(ROOT / "scripts")]
 
 import event_alias as ea  # noqa: E402
 import event_review as er  # noqa: E402
+import llm  # noqa: E402 —— 端点展示与切换（config/llm.yaml）
 
 WEB = ROOT / "web"
 QUEUE_FILE = er.QUEUE_JSON   # 与 nightly 共用同一个缓存文件
@@ -214,6 +215,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"items": er.merges(conn, 30)})
                 finally:
                     conn.close()
+            if path == "/api/llm":
+                # 当前端点 + 全部候选（含存活），页面顶部标签与「系统」页共用
+                return self._json({"current": llm.current(),
+                                   "endpoints": llm.endpoints()})
         except (KeyError, ValueError) as exc:
             return self._json({"error": f"{type(exc).__name__}: {exc}"}, 400)
         except Exception as exc:  # noqa: BLE001
@@ -291,6 +296,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"ok": True, **fn(conn, body["id"], body["post_id"])})
                 finally:
                     conn.close()
+            if path == "/api/llm":
+                # 切端点：{id: "llama|strata|remote|auto", force?: true}
+                # 目标没探活默认拒绝（见 llm.set_endpoint），避免一键把分析链路切空
+                return self._json({"ok": True,
+                                   "current": llm.set_endpoint(str(body["id"]),
+                                                               bool(body.get("force")))})
             if path == "/api/alias":
                 conn = er.connect()
                 try:

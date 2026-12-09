@@ -161,7 +161,7 @@ def review_warnings(conn: sqlite3.Connection, warns: list[dict],
         todo = todo[:cfg["top_n"]]
         # 只做一次探测：模型没起就跳过复核（不在简报链路里冷启动 420s）
         try:
-            alive = llm._probe()  # noqa: SLF001 —— 同仓库内部约定，避免误触发 ensure_vllm 冷启动
+            alive = llm._probe_alive()  # noqa: SLF001 —— 同仓库内部约定，避免误触发 ensure_vllm 冷启动
         except Exception:
             alive = False
         if alive:
