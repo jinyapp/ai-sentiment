@@ -631,6 +631,16 @@ def main() -> int:
             _rep = [p["id"] for p in posts
                     if _full_day and (p.get("published_at") or "")[:10] == run_day] or None
             attach_day(lc, run_day, merged, posts_by_id, replace_ids=_rep)
+            # 天气键归位：同台站同灾种按过程链把键日期统一到链首日，
+            # 否则同一场天气被拆两条时两边键不同，ev_key 永远促不成合并。
+            # 只改键、不改归属（2026-12-09）。
+            try:
+                from weather_chain import rechain
+                st = rechain(lc)
+                if st["changed"]:
+                    print(f"[events] 天气过程链归位：{st['changed']} 条事件键改到链首日")
+            except Exception as exc:  # noqa: BLE001
+                print(f"[events] 天气过程链归位失败（不影响归组）: {type(exc).__name__}: {exc}")
         finally:
             lc.close()
         n_new = sum(1 for e in merged if e.get("is_new"))
