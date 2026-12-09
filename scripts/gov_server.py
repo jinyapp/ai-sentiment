@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import threading
 import traceback
@@ -149,6 +150,59 @@ def _events(q: str, limit: int = 60) -> list[dict]:
         conn.close()
 
 
+_KW_SYS = ("feed", "推荐", "同城", "热榜", "热门", "本地", "搜索", "新闻", "日报",
+           "晚报", "时报", "网", "台", "融媒")
+# 以这些字结尾的多是地名/场所类采集词（滨河西路、晋阳湖、钟楼街），
+# 只代表抓取口径，不代表主题，一律不表态
+_KW_PLACE = ("路", "街", "巷", "桥", "湖", "河", "山", "园", "区", "县", "镇",
+             "村", "站", "城", "门", "寺", "塔", "广场", "公园", "景区", "机场",
+             "医院", "大学", "学校", "小区", "社区")
+
+
+def _kw_offtopic(kw: str, refs: str, content: str = "") -> bool:
+    """采集关键词与事件主题、帖子正文都不搭 → 疑似误吸附（2026-12-09）。
+
+    只做提示，不参与归组。起因：#156 里有一条 7.1 万热度的央视帖，按
+    「太原食品安全」抓进来，正文是消防日逃生科普，与太原火灾无关，却靠文本
+    相似度吸附进了事件。
+
+    判据要两头都不搭才标，避免误伤：关键词剥掉地名后所剩无几（如「太原市」）
+    或只是系统级抓取词（「太原本地feed」）时不表态；核心要 ≥3 字且在两处都
+    找不到踪迹才提示——只看事件名会把「太原投诉」这类泛类目词全标红。
+    """
+    kw = re.sub(r"\s+", "", str(kw or ""))
+    if not kw:
+        return False
+    core = kw
+    for g in ("太原市", "太原", "山西省", "山西", "并州"):
+        core = core.replace(g, "")
+    low = core.lower()
+    if "taiyuan" in low or "shanxi" in low:  # 英文地名同样是抓取口径
+        return False
+    if len(core) < 3:
+        return False
+    if any(s in low for s in _KW_SYS):
+        return False
+    if core.endswith(_KW_PLACE):
+        return False
+    grams = [core[i:i + 2] for i in range(len(core) - 1)]
+    if any(g in (refs or "") for g in grams):
+        return False
+    if any(g in (content or "") for g in grams):
+        return False
+    # 正文与事件名/摘要有一处 4 字以上重合，说明讲的确实是同一件事（只是采集
+    # 时挂的类目词不同），不表态。这一条挡掉了「太原校园安全」挂在无薪招聘、
+    # 「太原医疗纠纷」挂在火灾救治通报上的噪声。
+    body = re.sub(r"\s+", "", str(content or ""))
+    for part in re.sub(r"\s+", "", str(refs or ""))[:200].split("|"):
+        if len(part) < 4:
+            continue
+        for i in range(len(part) - 2):
+            if part[i:i + 3] in body:
+                return False
+    return True
+
+
 def _event_detail(eid: int) -> dict:
     conn = er.connect()
     try:
@@ -165,9 +219,15 @@ def _event_detail(eid: int) -> dict:
             ev["place"] = ""
         posts = [dict(r) for r in conn.execute(
             """SELECT p.id, p.platform, p.published_at, p.liked_count, p.comment_count,
-                      p.content, ep.day
+                      p.keyword, p.content, ep.day
                  FROM event_posts ep JOIN posts p ON p.id = ep.post_id
                 WHERE ep.event_id=? ORDER BY p.published_at DESC""", (eid,))]
+        # 关键词与事件主题、正文两头都不搭的帖打标（只提示，不改归属）
+        _ref = "|".join(str(x or "") for x in (
+            ev.get("name"), ev.get("name_latest"), ev.get("summary"), ev.get("keywords")))
+        for p in posts:
+            p["kw_flag"] = 1 if _kw_offtopic(p.get("keyword"), _ref,
+                                             str(p.get("content") or "")[:400]) else 0
         ovs = [dict(r) for r in conn.execute(
             "SELECT field, value, note, decided_at FROM event_override WHERE event_id=?",
             (eid,))]

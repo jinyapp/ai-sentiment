@@ -74,6 +74,8 @@ input[type=text]:focus{outline:2px solid #cfe0f3;outline-offset:-1px}
 .tag{display:inline-block;font-size:10px;line-height:14px;padding:0 5px;border-radius:7px;
   background:var(--accent-soft, #e8f0fb);color:var(--accent, #2b6cb0);font-family:var(--mono);
   vertical-align:middle;margin-left:2px}
+.tag.warn{background:#fdf0e6;color:#b25a1e}
+.phead{padding:8px 14px;font-size:12px;color:var(--ink-3);border-bottom:1px solid var(--line)}
 .posts{max-height:340px;overflow:auto;border-top:1px solid var(--line)}
 .post{padding:8px 14px;border-bottom:1px solid var(--line);font-size:12.5px}
 .post .h{display:flex;gap:8px;align-items:center;color:var(--ink-3);font-family:var(--mono);font-size:11px}
@@ -330,10 +332,14 @@ function renderDetail(d) {
     </div>`;
   }).join("");
   const als = (d.aliases || []).map((a) => `<span class="chip">${esc(a.alias)}<button data-act="rmalias" data-alias="${esc(a.alias)}">×</button></span>`).join("");
-  const posts = (d.posts || []).map((p) => `
+  const all = d.posts || [];
+  const kwN = all.filter((p) => p.kw_flag).length;
+  const kwOnly = new URLSearchParams(location.search).get("kw") === "1";
+  const posts = (kwOnly ? all.filter((p) => p.kw_flag) : all).map((p) => `
     <div class="post">
       <div class="h"><span>${esc(p.platform)}</span><span>${esc(String(p.published_at || "").slice(0,16))}</span>
         <span>赞 ${p.liked_count ?? 0}</span><span>评 ${p.comment_count ?? 0}</span>
+        ${p.kw_flag ? `<span class="tag warn" title="采集关键词「${esc(p.keyword || "")}」与事件主题无交集，疑似误吸附">词不相关</span>` : ""}
         <button class="x" data-act="rmpost" data-pid="${esc(p.id)}">摘出</button></div>
       <div class="c">${esc((p.content || "").slice(0, 220))}</div>
     </div>`).join("");
@@ -348,9 +354,23 @@ function renderDetail(d) {
       <div style="margin-bottom:8px">${als || '<span class="hint">还没有别名</span>'}</div>
       ${rows}
     </div>
-    <div class="posts">${posts || '<div class="body hint">没有成员帖</div>'}</div>`;
+    <div class="posts">
+      <div class="phead">成员帖 ${all.length} 条${kwN ? `，其中 <b>${kwN}</b> 条词不相关` : ""}
+        ${kwN ? `<label style="margin-left:10px;font-size:12px;color:var(--ink-3);cursor:pointer">
+          <input type="checkbox" id="kwOnly" ${kwOnly ? "checked" : ""}> 只看词不相关</label>` : ""}
+      </div>
+      ${posts || '<div class="body hint">没有成员帖</div>'}</div>`;
   $("#detail").dataset.id = e.id;
 }
+$("#detail").addEventListener("change", (ev) => {
+  if (ev.target.id !== "kwOnly") return;
+  const id = +$("#detail").dataset.id;
+  const u = new URL(location.href);
+  if (ev.target.checked) u.searchParams.set("kw", "1");
+  else u.searchParams.delete("kw");
+  history.replaceState(null, "", u.toString());
+  openEvent(id);
+});
 $("#detail").addEventListener("click", async (ev) => {
   const btn = ev.target.closest("button"); if (!btn) return;
   const id = +$("#detail").dataset.id;
