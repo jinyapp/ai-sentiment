@@ -672,12 +672,20 @@ def _insert_event(conn: sqlite3.Connection, day: str, ev: dict,
     heat = sum(_heat(r) for r in members)
     platforms = "·".join(sorted({str(r["platform"] or "") for r in members if r["platform"]}))
     _nm = _unique_name(conn, _norm_event_name(ev.get("name") or "未命名事件"), day)
+    # 身份字段（2026-12-09 第一步）：只写不判。老事件 ev_key 为空，不会参与任何
+    # 判定；这里写入的键只用于统计「按 key 会并/会拆多少」，判定链路暂不读取。
+    try:
+        from evkeys import build as _evbuild
+    except ImportError:
+        from .evkeys import build as _evbuild
+    k = _evbuild(ev, day)
     cur = conn.execute(
         """INSERT INTO events(name, name_latest, sentiment, risk, summary, suggestion,
                               keywords, platforms, first_seen, last_seen, first_day, last_day,
                               active_days, posts_total, heat_total, heat_peak, status,
-                              owner, place, created_at, updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                              owner, place, ev_type, ev_key, ev_place, ev_key_parts,
+                              merge_policy, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (_nm[:30], _nm[:30],
          str(ev.get("sentiment") or ""), str(ev.get("risk") or ""),
          str(ev.get("summary") or ""), str(ev.get("suggestion") or ""),
@@ -685,7 +693,9 @@ def _insert_event(conn: sqlite3.Connection, day: str, ev: dict,
          pub[0] if pub else f"{day} 00:00:00", pub[-1] if pub else f"{day} 00:00:00",
          days[0], days[-1], len(days), len(members), heat, heat, "active",
          str(ev.get("owner") or "").strip()[:30] or None,
-         (str(ev.get("place") or "").strip()[:40] or None), now, now))
+         (str(ev.get("place") or "").strip()[:40] or None),
+         k["ev_type"], k["ev_key"], k["ev_place"], k["ev_key_parts"],
+         k["merge_policy"], now, now))
     eid = int(cur.lastrowid)
     for r in members:
         conn.execute("INSERT OR IGNORE INTO event_posts(event_id, post_id, day) VALUES (?,?,?)",
@@ -717,6 +727,11 @@ def _absorb(target: dict, ev: dict) -> None:
         target["risk"] = ev.get("risk")
     if not str(target.get("owner") or "").strip() and str(ev.get("owner") or "").strip():
         target["owner"] = ev.get("owner")
+    # 身份要素随批内合并带走（2026-12-09）：keeper 若没给类型/要素，用被并的那条
+    # 补上，否则合并后落库时键就没了。反过来不覆盖 keeper 已有的值。
+    for f in ("ev_type", "key_parts", "place"):
+        if not target.get(f) and ev.get(f):
+            target[f] = ev.get(f)
 
 
 def premerge_batch(events: list[dict], day: str | None = None) -> list[dict]:

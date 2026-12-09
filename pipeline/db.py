@@ -219,11 +219,19 @@ CREATE TABLE IF NOT EXISTS events (
   heat_peak   INTEGER DEFAULT 0,          -- 单日最高热度
   status      TEXT DEFAULT 'active',      -- active 今日有新帖 / cooling 3 天内活跃 / closed 已平息
   place       TEXT,                       -- 事件地点（2026-12-09）：区县+街道/地标，模型归组时给，缺省回退规则抽取
+  ev_type     TEXT,                       -- 事件类型（2026-12-09）：weather/accident/notice/dispute/topic/other
+  ev_key      TEXT,                       -- 身份键（见 pipeline/evkeys.py）；空=未登记，仍走名称相似度
+  ev_place    TEXT,                       -- 区县枚举（小店区/迎泽区/…），跨类型统一筛选维度
+  ev_key_parts TEXT,                      -- 模型给出的身份要素原文 JSON，只做审计不入查询
+  merge_policy TEXT,                      -- identity 按 key 归并 / append 只追加不换身份 / none 每期独立
   created_at  TEXT NOT NULL,
   updated_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_last_day ON events(last_day, status);
 CREATE INDEX IF NOT EXISTS idx_events_first_day ON events(first_day);
+-- 注意：ev_key / ev_place 的索引不能写在这里。老库在 _migrate 之前执行本脚本，
+-- 那时还没有这两列，CREATE INDEX 会直接报 no such column（2026-10-22 同样踩过）。
+-- 索引统一在 _migrate 末尾建。
 -- 事件别名（2026-12-09）：同一件事在不同稿件里有多个叫法（金屋大厦 / 豪生国际公寓 /
 -- 茂业天地），靠名称相似度永远对不上，只能人工登记。匹配时先按别名归一，再走其它规则。
 CREATE TABLE IF NOT EXISTS event_alias (
@@ -458,6 +466,21 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # 2026-12-09：事件地点（区县＋街道/地标）。归组时由模型给出，缺省由
         # event_place 从名称/摘要回退抽取；用途是防「同城不同场」的错误归并。
         conn.execute("ALTER TABLE events ADD COLUMN place TEXT")
+        conn.commit()
+    # 2026-12-09 第一步：事件身份键。只写不判——本阶段唯一用途是统计「若按 key
+    # 归并，会并掉/会拆开多少」，所以老数据（567 条）一律留空，不回填，避免把
+    # 历史判定的结果当成观测样本。
+    if ecols and "ev_type" not in ecols:
+        conn.execute("ALTER TABLE events ADD COLUMN ev_type TEXT")
+        conn.execute("ALTER TABLE events ADD COLUMN ev_key TEXT")
+        conn.execute("ALTER TABLE events ADD COLUMN ev_place TEXT")
+        conn.execute("ALTER TABLE events ADD COLUMN ev_key_parts TEXT")
+        conn.execute("ALTER TABLE events ADD COLUMN merge_policy TEXT")
+        conn.commit()
+    # 新老库都在这里建索引（SCHEMA 里不能建：老库执行 SCHEMA 时列还不存在）
+    if "ev_key" in {r[1] for r in conn.execute("PRAGMA table_info(events)")}:
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_events_ev_key ON events(ev_key)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_events_ev_place ON events(ev_place)")
         conn.commit()
     ocols = {r[1] for r in conn.execute("PRAGMA table_info(event_override)")}
     if ocols and "orig" not in ocols:

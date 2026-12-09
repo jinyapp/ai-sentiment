@@ -146,11 +146,24 @@ def build_prompt(chunk, idx: int, total: int) -> list[dict]:
         "「太原小区物业费纠纷」。不要写成评论句——「引发热议」「引发担忧」「持续发酵」「最新进展」"
         "「网友直呼离谱」这类尾巴一律不要；不要用问号、感叹号、引号；"
         "不要在名字里带上「山西」和「太原」重复（属地只留一个）。\n"
+        "3) 事件类型与身份要素（用于判定两次报道是不是同一件事，必须给）：\n"
+        "   ev_type 六选一：weather 气象预警 / accident 事故灾难 / notice 停水停电限行招聘开学"
+        "缴费这类通告 / dispute 纠纷维权 / topic 持续性话题（体育、文旅、美景、人物故事、"
+        "政策讨论）/ other 其它。\n"
+        "   key_parts 里只填看得出的，看不出就留空字符串，不要猜、不要用「太原」「全市」凑：\n"
+        "   issuer 发布或责任单位（如 太原市气象台/太原供水集团/市住建局）；\n"
+        "   subject 通告事项或纠纷指向的对象（如 停水/中考体育评分/北京升运建筑公司）；\n"
+        "   place 区县＋楼名或路段（如 迎泽区豪生国际公寓）；\n"
+        "   date 事件发生日或通告生效日，YYYY-MM-DD；\n"
+        "   types 气象灾种，逗号分隔（如 大风,寒潮）；\n"
+        "   slug 仅 topic 用：年份＋主题的英文短名（如 taiyuan-snow-2026）。\n"
         "只输出一个 JSON 对象，不要输出任何其他文字，格式：\n"
         '{"events": [{"name": "事件名", "post_ids": ["id1","id2"], '
         '"post_count": 2, "total_comments": 123, "sentiment": "负面", '
         '"risk": "高", "summary": "……", "suggestion": "……", "owner": "……", '
-        '"place": "区县＋街道/地标或空"}]}\n'
+        '"place": "区县＋街道/地标或空", "ev_type": "accident", '
+        '"key_parts": {"issuer": "", "subject": "", "place": "", "date": "", '
+        '"types": "", "slug": ""}}]}\n'
         "注意：post_ids 必须原样使用清单中的 id；post_count 必须等于 post_ids 长度；"
         "没有可归组的事件则 events 为空数组。" % (idx, total, len(chunk))
     )
@@ -238,6 +251,11 @@ def _normalize(evs, valid_ids: set) -> list[dict]:
             # 地点（2026-12-09）：模型给的「区县＋街道/地标」，空串表示看不出，
             # 落库前由 event_lifecycle 再回退一层规则抽取，不用「太原」凑数。
             "place": str(ev.get("place") or "").strip()[:40] or None,
+            # 身份键要素（2026-12-09 第一步）：只原样带走，不做判定。ev_type 允许
+            # 中文，由 evkeys.norm_type 统一映射；key_parts 必须是 dict，模型偶尔
+            # 输出字符串，这里直接丢掉而不是塞进 JSON 里制造脏数据。
+            "ev_type": str(ev.get("ev_type") or ev.get("type") or "").strip()[:12],
+            "key_parts": ev.get("key_parts") if isinstance(ev.get("key_parts"), dict) else None,
         })
     out.sort(key=lambda e: e["total_comments"], reverse=True)
     return out
@@ -383,6 +401,10 @@ def reduce_events(evs: list[dict], posts_by_id: dict) -> list[dict]:
                 "risk": (str(item.get("risk") or base["risk"]))[:10],
                 "summary": (str(item.get("summary") or base["summary"]))[:200],
                 "suggestion": (str(item.get("suggestion") or base["suggestion"]))[:200],
+                # reduce 会重起名字，身份要素必须跟着走（2026-12-09），否则落库时
+                # 拿不到 ev_type/key_parts，键就丢了。
+                **{k: base[k] for k in ("ev_type", "key_parts", "place", "owner")
+                   if base.get(k)},
             })
         # 模型遗漏的事件原样保留（数据不丢失）
         for i, ev in enumerate(evs, 1):
