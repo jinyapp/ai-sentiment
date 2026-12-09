@@ -29,6 +29,7 @@ Chrome 浏览器层（CDP 登录态）不走代理，仍在办公网——要给
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import http.client
 import re
@@ -38,6 +39,7 @@ import ssl
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 from pathlib import Path
 
@@ -128,9 +130,57 @@ class _BoundHTTPS(http.client.HTTPSConnection):
             self.source_address = (source, 0)
 
 
+# ─────────────────────────── 域名统计 ───────────────────────────
+# 为什么记：流量页要回答「手机流量花在哪个域名/哪个功能上」。按目标域名累计字节，
+# 每 15s 落一次 logs/netbind_stats.json（不另开端口：多一个监听就多一处端口冲突，
+# 控制台读文件即可；要看实时值用 --stats）。
+STATS_PATH = ROOT / "logs" / "netbind_stats.json"
+_STATS: dict[str, dict] = {}
+_STATS_LOCK = threading.Lock()
+_STATS_META = {"since": "", "port": 0, "phone_ip": ""}
+_STATS_DIRTY = False
+
+
+def _stat_add(host: str, nbytes: int, req: int = 0) -> None:
+    global _STATS_DIRTY
+    if not nbytes and not req:
+        return
+    with _STATS_LOCK:
+        s = _STATS.setdefault(host or "-", {"mb": 0.0, "req": 0, "bytes": 0})
+        s["bytes"] += nbytes
+        s["req"] += req
+        _STATS_DIRTY = True
+
+
+def _stats_flush(force: bool = False) -> None:
+    """把内存计数写成 JSON（按 MB 排序）。失败静默——埋点不能影响代理。"""
+    global _STATS_DIRTY
+    with _STATS_LOCK:
+        if not (_STATS_DIRTY or force):
+            return
+        _STATS_DIRTY = False
+        hosts = {h: {"mb": round(v["bytes"] / (1024 ** 2), 3), "req": v["req"]}
+                 for h, v in _STATS.items()}
+        total = round(sum(v["bytes"] for v in _STATS.values()) / (1024 ** 2), 3)
+        reqs = sum(v["req"] for v in _STATS.values())
+        data = {"updated": time.strftime("%Y-%m-%d %H:%M:%S"), **(_STATS_META),
+                "total_mb": total, "requests": reqs,
+                "hosts": dict(sorted(hosts.items(), key=lambda kv: -kv[1]["mb"]))}
+    try:
+        STATS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        STATS_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _stats_loop(stop: threading.Event) -> None:
+    while not stop.wait(15):
+        _stats_flush()
+
+
 # ─────────────────────────── 代理 ───────────────────────────
 
-def _pipe(a: socket.socket, b: socket.socket) -> None:
+def _pipe(a: socket.socket, b: socket.socket, host: str = "") -> None:
     try:
         while True:
             r, _, _ = select.select([a, b], [], [], 300)
@@ -140,6 +190,7 @@ def _pipe(a: socket.socket, b: socket.socket) -> None:
                 data = s.recv(65536)
                 if not data:
                     return
+                _stat_add(host, len(data))
                 (b if s is a else a).sendall(data)
     except OSError:
         pass
@@ -171,11 +222,12 @@ def _handle(client: socket.socket, bind_ip: str) -> None:
 
         if method.upper() == "CONNECT":
             host, _, port = target.rpartition(":")
+            _stat_add(host, 0, req=1)
             up = socket.create_connection((host, int(port or 443)), 20, (bind_ip, 0))
             client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             if rest:
                 up.sendall(rest)
-            _pipe(client, up)
+            _pipe(client, up, host)
             return
 
         # 普通 HTTP：请求行是绝对 URI，转成 path 后原样转发
@@ -186,6 +238,7 @@ def _handle(client: socket.socket, bind_ip: str) -> None:
             return
         hostport, path = m.group(1), (m.group(2) or "/")
         host, _, port = hostport.partition(":")
+        _stat_add(host, 0, req=1)
         up = socket.create_connection((host, int(port or 80)), 20, (bind_ip, 0))
         hdrs = [ln for ln in lines[1:] if not ln.lower().startswith(b"proxy-connection")]
         out = [f"{method} {path} {version}".encode()] + hdrs + [b"Connection: close"]
@@ -194,6 +247,7 @@ def _handle(client: socket.socket, bind_ip: str) -> None:
             data = up.recv(65536)
             if not data:
                 break
+            _stat_add(host, len(data))
             client.sendall(data)
         up.close()
         client.close()
@@ -222,9 +276,18 @@ def serve(port: int, cfg: dict | None = None) -> None:
     except OSError:
         pass
     print(f"[netbind] 监听 127.0.0.1:{port} → 绑定源地址 {ip}（手机流量）；其余流量仍走默认路由")
-    while True:
-        c, _ = srv.accept()
-        threading.Thread(target=_handle, args=(c, ip), daemon=True).start()
+    # 域名统计：重启即重新计（这是一轮代理生命周期的用量，跨月额度看 traffic_meter）
+    _STATS_META.update(since=time.strftime("%Y-%m-%d %H:%M:%S"), port=port, phone_ip=ip)
+    _stats_flush(force=True)
+    stop = threading.Event()
+    threading.Thread(target=_stats_loop, args=(stop,), daemon=True).start()
+    try:
+        while True:
+            c, _ = srv.accept()
+            threading.Thread(target=_handle, args=(c, ip), daemon=True).start()
+    finally:
+        stop.set()
+        _stats_flush(force=True)
 
 
 def main() -> None:
@@ -232,11 +295,24 @@ def main() -> None:
     ap.add_argument("--serve", action="store_true")
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--check", action="store_true")
+    ap.add_argument("--stats", action="store_true", help="打印当前代理的域名用量（读日志文件）")
     ap.add_argument("--phone-ip", default="")
     a = ap.parse_args()
     cfg = _cfg()
     if a.phone_ip:
         cfg["phone_ip"] = a.phone_ip
+
+    if a.stats:
+        try:
+            d = json.loads(STATS_PATH.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            print(f"[netbind] 还没有统计（{STATS_PATH}）；代理启动后每 15s 落一次")
+            return
+        print(f"自 {d.get('since')} 起，手机出口共 {d.get('total_mb')} MB / "
+              f"{d.get('requests')} 个连接，按域名：")
+        for h, v in (d.get("hosts") or {}).items():
+            print(f"  {v.get('mb'):>8.2f} MB  {v.get('req'):>5} 次  {h}")
+        return
 
     if a.check:
         ip = phone_ip(cfg)

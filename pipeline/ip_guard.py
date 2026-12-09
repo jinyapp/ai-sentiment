@@ -83,6 +83,33 @@ def load_cfg() -> dict:
     return cfg
 
 
+def slot_of(slot_id: str, cfg: dict | None = None) -> dict | None:
+    """按 id 取 slot 定义（找不到返回 None）。"""
+    cfg = cfg or load_cfg()
+    for s in cfg["slots"]:
+        if s["id"] == slot_id:
+            return s
+    return None
+
+
+def slot_kind(platform: str, slot_id: str, cfg: dict | None = None) -> str:
+    """这条 slot 的出口类型：phone（本机手机代理）/ office（直连）/ static（外部代理）。
+
+    分片台账与流量页靠它把「走手机」和「走办公」分开统计。
+    """
+    if not slot_id or slot_id == "proxy.yaml":
+        return "static" if slot_id else "office"
+    s = slot_of(slot_id, cfg)
+    if not s:
+        return "office"
+    url = s.get("url") or ""
+    if not url:
+        return "office"
+    if any(h in url for h in ("127.0.0.1", "localhost", "[::1]")):
+        return "phone"
+    return "static"
+
+
 def _load_state() -> dict:
     try:
         data = json.loads(STATE_PATH.read_text(encoding="utf-8"))

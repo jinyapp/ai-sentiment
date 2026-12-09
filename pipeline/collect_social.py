@@ -575,6 +575,22 @@ def _crawl_toutiao(keywords, stats_out: dict | None = None) -> int:
     return 0
 
 
+def _log_chunk(platform: str, stage: str | None, idx: int, total: int, words: int,
+               slot: str, phone_begin: int | None, rc: int | None,
+               marker: str = "", note: str = "") -> None:
+    """落一行分片台账到 logs\\egress_chunks.jsonl（失败静默，绝不影响采集）。"""
+    try:
+        import traffic_meter as tm
+
+        kind = "phone" if slot and ip_guard.slot_kind(platform, slot) == "phone" else (
+            "office" if slot else "direct")
+        tm.chunk_log(phone_begin, platform=platform, stage=stage or "",
+                     chunk=f"{idx}/{total}", words=words, slot=slot,
+                     egress=kind, rc=rc, marker=marker, note=note)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[traffic] 分片台账写入失败（忽略）：{type(exc).__name__}: {exc}")
+
+
 def _mc_run_once(platform: str, kws: list[str], max_comments: int | None,
                  weibo_search_type: str | None, timeout_s: float,
                  idx: int = 1, total: int = 1, stage: str | None = None) -> int:
@@ -593,6 +609,7 @@ def _mc_run_once(platform: str, kws: list[str], max_comments: int | None,
     except OSError:
         pass
     tag = f"（片 {idx}/{total}" + (f"，{len(kws)} 词）" if kws else "，默认词表）")
+    _phone_begin: int | None = None      # 手机网卡字节基线（直连片保持 None）
     print(f"[crawl] 平台={platform}: 开始{tag}（详细日志 -> {log_path}）")
     with open(log_path, "a", encoding="utf-8") as lf:
         lf.write(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} crawl {platform} =====\n")
@@ -615,6 +632,14 @@ def _mc_run_once(platform: str, kws: list[str], max_comments: int | None,
         if px_env:
             env.update(px_env)
             print(f"[proxy] {platform}: 经静态代理出网（仅 httpx API 请求，Chrome 不走代理）")
+            if _is_local_proxy(px_env.get("MC_STATIC_PROXY_URL", "")):
+                # 手机出口片：记一次网卡基线，收尾时算出本片真正烧了多少手机流量
+                try:
+                    import traffic_meter as _tm
+
+                    _phone_begin = _tm.chunk_begin()
+                except Exception:  # noqa: BLE001
+                    _phone_begin = None
         # B.1 统一节流 + 搜索批评论开关（vendor base_config 读这些 env）
         env.update(rc_ctl.mc_env(enable_comments=(max_comments != 0)))
         # 2026-09 A 改造：T3 同城热搜话题词走 popular 热门流（仅 wb；厂商 config 在
@@ -670,6 +695,9 @@ def _mc_run_once(platform: str, kws: list[str], max_comments: int | None,
                      f"crawl {platform} TIMEOUT {timeout_s:.0f}s killed =====\n")
             print(f"[crawl] 平台={platform}{tag} 超时（>{timeout_s / 60:.0f}min，"
                   f"可能卡在扫码/慢请求），已强杀；本片记为失败")
+            _log_chunk(platform, stage, idx, total, len(kws or []),
+                       _PROXY_PICKED.get(platform) or "", _phone_begin, -1,
+                       "timeout", note="超时强杀")
             return -1
     # 分片结束即清掉本次留下的平台标签：CDP 复用模式不会自动关页，抖音首页标签会在
     # 后台无限自动播视频（实测 23 个残留 = 4MB/s，关掉后 0.02MB/s，2026-10-22 流量复盘）。
@@ -680,9 +708,13 @@ def _mc_run_once(platform: str, kws: list[str], max_comments: int | None,
     # 出口样本（2026-12-08）：一片记一次。退出码非 0 或日志里有风控标记都算这次
     # 出口不顺；pure 空结果（退出码 0、无标记）不算，避免把「今天真没内容」当成 IP 坏。
     _slot = _PROXY_PICKED.get(platform)
+    _mk = ""
+    try:
+        _mk = last_risk_marker(platform) or ""
+    except Exception:  # noqa: BLE001
+        _mk = ""
     if _slot:
         try:
-            _mk = last_risk_marker(platform) or ""
             if not _mk and r.returncode != 0:
                 _mk = "exit"
             _trip = ip_guard.note_failed_marker(platform, _slot, _mk)
@@ -690,6 +722,9 @@ def _mc_run_once(platform: str, kws: list[str], max_comments: int | None,
                 print(f"[ip-guard] {_trip['slot']} 已封禁至 {_trip['until']}")
         except Exception as exc:  # noqa: BLE001 —— 统计失败不影响采集结果
             print(f"[ip-guard] 记录失败（忽略）：{type(exc).__name__}: {exc}")
+    # 分片台账（2026-12-09）：本片走哪条出口、烧了多少手机流量、结果如何
+    _log_chunk(platform, stage, idx, total, len(kws or []),
+               _PROXY_PICKED.get(platform) or "", _phone_begin, r.returncode, _mk)
     if r.returncode != 0:
         print(f"[crawl] 平台={platform}{tag} 退出码 {r.returncode}（详情见 {log_path}）")
     else:

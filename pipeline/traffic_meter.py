@@ -28,6 +28,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 STAGE_LOG = ROOT / "logs" / "traffic_stages.jsonl"
+# 分片级出口台账（2026-12-09）：一行 = 一片采集
+# {ts, batch, platform, stage, chunk, words, slot, egress, phone_mb, rc, marker}
+# 与 traffic_stages.jsonl 的分工：那边是「阶段总量」（谁在跑），这边是「哪一片走的
+# 哪条出口、花了多少手机流量、结果如何」——流量页按这个回答「为什么用手机」。
+EGRESS_LOG = ROOT / "logs" / "egress_chunks.jsonl"
 
 _PS = (
     "$r=0; $s=0; "
@@ -211,6 +216,61 @@ def phone_reset() -> float:
     except OSError:
         pass
     return 0.0
+
+
+def chunk_begin() -> int | None:
+    """一片采集开始前：拿手机网卡字节基线（读不到就 None，后面 phone_mb 记 null）。"""
+    return phone_bytes()
+
+
+def chunk_log(begin: int | None, *, platform: str, stage: str = "",
+              chunk: str = "", words: int | None = None, slot: str = "",
+              egress: str = "", rc: int | None = None, marker: str = "",
+              note: str = "") -> dict:
+    """一片采集结束后落一行台账；phone_mb 为本次手机网卡增量（直连片≈0）。
+
+    只做记账、不抛异常：埋点失败不能影响采集本身。
+    """
+    row = {
+        "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "batch": os.environ.get("AI_BATCH_NAME", ""),
+        "platform": platform, "stage": stage or "", "chunk": chunk,
+        "words": words, "slot": slot or "", "egress": egress or "",
+        "phone_mb": None, "rc": rc, "marker": marker or "", "note": note or "",
+    }
+    if begin is not None:
+        cur = phone_bytes()
+        if cur is not None and cur >= begin:
+            row["phone_mb"] = round((cur - begin) / (1024 ** 2), 2)
+    try:
+        EGRESS_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with EGRESS_LOG.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    return row
+
+
+def egress_rows(days: int = 7, limit: int = 500) -> list[dict]:
+    """读最近 N 天分片台账（新→旧），给流量页用。"""
+    if not EGRESS_LOG.exists():
+        return []
+    cutoff = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - days * 86400))
+    out: list[dict] = []
+    try:
+        lines = EGRESS_LOG.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    for line in reversed(lines):
+        if len(out) >= limit:
+            break
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if str(r.get("ts") or "") >= cutoff:
+            out.append(r)
+    return out
 
 
 def report(batch: str | None = None, tail: int = 0) -> str:
