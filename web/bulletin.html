@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>公告台账 · 太原舆情控制台</title>
+<link rel="stylesheet" href="/console.css">
+<style>
+  .brow{display:grid;grid-template-columns:132px 1fr 66px 110px 84px;gap:10px;align-items:center;
+        padding:11px 14px;border-radius:10px;cursor:pointer;border:1px solid transparent}
+  .brow:hover{background:var(--bg-2,#f6f8fb);border-color:var(--line,#e6ebf2)}
+  .brow.on{background:#eef4ff;border-color:#c9dcff}
+  .brow .dt{font-variant-numeric:tabular-nums;color:var(--ink-2,#4b5563);font-size:13px}
+  .brow .nm{font-weight:600}
+  .brow .nm em{font-style:normal;font-weight:400;color:var(--ink-3,#8892a0);font-size:12px;margin-left:8px}
+  .brow .n{text-align:right;font-variant-numeric:tabular-nums}
+  .memo{padding:10px 14px 2px;color:var(--ink-3,#8892a0);font-size:12px}
+  .post{border-left:3px solid var(--line,#e6ebf2);padding:8px 0 8px 12px;margin:8px 0}
+  .post .meta{font-size:12px;color:var(--ink-3,#8892a0);margin-bottom:4px}
+  .post .txt{font-size:13px;line-height:1.65;color:var(--ink-1,#1f2937)}
+  .tag{display:inline-block;font-size:11px;padding:1px 7px;border-radius:20px;
+       background:#eef2f7;color:#5b6b7f;margin-left:6px}
+  .tag.hit{background:#fff3e0;color:#a35b00}
+</style>
+</head>
+<body data-page="bulletin">
+<div class="wrap">
+  <h1>公告台账</h1>
+  <div class="sub" id="note">规则识别气象预警通稿，不经过模型，不看热度。点任意一行看成员帖。</div>
+
+  <div class="kpis" id="kpis"></div>
+
+  <div class="card">
+    <h2>预警过程 <span class="n">按日期过程链聚合，相邻不超过 2 天、整条跨度不超过 4 天</span></h2>
+    <div id="list"><div class="empty">加载中…</div></div>
+  </div>
+
+  <div class="card" id="detailCard" style="display:none">
+    <h2 id="detailTitle">成员帖</h2>
+    <div class="memo" id="detailMeta"></div>
+    <div id="members"></div>
+  </div>
+</div>
+<script src="/console.js"></script>
+<script>
+function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,function(c){
+  return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]})}
+function md(d){var p=d.split("-");return parseInt(p[1],10)+"月"+parseInt(p[2],10)+"日"}
+
+fetch("/api/bulletin").then(function(r){return r.json()}).then(function(d){
+  var items=d.items||[];
+  var posts=d.total_posts||0;
+  var hit=items.reduce(function(a,e){return a+(e.in_ledger||0)},0);
+  document.getElementById("note").textContent=d.note||"";
+  document.getElementById("kpis").innerHTML=
+    '<div class="kpi"><div class="t">公告事件</div><div class="v">'+items.length+' <small>条</small></div></div>'+
+    '<div class="kpi"><div class="t">覆盖帖子</div><div class="v">'+posts+' <small>帖</small></div></div>'+
+    '<div class="kpi"><div class="t">已被热点台账收走</div><div class="v">'+hit+' <small>帖</small></div></div>'+
+    '<div class="kpi"><div class="t">跨天过程</div><div class="v">'+
+      items.filter(function(e){return e.start_day!==e.end_day}).length+' <small>条</small></div></div>';
+
+  if(!items.length){document.getElementById("list").innerHTML='<div class="empty">还没有公告事件，先跑 pipeline/bulletin.py --build</div>';return}
+  document.getElementById("list").innerHTML=items.map(function(e){
+    var span=e.start_day===e.end_day?md(e.start_day):md(e.start_day)+"–"+md(e.end_day);
+    return '<div class="brow" data-id="'+e.id+'">'+
+      '<div class="dt">'+span+'</div>'+
+      '<div class="nm">'+esc(e.name)+'<em>'+(e.areas?esc(e.areas.split("；")[0]):"全市")+'</em></div>'+
+      '<div class="n">'+e.posts_total+' 帖</div>'+
+      '<div class="dt">'+esc(e.platforms||"")+'</div>'+
+      '<div class="n"><span class="tag'+(e.in_ledger?" hit":"")+'">台账 '+(e.in_ledger||0)+'</span></div>'+
+    '</div>';
+  }).join("");
+
+  document.querySelectorAll(".brow").forEach(function(el){
+    el.addEventListener("click",function(){
+      document.querySelectorAll(".brow").forEach(function(x){x.classList.remove("on")});
+      el.classList.add("on");
+      load(el.getAttribute("data-id"));
+    });
+  });
+
+  // 带 ?id=22 直接展开某条（便于分享链接、也方便截图核对）
+  var want=new URLSearchParams(location.search).get("id");
+  if(want){var on=document.querySelector('.brow[data-id="'+want+'"]');
+    if(on){on.classList.add("on")} load(want)}
+});
+
+function load(id){
+  fetch("/api/bulletin?id="+id).then(function(r){return r.json()}).then(function(d){
+    var e=d.detail||{},ms=d.members||[];
+    document.getElementById("detailCard").style.display="";
+    document.getElementById("detailTitle").textContent=e.name||"成员帖";
+    document.getElementById("detailMeta").textContent=
+      e.start_day+" ~ "+e.end_day+" · "+e.posts_total+" 帖 · 灾种 "+(e.types||"")+
+      " · 最高等级 "+(e.level||"—")+" · 累计热度 "+(e.heat_total||0);
+    document.getElementById("members").innerHTML=ms.map(function(m){
+      var hit=m.ledger_ids?'<span class="tag hit">已在事件 #'+esc(m.ledger_ids)+'</span>':'';
+      return '<div class="post"><div class="meta">'+esc(m.published_at)+' · '+esc(m.platform)+
+        (m.keyword?' · '+esc(m.keyword):'')+hit+'</div><div class="txt">'+esc(m.content)+'</div></div>';
+    }).join("")||'<div class="empty">没有成员帖</div>';
+  });
+}
+</script>
+</body>
+</html>

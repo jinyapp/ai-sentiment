@@ -10,7 +10,8 @@
     ["gov", "/gov.html", "事件治理"],
     ["crawl", "/crawl.html", "采集运行"],
     ["traffic", "/traffic.html", "流量与出口"],
-    ["words", "/words.html", "词表看板"]
+    ["words", "/words.html", "词表看板"],
+    ["bulletin", "/bulletin.html", "公告台账"]
   ];
   var cur = document.body.getAttribute("data-page") || "";
 

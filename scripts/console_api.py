@@ -374,3 +374,46 @@ def words_payload() -> dict:
                 "所以「0 条」才是真问题，条数少多为「这段时间确实没新闻」或平台召回差）。"
                 "判断后改 config/word_sources.yaml，再跑 scripts/sync_word_sources.py apply。",
     }
+
+# ───────────────────────── 公告台账（气象预警） ─────────────────────────
+
+def bulletin_payload(eid: int | None = None) -> dict:
+    """公告通道的只读视图。
+
+    数据来自 bulletin_events / bulletin_posts（pipeline/bulletin.py 建的独立表），
+    还没有并入 events 台账，所以这里同时标出「这条帖是否已被热点台账收走」，
+    方便判断合流时双挂多少。
+    """
+    conn = _db()
+    try:
+        evs = [dict(r) for r in conn.execute(
+            """SELECT id, name, ev_type, start_day, end_day, types, level,
+                      posts_total, heat_total, platforms, areas, status
+                 FROM bulletin_events ORDER BY start_day DESC""")]
+        for e in evs:
+            e["in_ledger"] = conn.execute(
+                """SELECT COUNT(*) FROM bulletin_posts b
+                     JOIN event_posts p ON p.post_id = b.post_id
+                    WHERE b.bulletin_id = ?""", (e["id"],)).fetchone()[0]
+        out = {
+            "items": evs,
+            "total_posts": sum(e["posts_total"] for e in evs),
+            "days": len({e["start_day"] for e in evs}),
+            "note": "规则识别 + 过程建键，不经过模型，不看热度。"
+                    "属地只收太原市及所辖县区；省级不含太原、外地、无地名一律不收。",
+        }
+        if eid:
+            ev = conn.execute("SELECT * FROM bulletin_events WHERE id=?", (eid,)).fetchone()
+            if not ev:
+                return {"error": "not found"}
+            out["detail"] = dict(ev)
+            out["members"] = [dict(r) for r in conn.execute(
+                """SELECT b.post_id, b.day, p.platform, p.published_at, p.keyword,
+                          substr(COALESCE(p.content,''), 1, 180) content,
+                          (SELECT GROUP_CONCAT(ep.event_id) FROM event_posts ep
+                            WHERE ep.post_id = b.post_id) ledger_ids
+                     FROM bulletin_posts b JOIN posts p ON p.id = b.post_id
+                    WHERE b.bulletin_id = ? ORDER BY p.published_at""", (eid,))]
+        return out
+    finally:
+        conn.close()

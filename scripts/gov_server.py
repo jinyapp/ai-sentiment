@@ -268,6 +268,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(con.crawl_payload((qs.get("day") or [""])[0] or None))
             if path == "/api/words":
                 return self._json(con.words_payload())
+            if path == "/api/bulletin":
+                eid = (qs.get("id") or [""])[0]
+                return self._json(con.bulletin_payload(int(eid) if eid else None))
         except (KeyError, ValueError) as exc:
             return self._json({"error": f"{type(exc).__name__}: {exc}"}, 400)
         except Exception as exc:  # noqa: BLE001
