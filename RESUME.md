@@ -407,3 +407,15 @@ wsl.exe -d Ubuntu-22.04 -u root -- systemctl start vllm
 - 用户拍板 A：wb 全回办公（含 T3），手机只留给 xhs 与兜底，消除「同账号短时换运营商」的 IP 跳变。`config\egress.yaml` 删 `wb-t3-phone`，现为 xhs-phone → wb-main-office → wb-phone-fallback → dy-main-office → dy-phone-fallback。
 - 兜底延迟：`ip_guard` 新增 slot 字段 `fallback_after_min`（现 wb/dy 都设 20）；`report` 封禁时记 `blocked_at`；`pick` 遇到「前一条被封」+ 本 slot 要求延迟时，未满 20 分钟直接抛 EgressBlocked（该片跳过，不采也不换线），满 20 分钟才启用兜底。新增 `_parse_ts()`。
 - 自测：xhs→手机、wb(T3/main)→直连、dy→直连；模拟 wb-main-office 刚封 → EgressBlocked（提示 20 分钟后 16:57 才启用）；把 blocked_at 回拨 25 分钟 → 正常落到 wb-phone-fallback。
+
+### 一之十（2026-12-09）模型端点改为配置驱动，可看可切
+- `config\llm.yaml`：`active: auto|llama|strata|remote` + endpoints（id/name/base_url/note）。本机双栈不能共存（llama 8000 / Strata 8081），跑 Strata 时 8000 空着，auto 会按顺序探活命中在跑的那个。
+- `pipeline\llm.py`：`_resolve()` 只算端点不碰模型 id（避免与 `model_name()` 递归），`base_url()/model_name()/endpoints()/set_endpoint(eid, force)`；模型 id 按 base_url 缓存，切端点后重探（否则 404 model not found）；`ensure_vllm()` 对 llama/strata 不再跑 WSL 那套（改为提示起栈），只有 legacy 远程/环境变量路径保留 WSL 唤醒。
+- `set_endpoint` 只改 `active:` 一行（保住 YAML 注释），目标端点没探活默认拒绝（`force=True` 才强切）——防「顺手一点把分析链路切空」。接口：`GET /api/llm`、`POST /api/llm {id, force?}`，页面顶部下拉即调它。
+- 自测：auto→llama（Qwen3.8-27B-NVFP4，alive），strata 未起时切换被拒并给出提示；`chat()` 端到端返回正常。
+
+### 一之十一（2026-12-09）控制台：五张页面 + 两处埋点 + 一键启动
+- 埋点①：`logs/egress_chunks.jsonl`（`traffic_meter.chunk_begin/chunk_log/egress_rows`）——每片采集一行：平台/阶段/片/词数/槽位/出口类型(/`ip_guard.slot_kind`)/手机 MB/rc/风控标记。埋点②：`pipeline\netbind.py` 按目标域名累计字节，每 15s 落 `logs\netbind_stats.json`（不另开端口，`--stats` 命令行可看）。
+- 控制台并入 `scripts\gov_server.py`（8787 一个端口，避免为只读页再起服务）：静态服务 `web/`（`/` = 日报大屏 index.html，另 `/gov.html /crawl.html /traffic.html /words.html /console.css /console.js`）；`scripts\console_api.py` 提供 `traffic_payload / crawl_payload / words_payload`，对应 `GET /api/traffic /api/crawl?day= /api/words`。
+- 流量页：月额度（含按天趋势，`phone_usage` 新增 `days`）、代理存活、槽位封禁、分片台账（平台×出口，手机 MB/失败/风控标记）、代理按域名、今日阶段、最近分片。采集页：`job_runs` 批次、平台产量 vs 前日、失败分片、评论期望/实得/止损原因（按 `crawled_at` 过滤，hot_only 平台不报「静默失败」）。词表页：只读结构 + 属地词 30 天产帖排行/零产出/后 25% 观察项（明确不自动改词）。
+- 启动：`scripts\start_ai_sentiment.ps1` + 根目录 `启动舆情控制台.cmd`——模型（都不通则 `switch-local-stack.ps1 -To llama` 并等 3 分钟）→ CDP Chrome（`ensure_chrome_cdp.ps1`，幂等）→ 分流代理（`net_split.ps1 ensure`，手机不在就直连）→ 控制台 8787 → 开浏览器。参数 `-NoModel` / `-NoBrowser`。
