@@ -396,3 +396,9 @@ wsl.exe -d Ubuntu-22.04 -u root -- systemctl start vllm
 - `config\egress.yaml`（gitignore）现在四条：`xhs-phone`(7891)、`wb-t3-phone`(7891, stages T3)、`wb-main-office`(直连)、`wb-phone-fallback`(7891)，顺序即优先级；`enabled: true` 只为让「③被封→顺延④」自动生效（阈值沿用 4 片/40%/90 分钟）。
 - 自测：`pick` xhs→xhs-phone、wb/T3→wb-t3-phone、wb/main→直连、dy→None；模拟 wb-main-office 封禁 60 分钟后 `pick("wb","main")` 自动落到 wb-phone-fallback，T3 不受影响。
 - 已知残余风险（当初反对按阶段切的理由，现按用户决定保留）：同一批里 T3 与主体走不同运营商出口，平台侧会看到同账号短时 IP 跳变；缓解点是每个分片是独立子进程、片内出口一致，且 T3 与主体本就是不同搜索流。
+
+### 一之八（2026-12-09）手机流量额度闸门 + dy 兜底槽位
+- 额度：`traffic_meter.phone_usage()` 按月累计手机网卡 recv+tx 增量（.NET GetIPStatistics），状态 `logs/phone_quota.json`（month/used/last）；`config\network.yaml` 新增 `quota_gb`（0=不限额，现设 10）；`phone_reset()` + CLI `--phone-usage` / `--phone-reset`。
+- 闸门：`collect_social._phone_quota_ok()` 在 `_proxy_env` 里先于「代理存活探测」判断——超额则整条手机 slot 跳过，xhs/wb-T3 自动退回直连，等换月或手动清零。自测：模拟 used=11GB/quota=10GB 后 xhs、wb/T3 均返回 None（直连），`--phone-reset` 后恢复。
+- dy：`config\egress.yaml` 增 `dy-main-office`（直连）+ `dy-phone-fallback`（7891），靠 ip_guard 封禁顺延实现「被风控时切手机跑一轮」；注意 dy 历史空结果根因是指纹/签名而非 IP，故仅兜底不常态。自测：模拟 dy-main-office 封禁 60 分钟后 `pick("dy")` 落到 dy-phone-fallback。
+- 现状槽位顺序：xhs-phone → wb-t3-phone(stages T3) → wb-main-office → wb-phone-fallback → dy-main-office → dy-phone-fallback。
