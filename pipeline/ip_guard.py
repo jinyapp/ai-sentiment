@@ -76,6 +76,7 @@ def load_cfg() -> dict:
             "id": sid,
             "url": str(s.get("url") or "").strip(),
             "platforms": [str(p).strip().lower() for p in (s.get("platforms") or [])],
+            "stages": [str(x).strip() for x in (s.get("stages") or [])],
             "note": str(s.get("note") or ""),
         })
     return cfg
@@ -128,20 +129,34 @@ def is_blocked(sid: str, cfg: dict | None = None, state: dict | None = None) -> 
     return bool(until and until > _now())
 
 
-def slots_for(platform: str, cfg: dict | None = None) -> list[dict]:
-    """该平台在配置里挂了哪几条出口（不含封禁判断）。"""
+def slots_for(platform: str, cfg: dict | None = None,
+              stage: str | None = None) -> list[dict]:
+    """该平台在配置里挂了哪几条出口（不含封禁判断）。
+
+    stage（2026-12-09）：可选的阶段标签（如 "T3"）。slot 写了 stages 时只有阶段命中才
+    算候选，没写 stages 的 slot 对所有阶段都适用。这样「同城热搜词走手机、属地词走
+    办公」能共存，且不必把出口选择拆成两套逻辑。
+    """
     cfg = cfg or load_cfg()
-    return [s for s in cfg["slots"] if platform in s["platforms"]]
+    out = []
+    for s in cfg["slots"]:
+        if platform not in (s.get("platforms") or []):
+            continue
+        stages = s.get("stages") or []
+        if stages and stage not in stages:
+            continue
+        out.append(s)
+    return out
 
 
-def pick(platform: str) -> dict | None:
+def pick(platform: str, stage: str | None = None) -> dict | None:
     """挑一条可用出口。返回 {id, url}；url 为空表示直连。
 
     返回 None 表示「配置里没有这个平台的 slot」——调用方沿用旧逻辑（proxy.yaml
     或直连）。若该平台配了 slot 但全被封，抛 EgressBlocked。
     """
     cfg = load_cfg()
-    cands = slots_for(platform, cfg)
+    cands = slots_for(platform, cfg, stage)
     if not cands:
         return None
     if not cfg.get("enabled"):

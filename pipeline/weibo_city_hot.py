@@ -518,7 +518,8 @@ def crawl_t3_hot_topics(platforms: list[str], conn, max_comments: int | None = 0
         # 采到的是话题下高互动头部帖，而非 default 综合流的长尾（属地词仍走综合流兜底
         # 低热度投诉个案，两路互补；popular 帖偏旧由 crawl_full 出窗剪枝自动清理）。
         before = _kw_counts(conn, pf, kws)
-        rc = crawl(pf, kws, max_comments=max_comments, weibo_search_type="popular")
+        rc = crawl(pf, kws, max_comments=max_comments, weibo_search_type="popular",
+                   stage="T3")
         np_, nc_ = ingest_platform(conn, pf, window=window)
 
         # 热门流 0 结果的词 → 实时流补搜（见 docstring）
@@ -528,7 +529,7 @@ def crawl_t3_hot_topics(platforms: list[str], conn, max_comments: int | None = 0
             print(f"[t3] {pf}: {len(empty)}/{len(kws)} 个话题热门流 0 结果，"
                   f"转实时流补搜：{' ｜ '.join(empty)}")
             rc2 = crawl(pf, empty, max_comments=max_comments,
-                        weibo_search_type="real_time")
+                        weibo_search_type="real_time", stage="T3")
             np2, nc2 = ingest_platform(conn, pf, window=window)
             np_ += np2
             nc_ += nc2

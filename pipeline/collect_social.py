@@ -232,14 +232,14 @@ def _ensure_local_proxy(url: str) -> bool:
     return False
 
 
-def _proxy_env(platform: str) -> dict | None:
+def _proxy_env(platform: str, stage: str | None = None) -> dict | None:
     """该平台走哪条出口 → 厂商 env。
 
     2026-12-08 起先问 ip_guard（config/egress.yaml）：配了 slots 就按 slot 走，
     该平台所有 slot 都在封禁期时抛 EgressBlocked，由调用方跳过本轮——不要退回
     直连，否则等于拿主出口去顶坏掉的代理。没配 slots 时沿用 proxy.yaml 旧口径。
     """
-    picked = ip_guard.pick(platform)          # 可能抛 EgressBlocked
+    picked = ip_guard.pick(platform, stage)   # 可能抛 EgressBlocked
     if picked:
         _PROXY_PICKED[platform] = picked["id"]
         if picked["url"]:
@@ -413,7 +413,8 @@ def _kw_list(keywords) -> list[str]:
 
 def crawl(platform: str, keywords=None, max_comments: int | None = None,
           weibo_search_type: str | None = "real_time",
-          stats_out: dict | None = None, budget_min: float | None = None) -> int:
+          stats_out: dict | None = None, budget_min: float | None = None,
+          stage: str | None = None) -> int:
     """采集单平台关键词搜索，**按词分片跑 + 连续风控熔断 + 统一节流**（B.1，2026-09-02）。
 
     为什么分片（09-02 事故的结构性修复）：旧实现把 53 个属地词一次性交给一个
@@ -480,7 +481,7 @@ def crawl(platform: str, keywords=None, max_comments: int | None = None,
             st["chunks_skipped"] = remain
             break
         rc_ = _mc_run_once(platform, chunk, max_comments, weibo_search_type, t_s,
-                           i + 1, len(chunks))
+                           i + 1, len(chunks), stage)
         if rc_ == -2:                    # 出口全封：不再试下一片，直接收尾
             st["chunks_skipped"] = len(chunks) - i
             st["skip_reason"] = "egress_blocked"
@@ -554,7 +555,7 @@ def _crawl_toutiao(keywords, stats_out: dict | None = None) -> int:
 
 def _mc_run_once(platform: str, kws: list[str], max_comments: int | None,
                  weibo_search_type: str | None, timeout_s: float,
-                 idx: int = 1, total: int = 1) -> int:
+                 idx: int = 1, total: int = 1, stage: str | None = None) -> int:
     """跑一个 MediaCrawler 搜索子进程（一个关键词分片）。详细日志重定向到
     `logs/{platform}_crawl.log`（不进会话上下文，省 token），屏幕只留极简结果。
     日志段头必须保持 `===== TS crawl {platform} =====` 原格式——
@@ -584,7 +585,7 @@ def _mc_run_once(platform: str, kws: list[str], max_comments: int | None,
         # 出口 IP 代理（2026-09-15）：仅对 config/proxy.yaml platforms 内的平台注入
         # 2026-12-08：改由 ip_guard 挑出口；全封时本片直接跳过（-2），不退回直连
         try:
-            px_env = _proxy_env(platform)
+            px_env = _proxy_env(platform, stage)
         except ip_guard.EgressBlocked as exc:
             lf.write(f"[ip-guard] {datetime.now():%H:%M:%S} 跳过本片：{exc}\n")
             print(f"[ip-guard] 平台={platform}{tag} 跳过：{exc}")
