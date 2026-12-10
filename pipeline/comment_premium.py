@@ -26,7 +26,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import risk_control as rc_ctl  # noqa: E402
 from comment_backfill import run as run_backfill  # noqa: E402
-from crawl_common import is_shudi_text  # noqa: E402
+from crawl_common import acquire_lock, is_shudi_text, release_lock  # noqa: E402
 from db import get_conn, log_run  # noqa: E402
 
 
@@ -68,10 +68,22 @@ def main() -> int:
     ap.add_argument("--limit", type=int, default=None,
                     help="最多补多少帖（默认由 premium_top_per_platform 分平台限流）")
     ap.add_argument("--dry-run", action="store_true", help="只打印候选，不抓取")
+    ap.add_argument("--skip-if-done-today", action="store_true",
+                    help="今天已有 comment_premium 记录就跳过（2026-12-10 合并进评论批后，"
+                         "本步降级为兜底，避免同一天采两遍）")
     args = ap.parse_args()
 
     conn = get_conn()
     try:
+        # 兜底语义：评论批内联补采过了就不再采第二遍（2026-12-10 合并改造）
+        if args.skip_if_done_today:
+            done = conn.execute(
+                "SELECT ts FROM run_log WHERE kind='comment_premium' "
+                "AND substr(ts,1,10)=date('now','localtime') "
+                "ORDER BY ts DESC LIMIT 1").fetchone()
+            if done:
+                print(f"[cm-prem] 今日已由评论批内联补采（{done[0]}），本次兜底跳过")
+                return 0
         cand = select_premium(conn, args.window_start, args.window_end, args.limit)
         print(f"[cm-prem] 窗口 {args.window_start} ~ {args.window_end}："
               f"重点帖 {len(cand)} 条")
@@ -90,9 +102,17 @@ def main() -> int:
         if not platforms:
             print("[cm-prem] 候选全在 tt（不支持 detail 直采），跳过")
             return 0
-        stats = run_backfill(conn, [d["id"] for d in cand], platforms,
-                             window=(args.window_start, args.window_end),
-                             budget_min=args.budget_min, premium_only=True) or {}
+        # 2026-12-10：本步原先不拿 .crawl.lock，20:30 会与仍在跑的评论分层批
+        # （19:00 起、12-09 跑到 21:12）在同一个 Chrome / SQLite 上裸奔并发。
+        # 合并进评论批后仍在批尾调用，正常时锁早已释放；这里加锁是为了兜住
+        # 「批还没跑完」的异常情况——拿不到就退出码 3，由上层当跳过处理。
+        acquire_lock("comment_premium")
+        try:
+            stats = run_backfill(conn, [d["id"] for d in cand], platforms,
+                                 window=(args.window_start, args.window_end),
+                                 budget_min=args.budget_min, premium_only=True) or {}
+        finally:
+            release_lock()
         new_cm = sum(int(s.get("new_comments", 0) or 0) for s in stats.values())
         detail = (f"window={args.window_start}~{args.window_end} posts={len(cand)} "
                   f"new_comments={new_cm} " + ",".join(

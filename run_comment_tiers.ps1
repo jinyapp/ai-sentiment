@@ -102,6 +102,30 @@ for ($i = 1; $i -le $maxTry; $i++) {
     if ($i -lt $maxTry) { Start-Sleep -Seconds 300 }
 }
 
+# ---- 晚报内联补采（2026-12-10：comment_premium 合并进本批）----
+# 原来由 run_daily.ps1 在 20:30 单独跑，问题有两个：
+#   ① 它不拿 .crawl.lock，20:30 时评论批往往还在跑（12-09 跑到 21:12），
+#      两个 MediaCrawler 进程在同一个 Chrome / SQLite 上裸奔并发；
+#   ② 采的多是同一批重点帖，和评论批重复。
+# 现在改成：评论批跑完、锁释放之后紧接着补一轮。run_daily 里那步保留作兜底，
+# 带 --skip-if-done-today，今天这里采过就自动跳过，不会重复。
+if (-not $Plan -and $code -eq 0 -and $jobName -eq "comment_tiers_18") {
+    $now = Get-Date
+    if ($now.Hour -lt 20 -or ($now.Hour -eq 20 -and $now.Minute -lt 10)) {
+        $pws = $now.Date.AddDays(-1).AddHours(20).ToString("yyyy-MM-dd HH:mm:ss")
+        $pwe = $now.Date.AddHours(20).AddMinutes(30).ToString("yyyy-MM-dd HH:mm:ss")
+        "=== 内联补采 comment_premium 窗口 [$pws, $pwe) $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" |
+            Out-File -Append -FilePath $logFile -Encoding utf8
+        & $py (Join-Path $root "pipeline\comment_premium.py") --window-start $pws --window-end $pwe --budget-min 8 2>&1 |
+            Out-File -Append -FilePath $logFile -Encoding utf8
+        "=== 内联补采结束 rc=$LASTEXITCODE $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" |
+            Out-File -Append -FilePath $logFile -Encoding utf8
+    } else {
+        "=== 内联补采跳过：已过 20:10，交给晚报兜底 $(Get-Date -Format 'HH:mm') ===" |
+            Out-File -Append -FilePath $logFile -Encoding utf8
+    }
+}
+
 # ---- 收尾对账 ----
 if (-not $Plan) {
     & $py $ctl --job $jobName --finish --rc $code --log $logFile 2>&1 |

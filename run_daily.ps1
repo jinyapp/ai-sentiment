@@ -41,7 +41,10 @@ $we = (Get-Date).Date.AddHours(20).AddMinutes(30).ToString("yyyy-MM-dd HH:mm:ss"
 # 背景：评论补齐批挂在采集批（00:00/18:00）上，晚报 20:30 生成时当天帖子的评论还没到 →
 # 报头「相关评论」恒为个位数（11-07 晚报 16 条 vs 次日后重算 322 条）。本步单帖上限
 # premium_max_comments_per_post（默认 50，不足则抓全），预算 10 分钟，失败只丢评论不丢报告。
-& $py (Join-Path $root "pipeline\comment_premium.py") --window-start $ws --window-end $we --budget-min 10 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
+# 2026-12-10：本步降级为兜底。评论分层批（19:00）跑完后会内联补采一轮
+# （见 run_comment_tiers.ps1），采过就写 run_log，这里 --skip-if-done-today 自动跳过；
+# 只有评论批没跑成/超时才真正执行。同时该脚本已自行 acquire_lock，不再裸奔并发。
+& $py (Join-Path $root "pipeline\comment_premium.py") --window-start $ws --window-end $we --budget-min 10 --skip-if-done-today 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
 # 新补进来的评论要判情绪，否则报告里全是「未判」。预算 400 条 ≈ 2 分钟，只判未判过的样本。
 & $py (Join-Path $root "pipeline\comment_analyze.py") --budget 400 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
 & $py (Join-Path $root "pipeline\events.py") --limit 300 --window-start $ws --window-end $we 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
