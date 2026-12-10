@@ -41,7 +41,11 @@ CONFIG_DIR = ROOT / "config"
 TOPICS_PATH = ROOT / "config" / "topics.yaml"
 REPORTS = ROOT / "reports"
 LOCK_FILE = ROOT / "logs" / ".crawl.lock"
-LOCK_STALE_HOURS = 8.0
+# 2026-12-10：8.0 → 2.0。判定依据是锁文件 mtime，而心跳每 60s 刷新一次，
+# 正常任务跑多久都不会被误判（最长 comment-full 约 5h，全程心跳在刷）。
+# 只有进程崩溃、心跳停止后才会走这个 TTL，8h 意味着崩溃一次要卡住整个上午，
+# 2h 足够覆盖"发现异常→确认→清理"的人工反应时间，且远大于心跳间隔。
+LOCK_STALE_HOURS = 2.0
 # 看门狗（2026-09-02 修订，03:00→00:00 起批 + 历史实测常态 6.4~7.9h）：
 # 硬顶 8h（00:00 启动 → 08:00 自杀释放锁），避免超长停滞饿死 15:00 增量批次；
 # 软停 6.5h——到点只放弃「剩余采集步骤」（见 crawl_full 各步前 full_soft_stop_hit()），
@@ -52,7 +56,7 @@ FULL_SOFT_MAX_HOURS = 6.5
 # 锁心跳：合法长任务（03:00 全量 3 平台 + 热帖刷新可达 8~12h）期间持续刷新锁文件
 # mtime，避免超过 LOCK_STALE_HOURS 后被 15:00 增量误判为 stale 并覆盖 → 双
 # MediaCrawler 并行（2026-08-28 P0-3）。进程崩溃/被强杀时守护线程随之终止，
-# mtime 停止刷新，锁按 8h TTL 兜底过期。
+# mtime 停止刷新，锁按 LOCK_STALE_HOURS（2h）TTL 兜底过期。
 # 2026-08-31 运维笔记 #52 增强：TTL 兜底有盲区——父进程死亡后心跳即停，但 8h
 # 内死锁仍会静默跳过真实批次（08-31 实例：03:00 全量 08:58 死亡，15:00 批次被
 # 6.0h 死锁跳过，当日简报丢失）。故取锁前先探测锁内 pid 的存活状态：主人在
@@ -233,8 +237,8 @@ def acquire_lock(label: str) -> None:
                 f"{'进程存活' if alive else '不可判定'}），本次运行跳过。\n")
             sys.exit(3)
         if alive is False:
-            print(f"[lock] 锁文件 {who} 主人进程已退出（写入仅 {age_h:.1f}h，"
-                  f"< {LOCK_STALE_HOURS:g}h TTL），视为死锁残留并覆盖（运维笔记 #52）")
+            print(f"[lock] 锁文件 {who} 主人进程已退出（已写入 {age_h:.1f}h），"
+                  f"直接视为死锁残留并覆盖（运维笔记 #52）")
         else:
             print(f"[lock] 锁文件已 {age_h:.1f} 小时（> {LOCK_STALE_HOURS:g}h）且"
                   f"主人存活不可证，视为崩溃残留并覆盖")
