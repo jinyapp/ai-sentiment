@@ -30,13 +30,20 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "pipeline"))
 
-from db import bump_post_stats, get_conn, log_run  # noqa: E402
+from db import bump_post_stats, get_conn, log_run, now_iso  # noqa: E402
 
 BLOCK_HINTS = (".mp4", ".m3u8", "/media/", ".webp", ".jpeg", ".jpg", ".png", ".gif")
 
 
-def _candidates(conn, top: int, days: int, min_heat: int) -> list[str]:
-    """近 N 天属地热帖 Top N（与 hot_items_by_platform 同口径：热度≥min_heat）。"""
+def _candidates(conn, top: int, days: int, min_heat: int,
+                gap_top: int = 0, gap_hours: int = 24) -> list[str]:
+    """候选 = 近 N 天属地热帖 Top N + 近 gap_hours 小时「没读过数」的属地帖。
+
+    2026-12-10 第二段改造：原来只取热帖（热度≥min_heat），于是入库时数字小的帖
+    永远进不了候选，热度永远冻在首采值——这是「89% 低热度」的一半成因。
+    现在补一条「gap 通道」：近 24 小时发布、属地、stats_refreshed_at 为空的帖，
+    最多 gap_top 条，新帖优先。热帖通道保持不变（那批是报告主榜的来源）。
+    """
     cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
     rows = conn.execute(
         """SELECT id, (liked_count + comment_count + share_count) AS hot
@@ -44,7 +51,25 @@ def _candidates(conn, top: int, days: int, min_heat: int) -> list[str]:
             WHERE platform = 'dy' AND COALESCE(is_local, 1) = 1
               AND published_at >= ? AND (liked_count + comment_count + share_count) >= ?
             ORDER BY hot DESC LIMIT ?""", (cutoff, min_heat, top)).fetchall()
-    return [str(r["id"]).split(":", 1)[1] for r in rows]
+    ids = [str(r["id"]).split(":", 1)[1] for r in rows]
+
+    if gap_top > 0:
+        since = (datetime.now() - timedelta(hours=gap_hours)).strftime("%Y-%m-%d %H:%M:%S")
+        rows2 = conn.execute(
+            """SELECT id FROM posts
+                WHERE platform = 'dy' AND COALESCE(is_local, 1) = 1
+                  AND replace(published_at, 'T', ' ') >= ?
+                  AND (COALESCE(stats_refreshed_at, '') = ''
+                       OR replace(stats_refreshed_at, 'T', ' ') < ?)
+                ORDER BY published_at DESC LIMIT ?""",
+            (since, since, gap_top)).fetchall()
+        seen = set(ids)
+        for r in rows2:
+            mid = str(r["id"]).split(":", 1)[1]
+            if mid not in seen:
+                seen.add(mid)
+                ids.append(mid)
+    return ids
 
 
 def _fetch_stats(page, uid: str, timeout_ms: int, wait_ms: int) -> dict | None:
@@ -86,6 +111,9 @@ def main() -> int:
     ap.add_argument("--top", type=int, default=15, help="不传 --ids 时取近 7 天属地热帖 Top N")
     ap.add_argument("--days", type=int, default=7)
     ap.add_argument("--min-heat", type=int, default=100)
+    ap.add_argument("--gap-top", type=int, default=40,
+                    help="额外补采「近 --gap-hours 小时没读过数」的属地帖上限（0=关）")
+    ap.add_argument("--gap-hours", type=int, default=24)
     ap.add_argument("--port", type=int, default=9222, help="CDP 调试端口")
     ap.add_argument("--sleep", type=float, default=4.0, help="每帖间隔秒数（节流）")
     ap.add_argument("--timeout", type=int, default=30000, help="单页加载超时毫秒")
@@ -97,7 +125,8 @@ def main() -> int:
     if args.ids:
         ids = [s.strip() for s in args.ids.split(",") if s.strip()]
     else:
-        ids = _candidates(conn, args.top, args.days, args.min_heat)
+        ids = _candidates(conn, args.top, args.days, args.min_heat,
+                          args.gap_top, args.gap_hours)
     if not ids:
         print("[dy-stats] 无候选")
         conn.close()
@@ -136,6 +165,12 @@ def main() -> int:
                 detail_rows.append(f"{uid}:{stats['liked_count']}/{stats['comment_count']}")
             else:
                 detail_rows.append(f"{uid}:same")
+                # 2026-12-10：读到了就记刷新时刻，哪怕数字没变。bump_post_stats 只在
+                # 数字变大时才写 stats_refreshed_at，真·0 互动（或本来就很热、数字没动）
+                # 的帖会永远留在候选里，每晚重来一遍。
+                if not args.dry_run:
+                    conn.execute("UPDATE posts SET stats_refreshed_at = ? WHERE id = ?",
+                                 (now_iso(), f"dy:{uid}"))
             if i < len(ids) and args.sleep:
                 time.sleep(args.sleep)
         conn.commit()

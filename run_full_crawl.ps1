@@ -75,6 +75,18 @@ try {
 & $py $ctl --job $jobName --finish --rc $code --log $logFile 2>&1 |
     Out-File -Append -FilePath $logFile -Encoding utf8
 
+# 2026-12-10：抖音计数补读「gap 通道」。全量批内部那一步只刷热帖（--ids 来自热度榜），
+# 入库时数字小的帖永远轮不到。这里再按「近 24 小时未读过的属地帖」补一轮，上限 40 条。
+# 实测 6.5 秒/帖、每天约 10 条 ≈ 1 分钟，趁凌晨 Chrome 闲置（CDP 单实例，不能和采集并发）。
+# 必须用 MediaCrawler 的 venv：只有它装了 playwright。
+$mcPy = Join-Path $root "vendor\MediaCrawler\.venv\Scripts\python.exe"
+if (Test-Path $mcPy) {
+    & $mcPy (Join-Path $root "pipeline\dy_stats_refresh.py") --top 15 --gap-top 40 2>&1 |
+        Out-File -Append -FilePath $logFile -Encoding utf8
+} else {
+    "[dy-stats] 跳过：没找到 MediaCrawler venv" | Out-File -Append -FilePath $logFile -Encoding utf8
+}
+
 # 临时目录每天清一次（2026-12-08）：各脚本把 TEMP 钉在 .tmp，进程被强杀后留下垃圾，
 # Python 侧不回收，实测一天能堆到 900 MB。只删 6 小时前的文件，不碰正在跑的批次。
 try {
