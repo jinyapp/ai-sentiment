@@ -165,7 +165,11 @@ def build_prompt(chunk, idx: int, total: int) -> list[dict]:
         '"key_parts": {"issuer": "", "subject": "", "place": "", "date": "", '
         '"types": "", "slug": ""}}]}\n'
         "注意：post_ids 必须原样使用清单中的 id；post_count 必须等于 post_ids 长度；"
-        "没有可归组的事件则 events 为空数组。" % (idx, total, len(chunk))
+        "没有可归组的事件则 events 为空数组。\n"
+        "特别注意：「关键词」只是这条帖子被哪次搜索抓到的**检索词**（采集标签），"
+        "不是帖子内容，**不是事件主体的证据**。事件名、owner、place 只能来自「内容」本身；"
+        "不要因为关键词里带「太原」就把外地事件写成太原事件，内容看不出属地就留空字符串。"
+        % (idx, total, len(chunk))
     )
     return [
         {"role": "system", "content": sys_prompt},

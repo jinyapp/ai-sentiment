@@ -280,11 +280,32 @@ def _crawl_health_alerts(conn, ws: str, we: str) -> list[str]:
         got = {}
     # 全天全平台都没数据 = 任务整体没跑（已在「漏日」告警里覆盖），这里只报「别的平台有、
     # 单个平台空白」这种单通道掉线，避免重复告警。
-    if sum(got.values()) > 0:
-        dead = [f"{_PLAT_CN.get(p, p)}" for p in ("wb", "dy", "tt") if got.get(p, 0) == 0]
+    # 2026-12-10 修两处：① 平台元组原写死 ("wb","dy","tt")，xhs/site 停摆看不见；
+    # ② 原判据 sum(got.values()) > 0 在「全通道同时零产出」时恰好把自己挡住——
+    #    最严重的故障反而一条告警都不出。改为先判全零。
+    _pfs = _alert_platforms()
+    total = sum(got.values())
+    if total == 0:
+        alerts.append("当日全平台零新增帖（采集可能整体停摆，请立即核查）")
+    else:
+        dead = [f"{_PLAT_CN.get(p, p)}" for p in _pfs if got.get(p, 0) == 0]
         if dead:
             alerts.append("、".join(dead) + " 当日零新增帖（该通道采集可能未跑或被风控拦截）")
     return alerts
+
+
+def _alert_platforms() -> list[str]:
+    """纳入「单通道掉线」告警检查的平台：已知平台减去 config/platforms.yaml 里停采的。
+
+    停采的平台不该再报「零新增」——它本来就该是 0（见 platforms.yaml 顶部说明）。
+    """
+    known = ["wb", "dy", "tt", "xhs"]
+    try:
+        import platform_switch as _ps
+        dis = _ps.disabled()
+        return [p for p in known if p not in dis]
+    except Exception:  # noqa: BLE001
+        return ["wb", "dy", "tt"]
 
 
 def _resurgence_alerts(conn, day: str) -> list[str]:
@@ -2440,14 +2461,32 @@ def build_report(conn, day: str, now: datetime | None = None,
     n_multi = sum(1 for e in warn_evs if e.get("source") == "多帖归组")
     n_topic = sum(1 for e in warn_evs if e.get("source") == "热搜话题")
     lines += ["## 二、负面舆情事件（太原属地）", ""]
-    if not gate_ok:
+    if not ty_posts:
+        # 2026-12-10：属地帖为 0 时 gate_ok 走「除零保护」直接放行，再由下面那条分支打 ✅，
+        # 于是「采集整体停摆」的当晚报告会说「一切正常」——这是最严重故障给了最相反的信号。
+        # 零帖的语义只能是「本期没数据」，不能是「本期没风险」。
+        lines += ["- 🔴 **本期窗口内没有任何太原属地帖**：这通常意味着采集停摆"
+                  "（平台全挂 / 会话失效 / 出口被封），**而不是「本地无舆情」**。"
+                  "请先核查采集状态，再读本报告。", ""]
+    elif not gate_ok:
         # 分析闸：没跑通分析时，「无负面」是缺数据，不是没风险——绝不输出 ✅
         lines += [f"- 🔴 **本期未做负面研判**：分析覆盖率 {cov:.0%}（{total_a}/{len(ty_posts)}），"
                   f"无法判定是否存在负面事件。**这不等于「无负面」**，请勿据此下结论。", ""]
-    if not warn_evs:
+    if not warn_evs and ty_posts:
         if gate_ok:
-            lines += ["- 窗口内无太原属地负面事件（情感负面/争议 ∧ 事件主体在本地）✅", ""]
-    else:
+            # 2026-12-10：主榜空 ≠ 无负面。11-02~11-04 连续三天误报「✅ 无负面事件」，
+            # 而同一份报告的概览里明明写着「负面 6（7%）」——门槛把单帖负面全吞了，
+            # 第二节却打了勾，报告自己打自己。只要低热档还有线索，就不能给 ✅。
+            n_low = len(low_evs) + len(zero_evs)
+            if n_low:
+                lines += [f"- 主榜无高热度负面事件；**另有 {n_low} 条低热负面线索**"
+                          f"（互动热度 < {WARN_MIN_HEAT}，未成事件，明细见文末折叠档）。"
+                          f"**这不等于「无负面」**：还没发酵起来的个案正藏在这一档里。", ""]
+            else:
+                lines += ["- 窗口内无太原属地负面事件（情感负面/争议 ∧ 事件主体在本地）✅", ""]
+    elif warn_evs:
+        # 上面已用 ty_posts==0 单独出「采集可能停摆」的结论；零帖时不要再落到事件表，
+        # 否则会打出「窗口内共 0 个太原属地负面事件」的空表头（2026-12-10 改）。
         if not gate_ok:
             lines += [f"> 下列 {len(warn_evs)} 个负面事件仅来自已分析的 {total_a} 条属地帖，"
                       f"覆盖不全，仅供参考：", ""]
