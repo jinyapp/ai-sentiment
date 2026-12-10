@@ -32,4 +32,9 @@ try {
     try { [void](Stop-KeepAwake) } catch { }
 }
 
+# 2026-12-10：头条热榜热度值落库（1 次 HTTP 请求，0.3 秒）。头条帖的赞/评/转在采集源头
+# 就是写死的 0（TrendRadar 只存 title/rank/url），唯一能拿到的是榜单 HotValue。热榜条目不
+# 留档、几小时就换一批，所以要跟着 2 小时一轮的热榜节奏抓，事后再补就补不到了。
+& $py (Join-Path $root "pipeline\stats_refresh.py") --platforms tt --days 2 2>&1 | Add-Content -Path $logFile -Encoding utf8
+
 "=== 结束 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Add-Content -Path $logFile -Encoding utf8

@@ -394,6 +394,12 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # 计数回写改造（2026-09）：见 bump_post_stats
         conn.execute("ALTER TABLE posts ADD COLUMN stats_refreshed_at TEXT")
         conn.commit()
+    # 2026-12-10：头条热榜热度值（HotValue）。头条帖的赞/评/转从采集源头就是写死的 0
+    # （TrendRadar 只存 title/rank/url，没有互动数），所以「热度」对它无意义；平台真正
+    # 给的是榜单热度 HotValue。单列存放，不与 liked/comment/share 混算。
+    if "hot_value" not in pcols:
+        conn.execute("ALTER TABLE posts ADD COLUMN hot_value INTEGER")
+        conn.commit()
     if "is_local" not in pcols:
         # 2026-10-22：属地折叠标记（1 属地 / 0 非属地 / NULL 未判定）。
         # 存量由 pipeline/local_flag.py 回扫；新帖在应用层处理时写入。

@@ -44,6 +44,70 @@ from db import get_conn, log_run, now_iso  # noqa: E402
 UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 "
       "(KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1")
 WB_API = "https://m.weibo.cn/statuses/extend?id={mid}"
+TT_HOT_BOARD = "https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc"
+
+
+def _tt_hot_board(timeout: int = 15) -> dict[str, int]:
+    """头条热榜一次拉全：{ClusterIdStr: HotValue}（50 条，一次请求）。
+
+    头条这条路和微博不一样：热榜帖的赞/评/转在采集源头就是写死的 0（TrendRadar 只存
+    title/rank/url，没有互动数），文章页 HTML 里也没有计数，搜索接口现在返回空。
+    平台真正给的是榜单热度 HotValue（百万量级），所以这里写 hot_value 列，
+    不动 liked/comment/share——混进 heat 会把所有 tt 帖一次性抬成「超高热度」。
+    """
+    req = urllib.request.Request(
+        TT_HOT_BOARD,
+        headers={"User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                               "AppleWebKit/537.36 (KHTML, like Gecko) "
+                               "Chrome/131.0.0.0 Safari/537.36"),
+                 "Referer": "https://www.toutiao.com/"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "ignore"))
+    except Exception:
+        return {}
+    out: dict[str, int] = {}
+    for it in (data.get("data") or []):
+        cid = str(it.get("ClusterIdStr") or "")
+        try:
+            hv = int(it.get("HotValue") or 0)
+        except Exception:
+            hv = 0
+        if cid and hv > 0:
+            out[cid] = hv
+    return out
+
+
+def _refresh_tt(conn, days: int, dry_run: bool) -> tuple[int, int, int]:
+    """把热榜帖的 HotValue 落库。返回 (榜上条数, 库里匹配到, 实际更新)。"""
+    board = _tt_hot_board()
+    if not board:
+        print("[stats][tt] 热榜接口无数据（可能被风控），本轮跳过")
+        return 0, 0, 0
+    since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    ids = [f"tt:{k}" for k in board]
+    hit = 0
+    upd = 0
+    for pid in ids:
+        cid = pid.split(":", 1)[1]
+        row = conn.execute(
+            "SELECT 1 FROM posts WHERE id = ? AND replace(published_at,'T',' ') >= ?",
+            (pid, since)).fetchone()
+        if not row:
+            continue
+        hit += 1
+        if dry_run:
+            continue
+        cur = conn.execute(
+            "UPDATE posts SET hot_value = ?, stats_refreshed_at = ? "
+            "WHERE id = ? AND COALESCE(hot_value, 0) <> ?",
+            (board[cid], now_iso(), pid, board[cid]))
+        if cur.rowcount:
+            upd += 1
+    conn.commit()
+    print(f"[stats][tt] 热榜 {len(board)} 条 → 库里近 {days} 天匹配 {hit} 帖，"
+          f"热度值更新 {upd} 帖{' DRY' if dry_run else ''}")
+    return len(board), hit, upd
 
 
 def _candidates(conn, hours: int, limit: int, stale_hours: int,
@@ -114,9 +178,18 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true", help="只读不写库")
     ap.add_argument("--only-neg", action="store_true",
                     help="只补「属地负面」帖（回填历史口径用）")
+    ap.add_argument("--platforms", default="wb,tt", help="要补的平台，逗号分隔（wb,tt）")
     args = ap.parse_args()
+    plats = {s.strip() for s in args.platforms.split(",") if s.strip()}
+
+    if "tt" in plats:
+        _refresh_tt(get_conn(), args.days, args.dry_run)
+        # _refresh_tt 自己开的连接已随函数结束而关闭
 
     conn = get_conn()
+    if "wb" not in plats:
+        conn.close()
+        return 0
     cands = _candidates(conn, args.days * 24, args.limit, args.stale_hours, args.only_neg)
     if not cands:
         print("[stats] 无候选（近 %d 天属地微博均已读过）" % args.days)
