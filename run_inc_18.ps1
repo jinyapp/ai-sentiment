@@ -56,7 +56,10 @@ try {
         Out-File -Append -FilePath $logFile -Encoding utf8
 
     # 高频增量：窗口 [今日00:00, 今日18:00)（WINDOW_HOURS["18"]=18）四大主题专项抓取（入口：顶层 crawl_incremental.py）
-    & $py (Join-Path $root "crawl_incremental.py") --batch 18 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
+    # 2026-12-10：显式白名单，排除 T6（城市文旅正面）。T6 已从「xhs 专属」扩到 wb/dy/tt/xhs，
+    # 全跑一遍约 15 分钟；本批是晚报 20:30 窗口的直接前置、本来就 38~86 分钟，不能再加。
+    # 文旅正面内容一天采一次足够，交给 00:00 全量批（crawl_full 不带 --themes，覆盖全部主题）。
+    & $py (Join-Path $root "crawl_incremental.py") --batch 18 --themes T1,T2,T4,T5 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
     $code = $LASTEXITCODE
 } finally {
     if ($egressOk) {

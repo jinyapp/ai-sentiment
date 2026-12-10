@@ -103,7 +103,7 @@ $scriptPath = Join-Path $root "run_inc_18.ps1"
 "=== 高频增量(18:00)开始 `$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Out-File -FilePath `$logFile -Encoding utf8
 
 # 高频增量：窗口 [今日00:00, 今日18:00)（WINDOW_HOURS["18"]=18）四大主题专项抓取（入口：顶层 crawl_incremental.py）
-& `$py (Join-Path `$root "crawl_incremental.py") --batch 18 2>&1 | Out-File -Append -FilePath `$logFile -Encoding utf8
+& `$py (Join-Path `$root "crawl_incremental.py") --batch 18 --themes T1,T2,T4,T5 2>&1 | Out-File -Append -FilePath `$logFile -Encoding utf8
 
 "=== 高频增量(18:00)结束 `$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Out-File -Append -FilePath `$logFile -Encoding utf8
 "@ | Out-File -FilePath $scriptPath -Encoding utf8
