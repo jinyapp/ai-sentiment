@@ -71,6 +71,11 @@ $we = (Get-Date).Date.AddHours(20).AddMinutes(30).ToString("yyyy-MM-dd HH:mm:ss"
 # 2026-12-08：负面单帖相关度复核（A/B/C 三档，写 analysis_review）。report.py 据此把
 # 「无具体主体、无诉求」的 C 档垫底并打「证据弱」灰标，而不是删除。必须在 report 之前。
 & $py (Join-Path $root "scripts\negative_relevance.py") --days 3 --apply 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
+# 2026-12-10：互动数补读（只补微博，纯 HTTP 0.5 秒/帖）。治的是「热度永远是首采值」——
+# 重采回路只喂已经热的帖，入库时数字低的帖永远轮不到，于是报告里 89% 的「低热」其实是
+# 「我们没去数」。放在 report 之前：进榜前先把数字读一遍。预算 300 帖 ≈ 3 分钟。
+& $py (Join-Path $root "pipeline\stats_refresh.py") --days 3 --limit 300 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
+
 & $py (Join-Path $root "pipeline\report.py") 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
 
 # 2026-12-10：前端报告口径烟测。web\_smoke.js（146 条断言）与 web\_smoke_gate.js（38 条，
