@@ -329,6 +329,19 @@ $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Description "太原舆情系统 - 每2小时刷新微博太原同城热搜榜单（data/hot/，供 TrendRadar 晨报 + T3 采集消费）" -RunLevel Highest -Force
 Write-Host "✅ 已创建任务：$taskName (每 120 分钟 刷新同城热搜榜单)" -ForegroundColor Green
 
+# ---- 晚报前补采（2026-12-10 新增）：填 18:00-20:00 采集空窗 ----
+# inc-18 的窗口钉在 [00:00,18:00)，18 点后发的帖要等次日 00:00 才入库。
+# 本任务 19:55 只补 dy+tt、只入库不采评论（8-10 分钟），赶在 20:30 出报前入库。
+# 微博那段（18-20 点占 44%）塞不进 30 分钟窗口，仍走 _late_posts() 次日回补。
+$taskName = "ai-sentiment-inc-eve"
+$scriptPath = Join-Path $root "run_inc_eve.ps1"
+
+$action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "`"$vbs`" `"$scriptPath`""
+$trigger = New-ScheduledTaskTrigger -Daily -At 19:55
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 25)
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Description "太原舆情系统 - 19:55 补采 18:00-now 的 dy/tt 帖（只入库不采评论）" -RunLevel Highest -Force
+Write-Host "✅ 已创建任务：$taskName (每日 19:55 补采)" -ForegroundColor Green
+
 
 Write-Host ""
 Write-Host "🎉 所有任务计划创建完成！" -ForegroundColor Cyan

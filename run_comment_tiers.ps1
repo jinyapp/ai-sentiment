@@ -106,6 +106,23 @@ for ($i = 1; $i -le $maxTry; $i++) {
     if ($i -lt $maxTry) { Start-Sleep -Seconds 300 }
 }
 
+# ---- 晚报前补采 18:00→now（2026-12-10：填 18:00-20:00 采集空窗）----
+# inc-18 的搜索窗口在启动时就钉在 [00:00,18:00)，18 点之后发的帖它看不见；19:00 的
+# 评论批只对库里已有的帖采评论，也不发现新帖。于是这段帖只能等次日 00:00 全量批入库，
+# 靠 report.py 的 _late_posts() 回补进次日快报 —— 晚一天。实测近 7 天 18-20 点发帖
+# 1226 条（占当日 12%），落在晚报覆盖不到的地方，属于结构性空窗。
+# 这里在评论批跑完、锁已释放后补一段 dy+tt（只入库不采评论，实测 3-5 分钟），
+# 让 18:00 之后的内容当天就能进 20:30 快报；随后 premium 也能看到这些新帖。
+# 微博那段不补：18-20 点它占 44%，但 T1 单主题就要 23 分钟，塞不进窗口，仍走次日回补。
+if (-not $Plan -and $jobName -eq "comment_tiers_18") {
+    "=== 晚报前补采 dy+tt（18:00→now）$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" |
+        Out-File -Append -FilePath $logFile -Encoding utf8
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root "run_inc_eve.ps1") 2>&1 |
+        Out-File -Append -FilePath $logFile -Encoding utf8
+    "=== 晚报前补采结束 rc=$LASTEXITCODE $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" |
+        Out-File -Append -FilePath $logFile -Encoding utf8
+}
+
 # ---- 晚报内联补采（2026-12-10：comment_premium 合并进本批）----
 # 原来由 run_daily.ps1 在 20:30 单独跑，问题有两个：
 #   ① 它不拿 .crawl.lock，20:30 时评论批往往还在跑（12-09 跑到 21:12），

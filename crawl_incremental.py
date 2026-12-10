@@ -291,7 +291,12 @@ def _run(args, start: datetime, end: datetime) -> int:
     # 2026-11-09：补采帖（ots_ids）不在 new_ids 里 → 旧实现跳过它们，恰恰是「最该看评论的
     # 核心事件帖」评论为空。现并入候选；补采只有 wb，批次主题没带 wb 时也要把 wb 补进平台列表。
     comment_stats: dict[str, dict] = {}
-    if decoupled and (crawl_stats or ots_ids):
+    # 2026-12-10：max_comments=0 表示「本批只采帖、不碰评论」（comment_backfill 文档口径），
+    # 此前只把 normal 档上限压到 0，premium 档仍按 50 条/帖跑，带 300s 片间停顿——
+    # 实测 20:00 补采批因此白跑 30 分钟、121 MB，直接顶穿 20:30 出报窗口。
+    if decoupled and max_c <= 0:
+        print("[inc] max_comments=0 → 跳过评论补齐批（本批只入库帖）")
+    elif decoupled and (crawl_stats or ots_ids):
         _pfs = list(crawl_stats.keys())
         if ots_ids and "wb" not in _pfs:
             _pfs.append("wb")

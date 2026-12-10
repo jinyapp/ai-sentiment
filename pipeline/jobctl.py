@@ -40,6 +40,8 @@ ROOT = Path(__file__).resolve().parent.parent
 JOBS_FILE = ROOT / "config" / "jobs.yaml"
 BREAKER_FILE = ROOT / "logs" / "risk_breaker.json"
 COOLDOWN_FILE = ROOT / "logs" / "risk_cooldown.json"
+# 锁心跳静默阈值：crawl_common 心跳线程每 60s 刷一次 mtime，静默 10 分钟=持锁进程已死/卡死
+LOCK_SILENT_SEC = 600
 
 # 风控标记：出现这些就说明是被平台拦了，不是自己写错了，重试只会加重处罚
 RISK_MARKERS = ("461", "216", "CAPTCHA", "captcha", "blocked", "验证码",
@@ -226,10 +228,18 @@ def lock_path(cfg: dict) -> Path | None:
 
 
 def lock_alive(p: Path) -> bool:
+    """锁是否仍被占用。
+
+    口径一（旧）：mtime 超 8 小时视为残留。
+    口径二（2026-12-10 新增，心跳静默）：持锁方 crawl_common 的心跳线程每 60s
+    刷新一次 mtime，静默超过 10 分钟只会是进程已退出或卡死。此前只看 8 小时，
+    2026-12-10 出现 pid=78488 已死、锁 mtime 还很新，等待方在 jobctl 里白等 300s 后放弃；
+    crawl_common 自己认得出（它查 pid 存活），jobctl 没查，就成了等待侧的死角。
+    """
     if not p.exists():
         return False
-    # 与 crawl_common 同口径：超过 8 小时视为残留
-    return (time.time() - p.stat().st_mtime) < 8 * 3600
+    age = time.time() - p.stat().st_mtime
+    return age < LOCK_SILENT_SEC
 
 
 def wait_lock(cfg: dict, max_sec: int) -> bool:
