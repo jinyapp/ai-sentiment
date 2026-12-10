@@ -275,6 +275,8 @@ def save_day(payload: dict, prune_days: int = 0) -> dict:
     store = load_existing()
     days = store["days"]
     day = payload["date"]
+    # 同 main：drill 不落进 reports.js，只写分片（2026-12-10）
+    drill = payload.pop("drill", None)
     briefs = days.get(day, {}).get("briefs")
     days[day] = payload
     if briefs:
@@ -292,7 +294,7 @@ def save_day(payload: dict, prune_days: int = 0) -> dict:
     except Exception as exc:  # noqa: BLE001 —— 聚合失败不影响主数据
         print(f"[web] 大屏时间筛选聚合更新失败: {type(exc).__name__}: {exc}")
     try:
-        n_drill = write_drill(payload.get("drill"), day)
+        n_drill = write_drill(drill, day)
         print(f"[web] 下钻明细已更新：web/data/drill.js（{n_drill} 期）")
     except Exception as exc:  # noqa: BLE001 —— 下钻失败不影响日报数据
         print(f"[web] 下钻明细更新失败（页面点击将提示未归档）: {type(exc).__name__}: {exc}")
@@ -335,6 +337,10 @@ def main() -> int:
             continue
         try:
             payload = export_one(conn, day, write_md=args.write_md)
+            # 下钻明细只走 drill/<day>.js + drill.js，不留在 reports.js 里（2026-12-10）：
+            # 一份明细 ~900KB，104 期全塞进去 = 94MB，页面首屏直接卡死。
+            # 页面读的是 window.__DRILL__（分片按需注入），从不读 days[].drill。
+            drill = payload.pop("drill", None)
             # 保留该日期已收集的批次简报，不被日报覆盖
             entry = days.setdefault(day, {})
             briefs = entry.get("briefs")
@@ -342,7 +348,7 @@ def main() -> int:
             entry.update(payload)
             if briefs:
                 entry["briefs"] = briefs
-            write_drill(payload.get("drill"), day)   # 下钻明细单文件滚动（失败不阻断导出）
+            write_drill(drill, day)   # 下钻明细单文件滚动（失败不阻断导出）
             write_agg(store)                          # 大屏时间筛选聚合（失败不阻断导出）
             added += 1
             # 2026-12-08：老日期/无热搜的日子 payload 里没有 hotboard 段，
