@@ -22,21 +22,25 @@ $ErrorActionPreference = "Continue"
 $env:PYTHONUNBUFFERED = "1"
 $root = "E:\workspace\ai-sentiment"
 
-# 晚报口径（2026-12-10）：计划任务的动作把参数写死成 -Tiers deep,base,rand，
+# 晚报口径（2026-12-10 第二次调整）：计划任务的动作把参数写死成 -Tiers deep,base,rand，
 # 改任务动作需要管理员，所以在这里就地映射，不动任务。
-#   full  1-3 名   100 条      full2 4-10 名  60 条
-#   deep 10-30 名   30 条      base  30-50 名  ← 12-10 起不再晚报采，交夜间
-#   rand 关闭
-# 砍 base 理由：30-50 名的帖实测中位只有 2-5 条评论，20 帖 × 开页 40 秒 ≈ 13 分钟，
-# 是晚报窗口里最不值钱的 13 分钟。夜间 comment_full 会全量补上。
+#   1-10 名（full + full2）30 条   11-30 名（deep）10 条   base/rand 不跑
+# 为什么不像夜间那样 100/60/30：晚报只要求"能看出评论风向"，10-30 条足够做
+# 负面占比与观点归纳；真正需要上百条的统计稳定性由 03:10 comment_full 对"昨天"
+# 做完整深采来保证。晚报要的是快，不是全。
+# 对象也改成**今天**（--date）：分层批原先默认 --date 昨天，等于每天给昨天的帖
+# 加深评论，而昨天那批凌晨 03:10 已经深采过一遍——重复劳动，且当天的帖一条没采到。
+# 18:00 增量批把当天 00:00-18:00 的帖采进来，19:00 正好按当天热度排 top30。
 # full/full2 在 risk.yaml 里是 only_hours [0,6] 的夜间档，晚报要浅采它们，
-# 只能显式 --ignore-hours；100/60 条也就 5/3 页，不是上百页那种高危动作。
+# 只能显式 --ignore-hours；30 条也就 1-2 页，不是上百页那种高危动作。
 if ($Tiers -eq "deep,base,rand") {
     $Tiers = "full,deep"             # full 在 python 侧展开成 full + full2；base 不跑
-    if (-not $Caps) { $Caps = "full=100,full2=60,deep=30" }
+    if (-not $Caps) { $Caps = "full=30,full2=30,deep=10" }
     $IgnoreHours = $true
-    # 20:25：19:00 起跑 ≈ 85 分钟。20:30 晚报要跑 comment_premium，留 5 分钟收尾。
+    # 19:00 起跑，30 帖 × 1-2 页 + 3 次片间停顿 ≈ 30 分钟，20:25 只是保险丝
     if (-not $Deadline) { $Deadline = "20:25" }
+    # 按发布日选帖：不传就是昨天，这里显式钉成今天
+    if (-not $Date) { $Date = (Get-Date).ToString("yyyy-MM-dd") }
 }
 
 # 计划任务会话没有可用 TEMP（同 run_full_crawl.ps1 / run_final_report.ps1 的坑），
