@@ -475,7 +475,12 @@ def _comment_sample(conn, ids: list[str]) -> dict:
                 f"""SELECT COALESCE(cs.sample_kind,'ride') k, cs.sentiment s, COUNT(*) c
                       FROM comments c JOIN comment_sentiments cs ON cs.comment_id = c.id
                      WHERE c.post_id IN ({qm}) GROUP BY k, s""", chunk):
-            dist.setdefault(row["k"], {})[row["s"]] = row["c"]
+            # 2026-12-10 修：这里是按 400 帖分片累加的，写 `=` 会让后一片覆盖前一片，
+            # 最终 by_kind 只剩最后一片的数字。12-09 有 504 个属地帖（两片），
+            # 「已判情感 37 条 / 覆盖 1%」就是这么来的（真实 3923 条 / 81.4%）：
+            # 后一片 104 帖只有 18 条判定，把前一片 400 帖的 3905 条盖掉了。
+            _d = dist.setdefault(row["k"], {})
+            _d[row["s"]] = _d.get(row["s"], 0) + row["c"]
         for row in conn.execute(
                 f"""SELECT cs.points p, COUNT(*) c
                       FROM comments c JOIN comment_sentiments cs ON cs.comment_id = c.id
