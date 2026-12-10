@@ -537,18 +537,42 @@ def _missed_days_state(lookback: int = MISSED_DAYS_LOOKBACK) -> dict:
 
 
 def _traffic_state(days: int = 7) -> dict:
-    """手机出口流量（2026-12-08）：从 logs/traffic_stages.jsonl 汇总今日 / 近 N 天。
+    """流量（2026-12-10 改口径）：**手机流量**读 phone_quota.json，**总流量**读
+    traffic_stages.jsonl，两者分开报。
 
-    动机：出口靠手机热点（快代理停用），每天 200~860 MB 却没有任何上限与告警，
-    超了套餐也没人知道，只能等运营商扣费。判据只看 total_mb 非空的行
-    （取不到网卡计数的那几条记 null，不能当 0 算）。
+    为什么改（12-10 实测翻车）：原实现把 traffic_stages.jsonl 的 total_mb 之和当成
+    「手机出口流量」，但那是 traffic_meter.snapshot() 对**所有在线网卡**的收发差分
+    （traffic_meter.py:39）。12-08 出口全靠手机热点时这个近似成立；12-09 改 netbind
+    本地代理分流后，dy/wb 走办公网、只有 xhs 走 127.0.0.1:7891，等式就不成立了。
+    12-10 早上据此报了「手机流量 2150 MB 超阈值 1200」的假警：真实手机网卡只用了
+    963 MB（phone_quota.json），2150 MB 是办公宽带 —— 那点流量不花钱。
+
+    手机口径：phone_quota.json 的 days[日期]（字节），由 traffic_meter.phone_usage()
+    按手机网卡（USB/RNDIS/手机 描述）累计，网卡不在时不计增量。
+    总口径：traffic_stages.jsonl 的 total_mb 之和，作为「采集本身花了多少」参考。
     """
     import json as _json
 
-    p = ROOT / "logs" / "traffic_stages.jsonl"
     today = datetime.now().date().isoformat()
     cut = (datetime.now().date() - timedelta(days=days - 1)).isoformat()
-    day_mb: dict[str, float] = {}
+
+    # ① 手机流量（真金白银的那部分）
+    phone_mb: dict[str, float] = {}
+    phone_ok = False
+    try:
+        st = _json.loads((ROOT / "logs" / "phone_quota.json").read_text(encoding="utf-8"))
+        for d, b in (st.get("days") or {}).items():
+            d = str(d)
+            if d < cut:
+                continue
+            phone_mb[d] = round(float(b) / 1048576, 1)
+        phone_ok = True
+    except (OSError, ValueError, TypeError):
+        phone_ok = False
+
+    # ② 总流量（所有网卡，含办公宽带）
+    p = ROOT / "logs" / "traffic_stages.jsonl"
+    total_mb: dict[str, float] = {}
     null_rows = 0
     try:
         with open(p, encoding="utf-8", errors="replace") as f:
@@ -568,17 +592,25 @@ def _traffic_state(days: int = 7) -> dict:
                     null_rows += 1
                     continue
                 try:
-                    day_mb[d] = day_mb.get(d, 0.0) + float(mb)
+                    total_mb[d] = total_mb.get(d, 0.0) + float(mb)
                 except (TypeError, ValueError):
                     null_rows += 1
     except OSError:
+        pass
+
+    if not phone_ok and not total_mb:
         return {"available": False}
-    week = sum(day_mb.values())
-    n_days = len([d for d in day_mb if day_mb[d] > 0]) or 1
-    return {"available": True, "today_mb": round(day_mb.get(today, 0.0), 1),
-            "week_mb": round(week, 1), "week_days": len(day_mb),
-            "avg_mb": round(week / n_days, 1), "null_rows": null_rows,
-            "days": days}
+    pw = sum(phone_mb.values())
+    tw = sum(total_mb.values())
+    n_days = len([d for d in phone_mb if phone_mb[d] > 0]) or 1
+    return {"available": True,
+            "phone_ok": phone_ok,
+            "today_mb": round(phone_mb.get(today, 0.0), 1),
+            "week_mb": round(pw, 1),
+            "today_total_mb": round(total_mb.get(today, 0.0), 1),
+            "week_total_mb": round(tw, 1),
+            "week_days": len(phone_mb), "avg_mb": round(pw / n_days, 1),
+            "null_rows": null_rows, "days": days}
 
 
 def _code_error_state(max_lines: int = 4000) -> list[dict]:
@@ -1273,19 +1305,23 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
             f"用 PowerShell 清（Remove-Item 正常）："
             f"Remove-Item .tmp\\* -Recurse -Force -ErrorAction SilentlyContinue")
 
-    # 流量超额（2026-12-08）：手机热点是唯一出口，超了套餐只有运营商知道
-    if trf.get("available"):
+    # 流量超额（2026-12-08 建，2026-12-10 改口径）：只对**手机网卡**计量的流量告警。
+    # total（traffic_stages，所有网卡含办公宽带）只报数不告警 —— 它不花钱。
+    if trf.get("available") and trf.get("phone_ok"):
         if trf["today_mb"] >= TRAFFIC_DAY_WARN_MB:
             alerts.append(
-                f"手机出口流量偏高：今日已用 {trf['today_mb']:.0f} MB"
-                f"（单日阈值 {TRAFFIC_DAY_WARN_MB:.0f} MB）——出口走手机热点，"
-                f"查 logs/traffic_stages.jsonl 里哪一阶段最贵（通常是 wb 搜索片），"
-                f"必要时临时降 notes_per_keyword 或错峰跑批")
+                f"手机流量偏高：今日手机网卡已用 {trf['today_mb']:.0f} MB"
+                f"（单日阈值 {TRAFFIC_DAY_WARN_MB:.0f} MB；今日采集总流量 "
+                f"{trf.get('today_total_mb', 0):.0f} MB，其余走办公宽带不花钱）"
+                f"——查 logs/egress_chunks.jsonl 里哪些片走了 phone 出口"
+                f"（python pipeline\\traffic_meter.py --report），必要时把该平台"
+                f"的 slots 改回办公网（config/egress.yaml）")
         if trf["week_mb"] >= TRAFFIC_7D_WARN_MB:
             alerts.append(
-                f"手机出口流量 7 天累计 {trf['week_mb'] / 1024:.1f} GB"
+                f"手机流量 7 天累计 {trf['week_mb'] / 1024:.1f} GB"
                 f"（阈值 {TRAFFIC_7D_WARN_MB / 1024:.1f} GB，日均 {trf['avg_mb']:.0f} MB）"
-                f"——先确认套餐余量，再考虑恢复快代理（config/proxy.yaml）或压词表")
+                f"——先确认套餐余量，再考虑压 phone 出口的平台范围（config/egress.yaml）"
+                f"或恢复快代理（config/proxy.yaml）")
 
     # 官媒属地判定失灵（2026-12-08）：采到了却全判非属地，报告里等于白采
     if sblind:
@@ -1625,12 +1661,16 @@ def _render(info: dict, alerts: list[str]) -> str:
          f"- 每周复盘: {wk_txt}",
          f"- 日报终版: {fin_txt}",
          f"- 晚间缺口: {mis_txt}",
-         "- 手机流量: " + ("[无记录]" if not _trf.get("available") else
+         "- 手机流量: " + ("[无记录]" if not (_trf.get("available") and _trf.get("phone_ok")) else
                           f"今日 {_trf['today_mb']:.0f} MB，近 {_trf['days']} 天 "
                           f"{_trf['week_mb'] / 1024:.2f} GB（日均 {_trf['avg_mb']:.0f} MB）"
                           + ("，[超阈值]" if (_trf["today_mb"] >= TRAFFIC_DAY_WARN_MB
                                               or _trf["week_mb"] >= TRAFFIC_7D_WARN_MB)
                              else "，[正常]")),
+         "- 采集总流量: " + ("[无记录]" if not _trf.get("available") else
+                          f"今日 {_trf.get('today_total_mb', 0):.0f} MB，近 {_trf['days']} 天 "
+                          f"{_trf.get('week_total_mb', 0) / 1024:.2f} GB"
+                          "（所有网卡合计，办公宽带不计费）"),
          tmp_txt,
          f"- xhs 保活: {kas_txt}",
          f"- 新帖新鲜度: " + ("[无数据]" if fp.get("age_h") is None else
