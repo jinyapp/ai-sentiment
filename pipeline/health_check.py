@@ -56,6 +56,8 @@ ALERT_DEDUP_HOURS = 3.0     # 同一异常指纹 3h 内不重复发信（2026-08
 XHS_ALERT_DEDUP_HOURS = 12.0  # xhs 会话类告警专用长窗口（2026-08-31）：会话需人工扫码，
                                # 短窗口下指纹每 3h 变一次导致垃圾邮件；12h 内同指纹只发一次
 RUNLOG_TAIL_ROWS = 30       # 批次失败检测扫 run_log 尾部行数
+BACKUP_STALE_HOURS = 168.0  # 最新备份超 7 天未更新 → 告警（2026-12-10）
+BACKUP_RATIO_WARN = 3.0     # 备份合计体积 / 库体积 超过该倍率 → 提示清理（2026-12-10）
 # 推送停摆阈值（2026-09-02 修订 14→26h）：正常节奏 20:30 晚报 → 次日 18:00 批次简报，
 # 批次实测可跑到 ~19:09（09-01），自然推送间隔最大 ≈22.6h；14h 阈值每天上午必误报。
 PUSH_STALE_HOURS = 26.0
@@ -1243,6 +1245,84 @@ def _dedup(send: bool, st: dict, alerts: list, now: datetime,
     return []
 
 
+def _backup_status() -> dict:
+    """最新备份能不能打开 + 备份总量是否倒挂（2026-12-10 新增）。
+
+    背景：data/ 下 12 份备份共 2.41 GB，是库本体 433 MB 的 5.6 倍，看着很安全；但 26 项
+    健康检查从来没有一项看过备份。而 RESUME.md 记录的唯一一次恢复演练，`VACUUM INTO`
+    出的 400 MB 副本打开后 page_count=0——**备份本身是坏的**，却一直没人发现。
+    这里只做两件便宜的事：打开最新那份读 page_count / quick_check；算体积倍率。
+    打不开不算故障（可能是权限），但 page_count=0 一定要喊出来。
+    """
+    import sqlite3 as _s
+    import time as _t
+
+    cands: list[Path] = []
+    d = ROOT / "data"
+    if d.exists():
+        cands += [p for p in d.glob("*.bak*") if p.is_file()]
+    bd = ROOT / "backups"
+    if bd.exists():
+        cands += [p for p in bd.rglob("*") if p.is_file()]
+    # 只认「备份库」：名字里带 .bak，或本身就是 .db/.sqlite；排除伴生文件与明显非库文件
+    # （backups/ 里还混着 reports.json、ps1 副本之类，不能拿它们当"最新备份"去打开）
+    _non_db = (".json", ".txt", ".md", ".ps1", ".csv", ".js", ".html", ".log", ".vbs", ".cmd")
+    cands = [p for p in cands
+             if not p.name.endswith(("-wal", "-shm"))
+             and not p.name.lower().endswith(_non_db)
+             and (".bak" in p.name.lower()
+                  or p.name.lower().endswith((".db", ".sqlite", ".sqlite3")))
+             and p.stat().st_size >= 10 * 1024 * 1024]
+    if not cands:
+        return {"latest": None}
+
+    latest = max(cands, key=lambda p: p.stat().st_mtime)
+    age_h = max(0.0, (_t.time() - latest.stat().st_mtime) / 3600.0)
+    bad = None
+    try:
+        # 先按常规只读打开；失败再试 immutable=1。
+        # 2026-12-10 实测：backups/ 里那份 VACUUM 之前的老拷贝带一个 1 KB 的 -journal
+        # （热拷贝，没干净关闭），mode=ro 会报「attempt to write a readonly database」，
+        # 看着像「备份坏了」，其实只要允许忽略 journal 就能读（107928 页、26 张表都在）。
+        # 不加这个回退，新检项会对着好备份天天误报。
+        last_exc = None
+        for _uri in (f"file:{latest.as_posix()}?mode=ro",
+                     f"file:{latest.as_posix()}?mode=ro&immutable=1"):
+            try:
+                con = _s.connect(_uri, uri=True)
+                try:
+                    pc = con.execute("PRAGMA page_count").fetchone()[0]
+                    if not pc:
+                        bad = "page_count=0（空库，备份不可用）"
+                    else:
+                        qc = con.execute("PRAGMA quick_check(1)").fetchone()
+                        if qc and qc[0] != "ok":
+                            bad = f"quick_check: {str(qc[0])[:60]}"
+                    last_exc = None
+                finally:
+                    con.close()
+                break
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+        if last_exc is not None:
+            bad = f"{type(last_exc).__name__}: {last_exc}"[:80]
+    except Exception as exc:  # noqa: BLE001
+        bad = f"{type(exc).__name__}: {exc}"[:80]
+
+    total = sum(p.stat().st_size for p in cands)
+    db = ROOT / "data" / "sentiment.db"
+    db_size = db.stat().st_size if db.exists() else 0
+    return {
+        "latest": latest.name,
+        "age_h": age_h,
+        "bad": bad,
+        "total_gb": total / 1024 ** 3,
+        "db_gb": db_size / 1024 ** 3,
+        "ratio": (total / db_size) if db_size else 0.0,
+        "count": len(cands),
+    }
+
+
 def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list[str]]:
     """返回 (info, raw_alerts, send_alerts)。
 
@@ -1331,6 +1411,25 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
             f"官媒属地判定可能失灵：{_sb}——这些源采到了稿子但一条都没标属地，"
             f"查 config/sites.yaml 该源的 local_policy（整站本地媒体用 always，"
             f"综合站才用 text），改完跑 site_collect.py --sources <id> --dry-run 复核")
+
+    # 备份可用性（2026-12-10，评估报告缺点 13）：备份总量是库的 5.6 倍，却从没验证过。
+    try:
+        bk = _backup_status()
+        if bk.get("latest"):
+            if bk.get("bad"):
+                alerts.append(
+                    f"最新备份不可用：{bk['latest']}（{bk['bad']}）——出问题时没有可回滚的版本，"
+                    f"立刻用 sqlite3 \".backup\" 或 VACUUM INTO 重做一份并确认 page_count>0")
+            if bk.get("age_h", 0) > BACKUP_STALE_HOURS:
+                alerts.append(
+                    f"备份偏旧：最新一份是 {bk['age_h'] / 24:.0f} 天前的（阈值 "
+                    f"{BACKUP_STALE_HOURS / 24:.0f} 天，共 {bk.get('count', 0)} 份）")
+            if bk.get("ratio", 0) >= BACKUP_RATIO_WARN:
+                alerts.append(
+                    f"备份体积倒挂：{bk.get('count', 0)} 份合计 {bk['total_gb']:.2f} GB ≈ "
+                    f"库 {bk['db_gb']:.2f} GB 的 {bk['ratio']:.1f} 倍，建议只留最近 7 天 + 每月 1 份")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[health] 备份检查不可用: {type(exc).__name__}: {exc}")
 
     # 采集侧代码错（2026-12-08）：不是风控、也不是零产出，是脚本自己抛异常
     if cerr:

@@ -73,4 +73,32 @@ $we = (Get-Date).Date.AddHours(20).AddMinutes(30).ToString("yyyy-MM-dd HH:mm:ss"
 & $py (Join-Path $root "scripts\negative_relevance.py") --days 3 --apply 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
 & $py (Join-Path $root "pipeline\report.py") 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
 
+# 2026-12-10：前端报告口径烟测。web\_smoke.js（146 条断言）与 web\_smoke_gate.js（38 条，
+# 专验「分析闸」降级三态）写完一直没人调用，等于没有回归保护。挂在 report 之后跑；
+# 晚报已经发出去了，所以烟测失败只记一行 SMOKE_FAIL 供排查，不阻断、不改退出码。
+$nodeExe = $null
+foreach ($cand in @((Join-Path $env:ProgramFiles "nodejs\node.exe"),
+                    (Join-Path $env:LOCALAPPDATA "Programs\nodejs\node.exe"))) {
+    if (Test-Path $cand) { $nodeExe = $cand; break }
+}
+if (-not $nodeExe) {
+    $nc = Get-Command node -ErrorAction SilentlyContinue
+    if ($nc) { $nodeExe = $nc.Source }
+}
+if ($nodeExe) {
+    foreach ($js in @("web\_smoke.js", "web\_smoke_gate.js")) {
+        $sp = Join-Path $root $js
+        if (-not (Test-Path -LiteralPath $sp)) { continue }
+        "=== 烟测 $js start $(Get-Date -Format 'HH:mm:ss') ===" | Out-File -Append -FilePath $logFile -Encoding utf8
+        Push-Location -LiteralPath $root
+        try { & $nodeExe $sp 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8 }
+        finally { Pop-Location }
+        if ($LASTEXITCODE -ne 0) {
+            "SMOKE_FAIL $js rc=$LASTEXITCODE" | Out-File -Append -FilePath $logFile -Encoding utf8
+        }
+    }
+} else {
+    "=== 烟测跳过：未找到 node（装 Node LTS 后自动生效）===" | Out-File -Append -FilePath $logFile -Encoding utf8
+}
+
 "=== 结束 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Out-File -Append -FilePath $logFile -Encoding utf8

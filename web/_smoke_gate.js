@@ -76,7 +76,9 @@ setTimeout(() => {
   A(gTxt.indexOf("285") >= 0 && gTxt.indexOf("120") >= 0, "红条给出属地帖 285 / 已分析 120");
 
   const kpis = sel("#kpis .kpi");
-  A(kpis.length === 6, "KPI 卡仍 6 张（" + kpis.length + "）");
+  // 2026-12-10：原先写死 6 张。之后「分析异常」那张 KPI 被撤掉、改成趋势图竖虚线占位
+  // （见下方 tna-line 断言），_smoke.js 已同步成 5 张，这里漏改，导致烟测长期一条红。
+  A(kpis.length === 5, "KPI 卡仍 5 张（" + kpis.length + "）");
   const negKpi = kpis[3], pctKpi = kpis[4];
   A(negKpi.querySelector(".v").textContent.trim() === "—", "负面事件 KPI 显示「—」而非 0");
   A(negKpi.querySelector(".n").textContent.indexOf("未判") >= 0, "负面事件 KPI 副注为「未判」");
