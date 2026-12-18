@@ -11,6 +11,7 @@ param([string]$Date = "", [switch]$NoPush)
 
 $ErrorActionPreference = "Continue"
 $env:PYTHONUNBUFFERED = "1"
+$env:PYTHONIOENCODING = "utf-8"
 $root = "E:\workspace\ai-sentiment"
 
 # 同 run_weekly_review.ps1：计划任务会话没有可用 TEMP，整棵进程树钉到项目 .tmp
@@ -37,6 +38,7 @@ $awakeOk = Start-KeepAwake
 # 而 20:30 快报那份 events.json 的窗口是 [前一日20:00, 当日20:30]，与终版窗口
 # [当日00:00, 次日00:00) 差 4 小时 → 超出 90 分钟容差 → 终版每次都判定「产物不可用」
 # 退回实时归组：白烧一次 LLM，且两次归组结果不同（同一事件快报/终版名字、成员不一致）。
+$partialCode = 0
 $day = if ($Date) { $Date } else { (Get-Date).Date.AddDays(-1).ToString("yyyy-MM-dd") }
 $ws  = "$day 00:00:00"
 $we  = ([datetime]::ParseExact($day, "yyyy-MM-dd", $null).AddDays(1)).ToString("yyyy-MM-dd 00:00:00")
@@ -44,9 +46,21 @@ $we  = ([datetime]::ParseExact($day, "yyyy-MM-dd", $null).AddDays(1)).ToString("
 & $py (Join-Path $root "pipeline\events.py") --window-start $ws --window-end $we --limit 600 2>&1 |
     Out-File -Append -FilePath $logFile -Encoding utf8
 if ($LASTEXITCODE -ne 0) {
+    $partialCode = $LASTEXITCODE
     "=== 事件归组失败 exit=$LASTEXITCODE（继续渲染，报告会退回实时归组）===" |
         Out-File -Append -FilePath $logFile -Encoding utf8
 }
+
+# 2026-12-14：事件全生命周期 → 专项报告自动打通。台账归组完成后，把达到「重大事件」
+# 门槛的属地事件按成员帖出四轨专项报告，记账保证幂等；失败不影响日报渲染。
+"=== 生命周期→专项报告桥开始 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" |
+    Out-File -Append -FilePath $logFile -Encoding utf8
+& $py (Join-Path $root "pipeline\event_bridge.py") --day $day 2>&1 |
+    Out-File -Append -FilePath $logFile -Encoding utf8
+$bridgeCode = $LASTEXITCODE
+if ($bridgeCode -ne 0) { $partialCode = $bridgeCode }
+"=== 生命周期→专项报告桥结束 exit=$bridgeCode $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" |
+    Out-File -Append -FilePath $logFile -Encoding utf8
 
 # 2026-12-08：终版同时回写 web/data/reports.js（去掉 --no-web）。此前只有 20:30 快报写网页，
 # 结果同一天网页与终版日报是两套数（12-07：网页 1250 帖 / 负面 10 个全单帖，终版 1202 帖 /
@@ -60,6 +74,7 @@ if ($NoPush)  { $pyArgs += "--no-send" }
 
 # wscript 不管子进程成败都返回 0：真实退出码必须写进日志，否则又是「静默失败」
 $code = $LASTEXITCODE
+if ($code -eq 0 -and $partialCode -ne 0) { $code = $partialCode }
 try { [void](Stop-KeepAwake) } catch { }
 if ($code -ne 0) {
     "=== 失败 exit=$code $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Out-File -Append -FilePath $logFile -Encoding utf8

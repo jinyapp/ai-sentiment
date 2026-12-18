@@ -3,9 +3,10 @@
 # 两个计划任务共用本脚本，靠 -Tiers 区分：
 #   ai-sentiment-comment-tiers-18  每日 19:00  -Tiers deep,base,rand
 #       —— 18:00 增量批把新帖采进来后，给长尾帖补保底评论，赶在 20:30 快报前
-#   ai-sentiment-comment-full      每日 03:10  -Tiers full
-#       —— 前 10 热点帖全量抓（含楼中楼）。单帖最多 106 页连续翻页，是风控最敏感的
-#          动作，必须单独跑、不与主采集抢带宽（00:00 全量批 03:00 左右收尾）
+#   ai-sentiment-comment-full      每日 03:10 + 09:30 补跑  -Tiers full
+#       —— 前 10 热点帖全量抓（含楼中楼）。03:10 起等待 crawl_full 真正完成，
+#          最长等到 08:10；未完成则由 09:30 同一任务补跑一次（jobctl 幂等）。
+#          单帖最多 106 页连续翻页，是风控最敏感的动作，必须单独跑。
 #
 # 分层参数全部在 config\risk.yaml 的 comments.tiers；改档位/上限不用动本脚本。
 # 铁的约定: 计划任务调用的 .ps1 一律 UTF-8 带 BOM（PS5.1 无 BOM 按 GBK 解析中文字面量）
@@ -33,6 +34,11 @@ $root = "E:\workspace\ai-sentiment"
 # 18:00 增量批把当天 00:00-18:00 的帖采进来，19:00 正好按当天热度排 top30。
 # full/full2 在 risk.yaml 里是 only_hours [0,6] 的夜间档，晚报要浅采它们，
 # 只能显式 --ignore-hours；30 条也就 1-2 页，不是上百页那种高危动作。
+if ($Tiers -eq "full") {
+    # 全量批可能跑到 08:00；09:30 补跑后留到 13:30（干跑估算约 225 分钟）。
+    if (-not $Deadline) { $Deadline = "13:30" }
+}
+
 if ($Tiers -eq "deep,base,rand") {
     $Tiers = "full,deep"             # full 在 python 侧展开成 full + full2；base 不跑
     if (-not $Caps) { $Caps = "full=30,full2=30,deep=10" }

@@ -348,7 +348,11 @@ def _cdp_state() -> dict:
 
 def _crawl_log_freshness() -> dict:
     out = {}
-    for pf in ("wb", "xhs", "dy"):
+    # 2026-12-14 接入四平台：加进来后「未登录不误报」是天然的——未登录时 crawl() 在
+    # 预检阶段就返回（不启动 MediaCrawler），因此没有 {pf}_crawl.log → 下面是 None →
+    # _platform_zero_yield 里 age is None 会跳过。一旦登录跑过、有了日志，就自动纳入
+    # 「批次跑过但零入库」监控，无需额外开关。
+    for pf in ("wb", "xhs", "dy", "bili", "zhihu", "ks", "tieba"):
         if not platform_switch.is_enabled(pf):
             continue  # 停采平台（config/platforms.yaml）：日志不再更新属预期，不参与断供判定
         p = ROOT / "logs" / f"{pf}_crawl.log"
@@ -769,6 +773,64 @@ def _fresh_posts_state() -> dict:
     return {"newest": newest, "age_h": age_h, "recent_24h": recent}
 
 
+VOL_BASE_DAYS = 14      # 基线取样天数（不含昨日）
+VOL_ALERT_RATIO = 0.5   # 低于基线该比例即告警
+VOL_MIN_ABS = 10        # 昨日最少条数：低于此值不按比例判（小平台噪声）
+VOL_BIG_PLATFORM = 50   # 近 7 日日均高于此值的平台才按比例判
+
+
+def _volume_baseline_state(days: int = VOL_BASE_DAYS) -> dict:
+    """入库量基线对比（2026-12-11）。
+
+    补的缺口：现有 _platform_zero_yield 只能抓「完全没产出」，抓不到「产出只剩三成」。
+    小红书 cookie 失效时采集是静默减产的，日志、批次、任务状态全绿，只有量在掉。
+
+    口径用「昨天」这个完整自然日，不用今天——今天跑没跑完是未知的，拿它比必然误报。
+    基线按平台分别算，且优先取同星期几（周末/节假日天然低，用全均值会每周一误报）。
+    小平台（日均 < VOL_BIG_PLATFORM）不按比例判，避免 30 条跌到 12 条就报警。
+    """
+    conn = get_conn()
+    try:
+        since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+        rows = conn.execute(
+            "SELECT platform, substr(collected_at,1,10) d, count(*) n FROM posts "
+            "WHERE collected_at >= ? GROUP BY 1,2", (since,)).fetchall()
+    finally:
+        conn.close()
+
+    by_plat: dict[str, dict[str, int]] = {}
+    for r in rows:
+        by_plat.setdefault(r["platform"], {})[r["d"]] = r["n"]
+
+    yday = (datetime.now() - timedelta(days=1)).date()
+    ykey = yday.isoformat()
+    wd = yday.weekday()
+    out = {"date": ykey, "platforms": {}, "alerts": []}
+    for plat, daily in sorted(by_plat.items()):
+        cur = daily.get(ykey, 0)
+        # 同星期几的历史样本优先，凑不够 3 个再退回全量中位数
+        same_wd = [n for d, n in daily.items()
+                   if d != ykey and datetime.fromisoformat(d).weekday() == wd]
+        base_pool = same_wd if len(same_wd) >= 3 else [n for d, n in daily.items() if d != ykey]
+        if not base_pool:
+            continue
+        base_pool = sorted(base_pool)
+        base = base_pool[len(base_pool) // 2]          # 中位数，抗大事件拉偏
+        rec = {"yesterday": cur, "baseline": base, "ratio": round(cur / base, 2) if base else None}
+        out["platforms"][plat] = rec
+        if base < VOL_BIG_PLATFORM:
+            continue
+        if cur == 0:
+            continue        # 零产出由 _platform_zero_yield 负责，这里不重复报
+        if cur < base * VOL_ALERT_RATIO and cur >= VOL_MIN_ABS:
+            out["alerts"].append(
+                f"{plat} 入库量异常下滑：昨日 {cur} 条，同星期基线 {base} 条"
+                f"（{rec['ratio'] * 100:.0f}%）。"
+                f"采集还在跑但产出腰斩，多半是 cookie/登录态失效或出口 IP 被限频；"
+                f"查 logs/ 下该平台最近一轮 batch 日志，再核 cookie 有效期。")
+    return out
+
+
 def _analysis_stall_state() -> dict:
     """分析产出连续性：近 N 小时新增 analyses 条数 / 队列积压 / 最近一次分析时间。
 
@@ -1074,10 +1136,16 @@ def _platform_zero_yield(fresh: dict) -> dict:
     """{platform: {"posts": 0, "marker": str|None}}：批次跑过但窗口内零入库的平台。
 
     已停采平台（config/platforms.yaml disabled）跳过——停采就该是 0，不是异常。
+    今日隔天轮空的平台（platforms_alternate）同样跳过——它今天本来就不采，
+    零产出是排班结果；不排除的话轮空那天必报「跑了没产出」的假告警。
     日志未更新（age=None 或 > ZERO_YIELD_RAN_MAX_H）也跳过：那是「批次没跑」，
     属另一类问题，不在这里误报成「跑了没产出」。
     """
     out: dict = {}
+    try:  # 轮空集合一次算出；取不到就退化为空集（宁可多报，不要漏报）
+        _alt_off = platform_switch.alternate_off()
+    except Exception:  # noqa: BLE001
+        _alt_off = set()
     cutoff = (datetime.now() - timedelta(hours=PLATFORM_ZERO_YIELD_HOURS)).strftime(
         "%Y-%m-%d %H:%M:%S")
     try:
@@ -1085,6 +1153,8 @@ def _platform_zero_yield(fresh: dict) -> dict:
         try:
             for pf, age in (fresh or {}).items():
                 if not platform_switch.is_enabled(pf):
+                    continue
+                if pf.lower() in _alt_off:
                     continue
                 if age is None or age > ZERO_YIELD_RAN_MAX_H:
                     continue
@@ -1341,6 +1411,7 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
     cdp = _cdp_state()  # 方案 B：CDP 连真实 Chrome（运维笔记 #48）
     tr = _trendradar_state()  # TrendRadar 停摆（2026-09-15，Docker 自启缺失的盲区）
     fp = _fresh_posts_state()  # 采集零产出（2026-09-15 巡检收口）
+    vol = _volume_baseline_state()  # 入库量腰斩（2026-12-11：零产出之外的另一半盲区）
     asg = _analysis_stall_state()  # 分析断供（2026-10-27：404 三天无人知）
     evs = _events_state()          # 事件归组产物（2026-10-27：分片全失败无人知）
     chh = _channel_hit_state()     # 采集质量：定向命中率（2026-10-27 口径拆分）
@@ -1384,6 +1455,9 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
             f"静默失效（unlink/os.remove 不报错但文件仍在），.tmp 只会涨不会自己清；"
             f"用 PowerShell 清（Remove-Item 正常）："
             f"Remove-Item .tmp\\* -Recurse -Force -ErrorAction SilentlyContinue")
+
+    if vol.get("alerts"):
+        alerts.extend(vol["alerts"])
 
     # 流量超额（2026-12-08 建，2026-12-10 改口径）：只对**手机网卡**计量的流量告警。
     # total（traffic_stages，所有网卡含办公宽带）只报数不告警 —— 它不花钱。
@@ -1479,7 +1553,7 @@ def run(send: bool = False, alerts_override=None) -> tuple[dict, list[str], list
                           f"主人存活探测不确定）：将阻塞下一批次，确认无进程后删除 logs/.crawl.lock")
     # 2026-08-28 P0-3：锁带心跳续期（正常在跑）→ 属预期，仅摘要展示、不落告警、不去重
     if all(v is None or v > CRAWL_STALE_HOURS for v in fresh.values()):
-        alerts.append(f"三平台采集日志均超 {CRAWL_STALE_HOURS:g}h 未更新，疑似采集断供")
+        alerts.append(f"全平台采集日志均超 {CRAWL_STALE_HOURS:g}h 未更新，疑似采集断供")
     # run_log 尾部（近 30 条）：批次失败/邮件发送失败（2026-08-28 待做事项 #4）
     for msg in _runlog_recent_issues(s["recent"]):
         alerts.append(msg)

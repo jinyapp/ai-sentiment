@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>事件治理台 · 太原舆情</title>
+<title>事件治理台 · AI全网太原舆情监测感知系统</title>
 <style>
 :root{
   --bg:#f4f3ef;--panel:#ffffff;--panel-2:#faf9f6;--line:#e3e0d8;--line-strong:#cfcbc0;
@@ -29,14 +29,27 @@ button.primary:hover{filter:brightness(1.1);color:#fff}
 button.danger{color:var(--neg);border-color:#e0c3bf}
 button.danger:hover{background:var(--neg-soft)}
 button:disabled{opacity:.45;cursor:not-allowed}
-main{display:grid;grid-template-columns:1.35fr 1fr;gap:16px;padding:16px 18px 60px;align-items:start}
+/* 三区布局（2026-12-14）：审核区 / 事件列表 / 事件详情 各占一列，详情不再挤在列表下方。 */
+main{display:grid;gap:14px;padding:16px 18px 60px;align-items:start;
+  grid-template-columns:minmax(300px,1.05fr) minmax(260px,.85fr) minmax(380px,1.35fr);
+  grid-template-areas:"review list detail"}
+.review{grid-area:review}
+.ev-list{grid-area:list}
+.ev-detail{grid-area:detail}
 .col{display:flex;flex-direction:column;gap:16px;min-width:0}
 .mrow{display:flex;gap:8px;align-items:center;padding:6px 0;border-bottom:1px dashed var(--line);font-size:12.5px}
 .mrow:last-child{border-bottom:none}
 .mrow .t{font-family:var(--mono);font-size:11px;color:var(--ink-3)}
 .mrow .n{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mrow.off{opacity:.45;text-decoration:line-through}
-@media (max-width:1100px){main{grid-template-columns:1fr}}
+/* 中等屏：审核区独占一行，列表与详情并排；窄屏：三区依次堆叠 */
+@media (max-width:1400px){
+  main{grid-template-columns:minmax(260px,.95fr) minmax(340px,1.25fr);
+       grid-template-areas:"review detail" "list detail"}
+}
+@media (max-width:900px){
+  main{grid-template-columns:1fr;grid-template-areas:"review" "list" "detail"}
+}
 section{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
 section > h2{margin:0;padding:10px 14px;font-size:13px;font-weight:600;border-bottom:1px solid var(--line);
   background:var(--panel-2);display:flex;align-items:center;gap:8px}
@@ -50,6 +63,7 @@ section > h2 .n{color:var(--ink-3);font-weight:400}
 .tag{font-family:var(--mono);font-size:11px;padding:1px 6px;border-radius:4px;background:var(--neu-soft);color:var(--neu)}
 .tag.a{background:var(--accent);color:#fff}
 .tag.llm{background:var(--pos-soft);color:var(--pos)}
+.tag.dom{background:var(--neu-soft);color:var(--ink-2);border:1px solid var(--line)}
 .sides{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:10px 12px}
 .side{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:8px 10px}
 .side .name{font-weight:600;margin-bottom:2px}
@@ -60,11 +74,99 @@ section > h2 .n{color:var(--ink-3);font-weight:400}
 input[type=text]{flex:1;font-family:inherit;font-size:13px;padding:6px 10px;border-radius:6px;
   border:1px solid var(--line-strong);background:var(--panel);color:var(--ink)}
 input[type=text]:focus{outline:2px solid #cfe0f3;outline-offset:-1px}
-.elist{max-height:230px;overflow:auto}
-.eitem{padding:7px 14px;border-bottom:1px solid var(--line);cursor:pointer;font-size:12.5px}
+.sortb{font-family:inherit;font-size:12px;padding:6px 10px;border-radius:6px;cursor:pointer;
+  border:1px solid var(--line-strong);background:var(--panel);color:var(--ink-2);white-space:nowrap}
+.sortb:hover{background:var(--neu-soft)}
+.sortb.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.dombar{display:flex;gap:6px;flex-wrap:wrap;padding:8px 14px;border-bottom:1px solid var(--line)}
+.dombar .dchip{font-family:inherit;font-size:12px;line-height:1;padding:5px 9px;border-radius:999px;
+  border:1px solid var(--line-strong);background:var(--panel);color:var(--ink-2);cursor:pointer}
+.dombar .dchip:hover{background:var(--neu-soft)}
+.dombar .dchip.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.dombar .dchip .c{opacity:.62;margin-left:4px;font-family:var(--mono);font-size:11px}
+
+/* ── 地点热度（回答「近一周太原哪里在玩」）────────────────────────
+   这是按「帖」聚合的，与上面按「事件」列台账是两个口径：
+   台账回答「有哪些事」，这里回答「人多去哪儿」。 */
+.placewrap{max-width:1500px;margin:18px auto 40px;padding:0 16px}
+.placewrap>h2{font-size:14px;margin:0 0 10px;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
+.placewrap>h2 .n{font-size:12px;color:var(--ink-3);font-weight:400;display:flex;gap:6px;align-items:center}
+.placewrap select{font-family:inherit;font-size:12px;padding:2px 6px;border-radius:5px;
+  border:1px solid var(--line-strong);background:var(--panel);color:var(--ink)}
+.phbody{display:grid;grid-template-columns:200px 1fr;gap:14px;align-items:start}
+.phside{display:flex;flex-direction:column;gap:6px}
+.phsub{font-size:11.5px;color:var(--ink-3);border-bottom:1px solid var(--line);padding-bottom:3px}
+.phlist{display:flex;flex-direction:column;gap:2px;margin-bottom:10px}
+.phrow{display:flex;justify-content:space-between;font-size:12.5px;padding:3px 6px;border-radius:5px;
+  cursor:pointer;gap:8px}
+.phrow:hover{background:var(--panel-2)}
+.phrow.on{background:var(--accent);color:#fff}
+.phrow .v{font-family:var(--mono);font-size:11.5px;color:var(--ink-3)}
+.phrow.on .v{color:#dbe6f1}
+.phtable{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
+.phtable table{width:100%;border-collapse:collapse;font-size:12.5px}
+.phtable th{text-align:left;font-weight:500;color:var(--ink-3);font-size:11.5px;padding:7px 10px;
+  border-bottom:1px solid var(--line);background:var(--panel-2);white-space:nowrap}
+.phtable td{padding:6px 10px;border-bottom:1px solid var(--line)}
+.phtable tr:last-child td{border-bottom:0}
+.phtable tr:hover td{background:var(--panel-2)}
+.phtable .nm{font-weight:500}
+.phtable .num{font-family:var(--mono);text-align:right}
+.phtable .bar{height:4px;border-radius:2px;background:var(--pos);min-width:2px;display:inline-block;
+  vertical-align:middle}
+.phtable .k{font-size:11.5px;color:var(--ink-2)}
+.phnote{font-size:11.5px;color:var(--ink-3);margin-top:8px;line-height:1.7}
+.phnote b{color:var(--ink-2);font-weight:500}
+@media(max-width:900px){.phbody{grid-template-columns:1fr}}
+/* 玩法 × 地点交叉表：每类一个小块，回答「想玩这个去哪儿」 */
+.phcross{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px}
+.pcx{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:9px 11px}
+.pcx .hd{font-size:12.5px;font-weight:500;margin-bottom:6px;display:flex;justify-content:space-between}
+.pcx .hd .t{color:var(--ink-3);font-family:var(--mono);font-size:11px;font-weight:400}
+.pcx .r{display:flex;align-items:center;gap:6px;font-size:12px;margin-bottom:3px}
+.pcx .r .pn{width:66px;flex:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pcx .r .bb{height:5px;border-radius:3px;background:var(--accent);min-width:2px}
+.pcx .r .nn{font-family:var(--mono);font-size:11px;color:var(--ink-3)}
+.ev-list,.ev-detail{display:flex;flex-direction:column;min-height:0}
+.ev-list .elist{max-height:none;height:min(640px,calc(100vh - 220px));overflow:auto}
+.ev-detail #detail{max-height:calc(100vh - 96px);overflow:auto;position:relative}
+#detail.loading{min-height:180px}
+#detail.loading::after{content:"正在加载事件详情…";position:absolute;inset:0;display:flex;
+  align-items:center;justify-content:center;background:rgba(255,255,255,.82);color:var(--ink-3);z-index:2}
+textarea{font-family:inherit;font-size:13px;line-height:1.65;padding:6px 10px;border-radius:6px;
+  border:1px solid var(--line-strong);background:var(--panel);color:var(--ink);resize:vertical;min-height:76px}
+textarea:focus{outline:2px solid #cfe0f3;outline-offset:-1px}
+.field-block{border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:0 0 12px;background:var(--panel)}
+.field-block .fb-head{display:flex;align-items:center;gap:8px;margin-bottom:7px;font-size:12px;color:var(--ink-3)}
+.field-block .fb-head strong{color:var(--ink);font-size:13px}
+.field-block .fb-head .spacer{flex:1}
+.field-block textarea{width:100%;display:block;min-height:96px;line-height:1.75;white-space:pre-wrap}
+.field-block .fb-help{margin-top:5px;font-size:11px;color:var(--ink-3)}
+a.orig{color:var(--accent);text-decoration:none;font-size:12px;white-space:nowrap}
+a.orig:hover{text-decoration:underline}
+.ev-detail h2 .n{font-weight:400;color:var(--accent);max-width:60%;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap}
+.eitem{padding:8px 14px;border-bottom:1px solid var(--line);cursor:pointer;font-size:12.5px}
 .eitem:hover{background:var(--panel-2)}
-.eitem.on{background:#eef3f9}
+.eitem.on{background:#eef3f9;box-shadow:inset 3px 0 0 var(--accent)}
+.eitem .nm{font-weight:600}
 .eitem .m{font-family:var(--mono);font-size:11px;color:var(--ink-3)}
+/* 手工画像入口（2026-12-16）：每条事件下带一个生成按钮 */
+.eitem .pfrow{display:flex;align-items:center;gap:8px;margin-top:5px}
+.eitem .pfbtn{font-family:inherit;font-size:11.5px;padding:3px 10px;cursor:pointer;
+  border:1px solid var(--line);background:var(--panel);color:var(--ink-2);border-radius:2px}
+.eitem .pfbtn:hover:not(:disabled){border-color:var(--accent);color:var(--accent)}
+.eitem .pfbtn:disabled{opacity:.55;cursor:default}
+.eitem .pfmsg{font-size:11px;color:var(--ink-3);line-height:1.4}
+.eitem .pfmsg a{color:var(--accent);text-decoration:none}
+.eitem .pfmsg a:hover{text-decoration:underline}
+/* 分层角标：让「点了会归到哪里」在点之前就看得见（口径同 pipeline/event_hot.py） */
+.lvt{display:inline-block;margin-left:6px;padding:0 6px;border-radius:3px;
+     font-size:10.5px;line-height:16px;border:1px solid transparent;vertical-align:1px}
+.lvt.lvhot{color:#b4232a;background:rgba(180,35,42,.08);border-color:rgba(180,35,42,.28)}
+.lvt.lvmust{color:#a35b00;background:rgba(163,91,0,.08);border-color:rgba(163,91,0,.28)}
+.lvt.lvcold{color:var(--ink-3);background:var(--bg-2,rgba(128,128,128,.08));
+            border-color:var(--line,rgba(128,128,128,.25))}
 .kv{display:grid;grid-template-columns:70px 1fr;gap:4px 10px;font-size:12.5px;margin-bottom:10px}
 .kv .k{color:var(--ink-3)}
 .kv .v{color:var(--ink-2);word-break:break-all}
@@ -78,7 +180,7 @@ input[type=text]:focus{outline:2px solid #cfe0f3;outline-offset:-1px}
 .phead{padding:8px 14px;font-size:12px;color:var(--ink-3);border-bottom:1px solid var(--line)}
 .posts{max-height:340px;overflow:auto;border-top:1px solid var(--line)}
 .post{padding:8px 14px;border-bottom:1px solid var(--line);font-size:12.5px}
-.post .h{display:flex;gap:8px;align-items:center;color:var(--ink-3);font-family:var(--mono);font-size:11px}
+.post .h{display:flex;gap:8px;align-items:center;flex-wrap:wrap;color:var(--ink-3);font-family:var(--mono);font-size:11px}
 .post .c{margin-top:3px;color:var(--ink-2)}
 .post .x{margin-left:auto}
 .toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#1b1b1a;color:#fff;
@@ -100,7 +202,7 @@ label.sw{font-size:12px;color:var(--ink-3);display:flex;gap:5px;align-items:cent
 </header>
 
 <main>
-  <div class="col">
+  <div class="col review">
     <section>
       <h2>最近合并 <span class="n">自动合并的都在这里，点「撤销」原样还原</span></h2>
       <div class="body" id="merges"></div>
@@ -111,16 +213,40 @@ label.sw{font-size:12px;color:var(--ink-3);display:flex;gap:5px;align-items:cent
     </section>
   </div>
 
-  <section>
-    <h2>事件</h2>
+  <section class="ev-list">
+    <h2>事件 <span class="n">点一条看详情 →</span></h2>
     <div class="search">
       <input type="text" id="q" placeholder="搜事件名 / 摘要，回车">
       <button id="btnSearch">搜索</button>
+      <button id="btnSort" class="sortb" title="切换排序：最近动作 / 体量">按时间</button>
     </div>
+    <div class="dombar" id="dombar"></div>
     <div class="elist" id="elist"></div>
-    <div id="detail"><div class="body hint">在上面点一条事件看成员帖、别名、人工改判。</div></div>
+  </section>
+
+  <section class="ev-detail">
+    <h2>事件详情 <span class="n" id="detailName"></span></h2>
+    <div id="detail"><div class="body hint">在左侧事件列表点一条，看成员帖、别名、人工改判。</div></div>
   </section>
 </main>
+
+<section class="placewrap">
+  <h2>地点热度 <span class="n">近 <select id="phDays"><option>7</option><option>14</option><option>30</option></select> 天 · 太原哪里在玩、都在玩什么</span></h2>
+  <div class="phbody">
+    <div class="phside">
+      <div class="phsub">按区分</div>
+      <div id="phDist" class="phlist"></div>
+      <div class="phsub">都在玩什么</div>
+      <div id="phKinds" class="phlist"></div>
+    </div>
+    <div class="phmain">
+      <div id="phTable" class="phtable"></div>
+      <div class="phnote" id="phNote"></div>
+      <div class="phsub" style="margin-top:14px">想玩哪一类 → 去哪儿最集中</div>
+      <div id="phCross" class="phcross"></div>
+    </div>
+  </div>
+</section>
 
 <div class="toast" id="toast"></div>
 
@@ -198,16 +324,24 @@ $("#queue").addEventListener("click", async (ev) => {
     if (act === "diff") {
       if (!confirm(`确认 #${btn.dataset.a} 与 #${btn.dataset.b} 不是同一件事？\n以后不再出现在队列里。`)) return;
       await post("/api/diff", {a:+btn.dataset.a, b:+btn.dataset.b});
-      toast("已记录"); btn.closest(".pair").remove(); return;
+      toast("已记录"); btn.closest(".pair").remove(); loadQueue(); return;
     }
     const keeper = act === "keepA" ? +btn.dataset.a : +btn.dataset.b;
     const dup = act === "keepA" ? +btn.dataset.b : +btn.dataset.a;
-    if (!confirm(`把 #${dup} 合并进 #${keep}？\n成员帖会全部搬过去，#${dup} 删除，名字自动登记为别名。`)) return;
+    if (!confirm(`把 #${dup} 合并进 #${keeper}？\n成员帖会全部搬过去，#${dup} 删除，名字自动登记为别名。`)) return;
     const r = await post("/api/merge", {dup, keeper});
-    toast(`已合并：#${r.merged} → #${r.keeper.id}（${r.keeper.posts_total} 帖）`);
+    if (r.already) {
+      toast(`#${r.merged} 早已并进 #${r.keeper.id}，队列已刷新`);
+    } else {
+      toast(`已合并：#${r.merged} → #${r.keeper.id}（${r.keeper.posts_total} 帖）`);
+      openEvent(keeper);
+    }
     btn.closest(".pair").remove();
-    openEvent(keeper);
-  } catch (e) { toast("失败：" + e.message); }
+    loadQueue(); loadMerges();
+  } catch (e) {
+    toast("失败：" + e.message);
+    loadQueue();          // 队列是快照，失败多半是它过期了，顺手刷新一次
+  }
 });
 
 /* ---------------- 最近合并 ---------------- */
@@ -283,31 +417,203 @@ async function checkStatus() {
 }
 
 /* ---------------- 事件列表 / 详情 ---------------- */
+/* 手工画像产线（2026-12-16）：搜到事件后可直接出画像。
+   画像页默认只展示热点；这里点「生成画像」不判断热度——用户要就出，
+   冷点会自动收进画像页折叠区，不占默认展示位。
+   列表里先标出「点了会归到哪里」，免得生成完才发现被折叠。 */
+let PF_STATUS = {};          // eid -> {state,msg,level,has_report}
+
+// 与 pipeline/event_hot.py 同口径（只做前端提示，不参与判定）
+const HOT_MIN_POSTS = 5, HOT_MIN_HEAT = 500, HOT_POSTS_BAR = 30,
+      HOT_HEAT_BAR = 15000, HOT_HEAT_MIN_POSTS = 10;
+function hotLevel(posts, heat, risk) {
+  posts = +posts || 0; heat = +heat || 0;
+  if (posts >= HOT_MIN_POSTS && heat >= HOT_MIN_HEAT) {
+    if (posts >= HOT_POSTS_BAR) return "hot";
+    if (posts >= HOT_HEAT_MIN_POSTS && heat >= HOT_HEAT_BAR) return "hot";
+  }
+  return (risk || "").trim() === "高" ? "must" : "cold";
+}
+const LV_TAG = { hot: ["热点", "lvhot"], must: ["高风险·低热度", "lvmust"],
+                 cold: ["非热点", "lvcold"] };
+
 async function doSearch() {
   const q = $("#q").value.trim();
-  const j = await api("/api/events?limit=60&q=" + encodeURIComponent(q));
-  $("#elist").innerHTML = (j.items || []).map((e) => `
+  // 领域与关键词是「与」关系：选了文旅就是「文旅里搜晋祠」，不是全局搜。
+  // 选了领域默认按体量排（回答「这块最大的几件事是哪些」）；
+  // 不选领域按时间排（治理台日常看「最近有什么要处理」）。
+  const dq = CUR_DOM ? "&domain=" + encodeURIComponent(CUR_DOM) : "";
+  const sort = SORT_MODE || (CUR_DOM ? "posts" : "time");
+  const j = await api("/api/events?limit=60&sort=" + sort
+    + "&q=" + encodeURIComponent(q) + dq);
+  const items = j.items || [];
+  const dLabel = (DOMAIN_LABEL[CUR_DOM] || "");
+    const emptyTip = CUR_DOM
+    ? `「${esc(dLabel)}」领域下没搜到${q ? "「" + esc(q) + "」" : "相关事件"}。`
+    : "没搜到。";
+  syncSortBtn();
+  $("#elist").innerHTML = items.map((e) => {
+    // 状态以「接口返回的」为准，PF_STATUS（轮询得到的新状态）覆盖它。
+    // 只信 PF_STATUS 会导致刚打开页面时所有按钮都写「生成画像」，
+    // 明明已经有报告的事件也显示成没生成过。
+    const st = Object.assign(
+      { state: e.state || "idle", has_report: !!e.has_report, msg: e.msg || "" },
+      PF_STATUS[e.id] || {});
+    const busy = st.state === "running" || st.state === "queued";
+    const lv = st.level || hotLevel(e.posts_total, e.heat_total, e.risk);
+    const [lvName, lvCls] = LV_TAG[lv] || LV_TAG.cold;
+    // 领域角标只显示「非当前筛选」的那些，避免每条都重复同一个人标签。
+    // 用 .tag.dom 而不是裸 .tag：ev_key 的「键」标也是 .tag，混用会让
+    // 两者在选择器层面分不开（烟测 ④ 就是被这个坑绊住的）。
+    // 多领域合并成一个角标（「文旅 · 政务」），一条里挂两三个小标太碎。
+    const dRest = (e.domains || []).filter((d) => d !== CUR_DOM)
+      .map((d) => DOMAIN_LABEL[d] || d);
+    const domTag = dRest.length
+      ? `<span class="tag dom">${esc(dRest.join(" · "))}</span>` : "";
+    return `
     <div class="eitem" data-id="${e.id}">
-      <div>${esc(e.name)}${e.ev_key ? ' <span class="tag">键</span>' : ""}</div>
-      <div class="m">#${e.id} · ${esc(e.first_day)}~${esc(e.last_day)} · ${e.posts_total} 帖 · ${esc(e.ev_type || "未分类")} · ${esc(e.status || "")}</div>
-    </div>`).join("") || '<div class="body hint">没搜到。</div>';
+      <div class="nm">${esc(e.name)}${e.ev_key ? ' <span class="tag">键</span>' : ""}${domTag}</div>
+      <div class="m">#${e.id} · ${esc(e.first_day)}~${esc(e.last_day)} · ${e.posts_total} 帖 ·
+        ${e.heat_total || 0} 热 · ${esc(e.ev_type || "未分类")} · ${esc(e.status || "")}
+        <span class="lvt ${lvCls}">${lvName}</span></div>
+      <div class="pfrow">
+        <button class="pfbtn" data-pf="${e.id}" ${busy ? "disabled" : ""}>
+          ${busy ? (st.state === "queued" ? "排队中…" : "生成中…")
+                 : (st.has_report ? "重新生成" : "生成画像")}</button>
+        <span class="pfmsg" data-pfmsg="${e.id}">${esc(st.msg || "")}</span>
+      </div>
+    </div>`;
+  }).join("") || `<div class="body hint">${emptyTip}</div>`;
 }
 $("#btnSearch").onclick = doSearch;
 $("#q").addEventListener("keydown", (e) => { if (e.key === "Enter") doSearch(); });
-$("#elist").addEventListener("click", (e) => {
+
+/* ---------------- 领域筛选 ----------------
+   领域清单从 /api/domains 取（真源 config/domains.yaml），前端不硬编码。
+   筛选是「与」关系：领域 + 关键词同时生效；点同一块可取消。 */
+let CUR_DOM = "";
+let SORT_MODE = "";            // ""=跟随筛选自动选，posts/time=用户手动指定
+const DOMAIN_LABEL = {};
+async function loadDomains() {
+  const box = $("#dombar");
+  try {
+    const j = await api("/api/domains");
+    (j.items || []).forEach((d) => { DOMAIN_LABEL[d.id] = d.label; });
+    box.innerHTML = (j.items || []).map(
+      (d) => `<button class="dchip" data-dom="${esc(d.id)}">${esc(d.label)}</button>`
+    ).join("") || "";
+  } catch (_) {
+    box.innerHTML = "";           // 词表读不到就不显示筛选，不影响搜索
+  }
+}
+$("#dombar").addEventListener("click", (e) => {
+  const b = e.target.closest(".dchip");
+  if (!b) return;
+  const id = b.dataset.dom || "";
+  CUR_DOM = (CUR_DOM === id) ? "" : id;          // 再点一次取消
+  SORT_MODE = "";                                 // 换筛选就回到自动排序
+  syncSortBtn();
+  document.querySelectorAll("#dombar .dchip")
+    .forEach((x) => x.classList.toggle("on", x.dataset.dom === CUR_DOM));
+  doSearch();
+});
+
+/* 排序切换：默认「按时间」，选了领域自动变「按体量」，也可手动点。
+   查「文旅这块哪些事最大」需要体量序，日常审并需要时间序，两种都要有。 */
+function curSort() { return SORT_MODE || (CUR_DOM ? "posts" : "time"); }
+function syncSortBtn() {
+  const b = $("#btnSort");
+  if (!b) return;
+  b.textContent = curSort() === "posts" ? "按体量" : "按时间";
+  b.classList.toggle("on", curSort() === "posts");
+}
+$("#btnSort").onclick = () => {
+  SORT_MODE = curSort() === "posts" ? "time" : "posts";
+  syncSortBtn();
+  doSearch();
+};
+
+$("#elist").addEventListener("click", async (e) => {
+  const btn = e.target.closest(".pfbtn");
+  if (btn) {
+    e.stopPropagation();
+    const id = +btn.dataset.pf;
+    const msg = document.querySelector(`[data-pfmsg="${id}"]`);
+    btn.disabled = true;
+    btn.textContent = "生成中…";
+    if (msg) msg.textContent = "已提交，正在生成（10~60 秒）…";
+    try {
+      const r = await post("/api/profile", { eid: id });
+      if (!r.ok) { btn.disabled = false; btn.textContent = "生成画像";
+                   if (msg) msg.textContent = r.msg || "失败"; return; }
+      pollProfile(id);
+    } catch (err) {
+      btn.disabled = false; btn.textContent = "生成画像";
+      if (msg) msg.textContent = "请求失败：" + err;
+    }
+    return;
+  }
   const it = e.target.closest(".eitem"); if (!it) return;
   document.querySelectorAll(".eitem").forEach((x) => x.classList.remove("on"));
   it.classList.add("on"); location.hash = "e" + it.dataset.id; openEvent(+it.dataset.id);
 });
 
+async function pollProfile(id) {
+  const msg = document.querySelector(`[data-pfmsg="${id}"]`);
+  const btn = document.querySelector(`.pfbtn[data-pf="${id}"]`);
+  for (let i = 0; i < 120; i++) {          // 最长等 6 分钟
+    await new Promise((r) => setTimeout(r, 3000));
+    let d;
+    try { d = await api("/api/profile/status?eid=" + id); }
+    catch (err) { continue; }
+    PF_STATUS[id] = d;
+    if (d.state === "running" || d.state === "queued") {
+      if (msg) {
+        msg.textContent = (d.state === "queued" ? "排队中" : "生成中")
+          + "…（已 " + (i + 1) * 3 + " 秒）" + (d.note ? "　" + d.note : "");
+      }
+      continue;
+    }
+    if (btn) { btn.disabled = false; btn.textContent = d.has_report ? "重新生成" : "生成画像"; }
+    if (d.state === "failed") {
+      if (msg) msg.textContent = (d.msg || "生成失败") + "（可再点一次重试）";
+      return;
+    }
+    if (msg) {
+      const lv = d.level === "hot" ? "热点" : (d.level === "must" ? "高风险·低热度" : "非热点");
+      msg.innerHTML = `已生成 · 判定 <b>${lv}</b>`
+        + (d.level === "cold" ? " · 已收进画像页「非热点画像」" : " · 已进画像页主区")
+        + ` · <a href="/event-profile/event-explorer.html#${encodeURIComponent("e" + id)}" target="_blank">打开画像 ›</a>`;
+    }
+    return;
+  }
+  if (msg) msg.textContent = "等太久了，去画像页刷新看结果";
+}
+
 const FIELDS = [["name","标题"],["sentiment","情感"],["risk","风险"],["owner","责任主体"],
                 ["place","地点"],["summary","摘要"],["suggestion","建议"]];
 
+let detailSeq = 0;
 async function openEvent(id) {
+  const seq = ++detailSeq;
+  const box = $("#detail");
+  box.classList.add("loading");
+  box.setAttribute("aria-busy", "true");
+  $("#detailName").textContent = "#" + id + " 加载中…";
   try {
     const d = await api("/api/event?id=" + id);
+    if (seq !== detailSeq) return;  // 快速连点时只渲染最后一次选择，避免旧响应覆盖新事件
     renderDetail(d);
-  } catch (e) { toast("读取失败：" + e.message); }
+  } catch (e) {
+    if (seq !== detailSeq) return;
+    box.innerHTML = '<div class="body hint">读取失败：' + esc(e.message) + "，请重试。</div>";
+    toast("读取失败：" + e.message);
+  } finally {
+    if (seq === detailSeq) {
+      box.classList.remove("loading");
+      box.removeAttribute("aria-busy");
+    }
+  }
 }
 function renderDetail(d) {
   const e = d.event;
@@ -322,15 +628,27 @@ function renderDetail(d) {
       <div class="k">事件类型</div><div class="v">${esc(e.ev_type || "未分类")}${e.merge_policy ? ` · 合并策略 ${esc(e.merge_policy)}` : ""}</div>
       <div class="k">身份键</div><div class="v">${e.ev_key ? `<code style="font-size:11.5px">${esc(e.ev_key)}</code>` : '<span style="color:var(--ink-3)">未建键（要素不全或类型不参与建键）</span>'}${e.ev_place ? ` · 属地 ${esc(e.ev_place)}` : ""}</div>
     </div>`;
-  const rows = FIELDS.map(([f, label]) => {
+  const fieldBlock = (f, label, help) => {
+    const o = ov[f];
+    return `<div class="field-block">
+      <div class="fb-head"><strong>${label}</strong>${o ? '<span class="tag">已人工改判</span>' : ""}<span class="spacer"></span>
+        <button data-act="save" data-f="${f}">保存修改</button>
+        ${o ? `<button class="danger" data-act="clear" data-f="${f}">撤销改判</button>` : ""}</div>
+      <textarea data-f="${f}" rows="5" placeholder="可填写完整${label}">${esc(o ? o.value : (e[f] ?? ""))}</textarea>
+      <div class="fb-help">${help}</div>
+    </div>`;
+  };
+  const rows = FIELDS.filter(([f]) => !["summary", "suggestion"].includes(f)).map(([f, label]) => {
     const o = ov[f];
     return `<div class="row">
       <span style="width:56px;color:var(--ink-3);font-size:12px">${label}</span>
       <input type="text" data-f="${f}" value="${esc(o ? o.value : (e[f] ?? ""))}" style="min-width:0">
-      <button data-act="save" data-f="${f}">${o ? "改" : "改判"}</button>
+      <button data-act="save" data-f="${f}">${o ? "保存" : "改判"}</button>
       ${o ? `<button class="danger" data-act="clear" data-f="${f}">撤销</button>` : ""}
     </div>`;
   }).join("");
+  const longFields = fieldBlock("summary", "事件摘要", "完整显示，可拖动右下角调整高度；修改后点「保存修改」。")
+    + fieldBlock("suggestion", "处置建议", "建议按要点换行填写，便于阅读；修改后点「保存修改」。");
   const als = (d.aliases || []).map((a) => `<span class="chip">${esc(a.alias)}<button data-act="rmalias" data-alias="${esc(a.alias)}">×</button></span>`).join("");
   const all = d.posts || [];
   const kwN = all.filter((p) => p.kw_flag).length;
@@ -340,9 +658,10 @@ function renderDetail(d) {
       <div class="h"><span>${esc(p.platform)}</span><span>${esc(String(p.published_at || "").slice(0,16))}</span>
         <span>赞 ${p.liked_count ?? 0}</span><span>评 ${p.comment_count ?? 0}</span>
         ${p.kw_flag ? `<span class="tag warn" title="采集关键词「${esc(p.keyword || "")}」与事件主题无交集，疑似误吸附">词不相关</span>` : ""}
+        ${p.url ? `<a class="orig" href="${esc(p.url)}" target="_blank" rel="noopener">原帖 ↗</a>` : '<span class="hint">无链接</span>'}
         <button class="x" data-act="movepost" data-pid="${esc(p.id)}">移入</button>
         <button class="x" data-act="rmpost" data-pid="${esc(p.id)}">摘出</button></div>
-      <div class="c">${esc((p.content || "").slice(0, 220))}</div>
+      <div class="c">${esc(p.content || "")}</div>
     </div>`).join("");
   $("#detail").innerHTML = `
     <div class="body">
@@ -354,6 +673,7 @@ function renderDetail(d) {
       </div>
       <div style="margin-bottom:8px">${als || '<span class="hint">还没有别名</span>'}</div>
       ${rows}
+      ${longFields}
     </div>
     <div class="posts">
       <div class="phead">成员帖 ${all.length} 条${kwN ? `，其中 <b>${kwN}</b> 条词不相关` : ""}
@@ -362,6 +682,7 @@ function renderDetail(d) {
       </div>
       ${posts || '<div class="body hint">没有成员帖</div>'}</div>`;
   $("#detail").dataset.id = e.id;
+  $("#detailName").textContent = "#" + e.id + " " + (e.name || "");
 }
 $("#detail").addEventListener("change", (ev) => {
   if (ev.target.id !== "kwOnly") return;
@@ -379,7 +700,7 @@ $("#detail").addEventListener("click", async (ev) => {
   try {
     if (act === "save" || act === "clear") {
       const f = btn.dataset.f;
-      const val = act === "clear" ? "" : document.querySelector(`#detail input[data-f="${f}"]`).value;
+      const val = act === "clear" ? "" : document.querySelector(`#detail [data-f="${f}"]`).value;
       await post("/api/override", {id, field:f, value:val});
       toast(act === "clear" ? "已撤销，回到模型判断" : "已改判（重算也会保留）");
       openEvent(id); return;
@@ -410,10 +731,114 @@ $("#detail").addEventListener("click", async (ev) => {
   } catch (e) { toast("失败：" + e.message); }
 });
 
+/* ---------------- 地点热度 ----------------
+   和上面的「事件列表」是两个口径，别混：
+     事件列表 = 有哪些**事**（按事件归组，一条事件一票）
+     地点热度 = 人都去了**哪儿**（按帖抽取地名，一条帖一票）
+   所以同一个地点在两边数字对不上是正常的，不是 bug。 */
+let PH_DISTRICT = "";
+async function loadPlaceHeat() {
+  const days = $("#phDays").value || "7";
+  const box = $("#phTable");
+  box.innerHTML = '<div class="body hint" style="padding:14px">读取中…</div>';
+  let j;
+  try {
+    j = await api(`/api/place-heat?days=${days}`
+      + (PH_DISTRICT ? `&district=${encodeURIComponent(PH_DISTRICT)}` : ""));
+  } catch (e) {
+    box.innerHTML = `<div class="body hint" style="padding:14px">地点热度读取失败：${esc(e.message)}</div>`;
+    return;
+  }
+  const items = j.items || [];
+  renderPhDist(j.by_district || {});
+  renderPhKinds(j.play_kinds || {});
+  renderPhCross(j.cross || {});
+  if (!items.length) {
+    box.innerHTML = `<div class="body hint" style="padding:14px">近 ${esc(days)} 天没有抽出地点的游玩帖。</div>`;
+    $("#phNote").textContent = "";
+    return;
+  }
+  const max = Math.max(...items.map((x) => x.pos_posts || 0), 1);
+  box.innerHTML = `<table>
+    <thead><tr>
+      <th>地点</th><th>区</th><th>类型</th><th class="num">帖</th>
+      <th class="num">正面</th><th>推荐力度</th><th class="num">正比</th>
+      <th class="num">活跃天</th><th>在玩什么</th>
+    </tr></thead><tbody>` + items.map((x) => `
+      <tr>
+        <td class="nm">${esc(x.place)}</td>
+        <td class="k">${esc(x.district)}</td>
+        <td class="k">${esc(x.kind)}</td>
+        <td class="num">${x.posts}</td>
+        <td class="num">${x.pos_posts}</td>
+        <td><span class="bar" style="width:${Math.round(100 * (x.pos_posts || 0) / max)}%"></span></td>
+        <td class="num">${Math.round((x.pos_ratio || 0) * 100)}%</td>
+        <td class="num">${x.active_days}</td>
+        <td class="k">${esc((x.play_kinds || []).slice(0, 3).join(" · "))}</td>
+      </tr>`).join("") + "</tbody></table>";
+  const tot = items.reduce((a, x) => a + (x.pos_posts || 0), 0);
+  $("#phNote").innerHTML =
+    `<b>口径</b>：只数近 ${esc(days)} 天<b>属地帖</b>，并用游玩语义词筛掉高铁/路况/楼盘等非游玩内容；`
+    + `排序按<b>正面帖数</b>而不是总点赞（一条爆款能把地点顶上去，但不是「很多人都在去」）。`
+    + `机场车站等枢纽默认不入榜。本窗口共 ${tot} 条正面游玩帖被归到具体地点。`
+    + `想按类型看点名的，用上面的领域块 + 搜地名。`;
+}
+function renderPhDist(d) {
+  const rows = Object.entries(d);
+  $("#phDist").innerHTML = rows.map(([k, v]) =>
+    `<div class="phrow${PH_DISTRICT === k ? " on" : ""}" data-dist="${esc(k)}">
+       <span>${esc(k)}</span><span class="v">${v}</span></div>`).join("")
+    || '<div class="phrow"><span>无</span></div>';
+}
+function renderPhKinds(k) {  const rows = Object.entries(k);
+  const max = Math.max(...rows.map((r) => r[1]), 1);
+  $("#phKinds").innerHTML = rows.map(([label, n]) =>
+    `<div class="phrow" title="${n} 条帖">
+       <span>${esc(label)}</span>
+       <span class="bar" style="width:${Math.round(60 * n / max)}px;background:var(--neu)"></span>
+       <span class="v">${n}</span></div>`).join("")
+    || '<div class="phrow"><span>无</span></div>';
+}
+/* 玩法 × 地点：想玩哪一类，去哪儿最集中。
+   与左侧「都在玩什么」互补：那边是总量分布，这边是每一类的地点排序。 */
+function renderPhCross(ct) {
+  const box = $("#phCross");
+  const keys = Object.keys(ct || {});
+  if (!keys.length) {
+    box.innerHTML = '<div class="body hint">已按区/类型收窄，交叉表不展示'
+      + '（样本变小后每类只剩个位数，看着像规律其实全是噪声）。'
+      + '取消筛选可看全量交叉表。</div>';
+    return;
+  }
+  // 按总帖量降序，用户关心「哪类玩得最多」
+  keys.sort((a, b) => ct[b].reduce((s, x) => s + x[1], 0)
+                    - ct[a].reduce((s, x) => s + x[1], 0));
+  box.innerHTML = keys.map((k) => {
+    const rows = ct[k] || [];
+    const tot = rows.reduce((s, x) => s + x[1], 0);
+    const max = Math.max(...rows.map((x) => x[1]), 1);
+    return `<div class="pcx">
+      <div class="hd"><span>${esc(k)}</span><span class="t">${tot} 帖</span></div>
+      ${rows.map(([n, c]) => `<div class="r">
+        <span class="pn" title="${esc(n)}">${esc(n)}</span>
+        <span class="bb" style="width:${Math.round(70 * c / max)}px"></span>
+        <span class="nn">${c}</span>
+      </div>`).join("")}
+    </div>`;
+  }).join("");
+}
+$("#phDist").addEventListener("click", (e) => {  const r = e.target.closest(".phrow");
+  if (!r || !r.dataset.dist) return;
+  PH_DISTRICT = (PH_DISTRICT === r.dataset.dist) ? "" : r.dataset.dist;
+  loadPlaceHeat();
+});
+$("#phDays").onchange = loadPlaceHeat;
+
 /* ---------------- 启动 ---------------- */
 loadQueue();
 loadMerges();
-doSearch();
+loadDomains().then(doSearch);   // 先拿到领域名再渲染，角标才不会是 id
+loadPlaceHeat();                // 地点热度独立加载，失败不影响台账
 checkStatus();
 if (location.hash.startsWith("#e")) openEvent(+location.hash.slice(2));
 </script>

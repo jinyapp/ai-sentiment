@@ -50,6 +50,29 @@ class EgressBlocked(RuntimeError):
     """该平台名下所有出口都被封了：本轮跳过，不要退回直连。"""
 
 
+def phone_nic_available() -> bool:
+    """手机网卡当前是否在位（热点/数据线）。网卡不在 → 所有手机 slot 不可用。
+
+    2026-12-18：手机出口是 xhs 的唯一线路。此前手机网卡掉了之后，`_proxy_env`
+    的 `_ensure_local_proxy` 拉不起来会 pop 掉 slot、退回直连办公网——正是「绝不退回
+    直连」要防的打脏办公网 IP 路径。统一的修法是让 pick 阶段就把手机 slot 视为不可用：
+    xhs（仅手机 slot）→ 抛 EgressBlocked 跳过本片；wb/dy 主出口是办公网直连，照常跑。
+
+    失败开放：读不到/判定异常时返回 True，不改变既有行为（宁可照旧走、也不要误杀）。
+    """
+    try:
+        import netbind
+        return netbind.phone_ip() is not None
+    except Exception:
+        return True
+
+
+def _is_phone_slot(s: dict) -> bool:
+    """slot 是否指向本机手机代理（本地回环地址 = netbind 的 7891）。"""
+    url = str(s.get("url") or "")
+    return any(h in url for h in ("127.0.0.1", "localhost", "[::1]"))
+
+
 def _now() -> datetime:
     return datetime.now()
 
@@ -202,8 +225,13 @@ def pick(platform: str, stage: str | None = None) -> dict | None:
         s = cands[0]
         return {"id": s["id"], "url": s["url"]}
     state = _load_state()
+    # 手机网卡不在位（2026-12-18）：本机手机代理 slot 全当不可用，避免退回直连打脏办公网 IP。
+    # 只在确实没有手机网卡时生效，判定失败（phone_nic_available 返回 True）时行为不变。
+    phone_ok = phone_nic_available()
     prev_block_at = None
     for s in cands:
+        if not phone_ok and _is_phone_slot(s):
+            continue
         if is_blocked(s["id"], cfg, state):
             st = state["slots"].get(s["id"]) or {}
             prev_block_at = _parse_ts(st.get("blocked_at") or st.get("blocked_until"))
@@ -219,8 +247,9 @@ def pick(platform: str, stage: str | None = None) -> dict | None:
                     f"{s['id']} 兜底冷却中（主出口封于 {_ts(prev_block_at)}，"
                     f"{delay} 分钟后即 {_ts(ready)} 才启用）")
         return {"id": s["id"], "url": s["url"]}
+    reason = "手机网卡不在位（热点/数据线）" if not phone_ok else "封禁期"
     raise EgressBlocked(
-        f"{platform} 的 {len(cands)} 条出口全部处于封禁期：" +
+        f"{platform} 的 {len(cands)} 条出口全部不可用（{reason}）：" +
         "、".join(s["id"] for s in cands))
 
 

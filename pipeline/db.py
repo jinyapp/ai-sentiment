@@ -38,6 +38,13 @@ CREATE TABLE IF NOT EXISTS posts (
                                         -- （山西新闻网：山西日报=省媒、太原日报=市媒）
   app_layer_at  TEXT,                   -- 应用层（打标+预警）最后处理时刻（2026-12-03）；
                                         -- 增量判据用它替代「无 tag 行」，零命中帖不再每批重算
+  content_hash  TEXT,                   -- 正文指纹（2026-12-11）：剥 #话题# 与标点后取前 200 字
+                                        -- 的 sha1 前 16 位，短于 20 字留 NULL。只用于转载去重
+                                        -- （scripts/content_dedup.py），不参与入库判定。
+  is_archive    INTEGER DEFAULT 0,      -- 超期内容标记（2026-12-11）：发布日早于 ARCHIVE_DAYS
+                                        -- （默认 90 天）的老帖。只打标不删——事件候选池本来就
+                                        -- 按 published_at 取窗口，实测 0 个事件依赖超期帖，
+                                        -- 标记的实际用途是库容统计与将来物理清理的判据。
   raw_json      TEXT
 );
 -- 信源注册表（2026-11-06）：官媒直采与社媒平台的统一元数据，供「央媒看太原」
@@ -224,6 +231,12 @@ CREATE TABLE IF NOT EXISTS events (
   ev_place    TEXT,                       -- 区县枚举（小店区/迎泽区/…），跨类型统一筛选维度
   ev_key_parts TEXT,                      -- 模型给出的身份要素原文 JSON，只做审计不入查询
   merge_policy TEXT,                      -- identity 按 key 归并 / append 只追加不换身份 / none 每期独立
+  digest      INTEGER DEFAULT 0,          -- 1=综述类合集（多起/多地），进统计但不进事件台账（2026-12-11）
+  -- 事发时间（2026-12-11）：与 first_day（我们首次采到）分开。金屋大厦 03-28 起火、
+  -- 11-26 才有帖，两者相差 8 个月，混在一栏会被读成"系统把时间搞错了"。
+  occurred_at        TEXT,                -- 事发时间，可空；日粒度 'YYYY-MM-DD'，分粒度 'YYYY-MM-DD HH:MM'
+  occurred_precision TEXT,                -- minute / day / unknown
+  occurred_src       TEXT,                -- timeline 从已有官方节点抽 / llm 正文抽 / manual 人工认定
   created_at  TEXT NOT NULL,
   updated_at  TEXT NOT NULL
 );
@@ -241,6 +254,17 @@ CREATE TABLE IF NOT EXISTS event_alias (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_event_alias_eid ON event_alias(event_id);
+-- 主体别名与角色（2026-12-11）：模型给出的 owner 是自由文本，同一栋楼实测 42 种写法
+-- （"豪生国际公寓""太原市迎泽区柳巷街道豪生国际公寓""豪生国际公寓物业"…）。但这些
+-- 写法指的不是同一个主体：场所、物业（管理方）、产权方必须分开，因为派单对象不同。
+-- 所以归一成「实体 + 角色」两键，不做纯字符串去后缀——那样会把"XX公寓物业"并进"XX公寓"。
+CREATE TABLE IF NOT EXISTS owner_alias (
+  alias      TEXT PRIMARY KEY,        -- 原始 owner 文本（原样，不做规范化）
+  entity     TEXT NOT NULL,           -- 归并后的实体名
+  role       TEXT,                    -- 场所 / 管理方 / 产权方 / 属地政府 / 行业部门 / 企业 / 其他
+  note       TEXT,
+  created_at TEXT NOT NULL
+);
 -- 人工改判覆盖（2026-12-09）：events.py 每次重跑都会按模型结果改写事件名/情感/风险/
 -- 摘要，人工在治理台改的内容会被冲掉。这里存覆盖值，_recompute 落库后再盖回去。
 CREATE TABLE IF NOT EXISTS event_override (
@@ -274,6 +298,15 @@ CREATE TABLE IF NOT EXISTS event_merge_log (
   reason     TEXT,
   snapshot   TEXT,                    -- JSON：事件行 + 成员帖 + 逐日 + 评论聚合 + 覆盖 + 别名
   undone     INTEGER DEFAULT 0
+);
+-- 帖子属地范围标记（2026-12-11）：正文写的是外地事（贵阳消防培训、吕梁离石告知书、
+-- 公共场所禁烟倡议）却被「太原」搜索词带进来的，按帖打标，统计时剔除。
+-- 只标「明确不是太原的事」，不用于表达「不重要」——那是 relevance 的事。
+CREATE TABLE IF NOT EXISTS post_scope (
+  post_id    TEXT PRIMARY KEY,
+  scope      TEXT NOT NULL,               -- out：与太原无关；near：周边/省级但非本市
+  note       TEXT,
+  created_at TEXT NOT NULL
 );
 -- 事件成员帖（多对多；一条帖子只属于一个事件）
 CREATE TABLE IF NOT EXISTS event_posts (
@@ -435,6 +468,17 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.commit()
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_posts_source ON posts(source_class, published_at)")
+    if "content_hash" not in pcols:
+        # 2026-12-11：转载指纹。存量由 scripts/backfill_content_hash.py 回填；
+        # 新帖在 insert_post 里算。只用于统计热度时去重，不参与入库判定。
+        conn.execute("ALTER TABLE posts ADD COLUMN content_hash TEXT")
+        conn.commit()
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_posts_hash ON posts(content_hash)")
+    if "is_archive" not in pcols:
+        # 2026-12-11：超期内容标记。存量由 scripts/mark_archive.py 回填。
+        conn.execute("ALTER TABLE posts ADD COLUMN is_archive INTEGER DEFAULT 0")
+        conn.execute("UPDATE posts SET is_archive = 0 WHERE is_archive IS NULL")
+        conn.commit()
     for sid, name, cls, tier in (
             ("wb", "微博", "自媒体", "平台"),
             ("dy", "抖音", "自媒体", "平台"),
@@ -497,6 +541,26 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE events ADD COLUMN ev_key_parts TEXT")
         conn.execute("ALTER TABLE events ADD COLUMN merge_policy TEXT")
         conn.commit()
+    # 2026-12-11：综述类事件标记。「太原多起火灾事故」「近期火灾事故及消防隐患」这类
+    # 是若干场事故的合集，不是一场事，跟单场事件并排出现在台账里会让人以为又烧了一场。
+    # 标 1 之后只进统计、不进事件台账，仍可在热点/负面里被引用。
+    if ecols and "digest" not in ecols:
+        conn.execute("ALTER TABLE events ADD COLUMN digest INTEGER DEFAULT 0")
+        conn.commit()
+    # 2026-12-11：事发时间三列（与 first_day 分离）。老库补列即可，回填见
+    # scripts/backfill_occurred.py（LLM/人工认定，允许 unknown）。
+    for _c, _t in (("occurred_at", "TEXT"), ("occurred_precision", "TEXT"),
+                   ("occurred_src", "TEXT")):
+        if ecols and _c not in ecols:
+            conn.execute(f"ALTER TABLE events ADD COLUMN {_c} {_t}")
+            conn.commit()
+    # 2026-12-16：事件级属地（1 太原 / 0 外地 / NULL 未判）。与 posts.is_local 的
+    # 区别：那个是帖级正文判定，这个是事件主体在哪。台账据此剔除外地事件——
+    # 此前台账每天混进 2~7 条「大同猪肉」「河南滑县食堂」这类非太原事件。
+    # 老库不回填：NULL 一律按「未判定」放行，见 scripts/mark_event_scope.py。
+    if ecols and "scope" not in ecols:
+        conn.execute("ALTER TABLE events ADD COLUMN scope INTEGER")
+        conn.commit()
     # 新老库都在这里建索引（SCHEMA 里不能建：老库执行 SCHEMA 时列还不存在）
     if "ev_key" in {r[1] for r in conn.execute("PRAGMA table_info(events)")}:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_events_ev_key ON events(ev_key)")
@@ -524,16 +588,56 @@ def now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
+HASH_MIN_LEN = 20      # 短于此长度的正文不计算指纹：短文本天然撞车（"下雪了""注意安全"）
+ARCHIVE_DAYS = 90      # 发布日早于此天数的帖标记 is_archive=1（只打标，不删、不挡入库）
+
+
+def is_archive(published_at: str | None) -> int:
+    """发布日是否超期（2026-12-11）。算不出来的一律 0，宁可漏标不可误标。"""
+    from datetime import timedelta
+    s = str(published_at or "").strip()
+    if len(s) < 10:
+        return 0
+    try:
+        day = datetime.fromisoformat(s[:10])
+    except ValueError:
+        return 0
+    return 1 if day < datetime.now() - timedelta(days=ARCHIVE_DAYS) else 0
+
+
+def content_fingerprint(content: str | None) -> str | None:
+    """正文指纹，用于识别转载/搬运（2026-12-11）。
+
+    先剥 #话题#（微博大量「#话题# + 转发语」结构，不剥会把一堆不同帖算成同指纹），
+    再只保留汉字、字母、数字，取前 200 字做 sha1。短于 HASH_MIN_LEN 返回 None。
+
+    只解决「同一段话被多个号搬」这一种重复，不处理近似改写（那需要 simhash）。
+    """
+    import hashlib
+    import re
+    text = str(content or "")
+    if not text:
+        return None
+    text = re.sub(r"#[^#]{0,40}#", " ", text)
+    text = "".join(ch for ch in text if ch.isalnum())
+    if len(text) < HASH_MIN_LEN:
+        return None
+    return hashlib.sha1(text[:200].encode("utf-8")).hexdigest()[:16]
+
+
 def insert_post(conn: sqlite3.Connection, p: dict) -> bool:
     cur = conn.execute(
         """INSERT OR IGNORE INTO posts
            (id, platform, keyword, content, nickname, author_hash, url,
-            liked_count, comment_count, share_count, published_at, collected_at, raw_json)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            liked_count, comment_count, share_count, published_at, collected_at, raw_json,
+            content_hash, is_archive)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (p["id"], p["platform"], p.get("keyword"), p.get("content"), p.get("nickname"),
          p.get("author_hash"), p.get("url"), p.get("liked_count", 0),
          p.get("comment_count", 0), p.get("share_count", 0), p.get("published_at"),
-         p.get("collected_at") or now_iso(), p.get("raw_json")),
+         p.get("collected_at") or now_iso(), p.get("raw_json"),
+         p.get("content_hash") or content_fingerprint(p.get("content")),
+         is_archive(p.get("published_at"))),
     )
     return cur.rowcount > 0
 

@@ -30,6 +30,10 @@ defaults:
 jobs:
 
   crawl_full:
+    label: "全量采集"
+    desc: "00:00 起全量拉取昨天八平台帖子与评论，耗时约 5–7 小时，是当日数据的底稿"
+    task: ai-sentiment-full
+    gate: "编排闸门：不在窗口/今日已跑过/平台全冷却则跳过；批内 6.5h 软停、8h 硬顶"
     window: ["00:00", "08:00"]
     deadline: "08:00"
     wait_lock_sec: 600       # 等 10 分钟：多半是 03:10 评论批的残留锁
@@ -39,6 +43,10 @@ jobs:
     runlog: {kind: crawl_full}   # job_runs 无记录时回查 run_log，避免上线首日假告警
 
   crawl_inc_18:
+    label: "18 点增量采集"
+    desc: "18:00 起补采当天新帖与评论，供晚间评论批和 20:30 晚报使用"
+    task: ai-sentiment-inc-18
+    gate: "编排闸门：不在窗口/今日已跑过/平台全冷却则跳过"
     window: ["18:00", "20:15"]
     deadline: "20:15"
     retry: 1
@@ -47,13 +55,22 @@ jobs:
     runlog: {kind: crawl_inc}
 
   crawl_inc_eve:
+    label: "晚间增量补采"
+    desc: "19:00 起仅补抖音/头条 18–20 点新帖（只入库不采评论），避免这段帖拖到次日"
+    gate: "无独立计划任务：由 19:00 分层评论批跑完后内联触发；编排闸门同上"
     # 2026-12-10：18:00-20:00 采集空窗的补采批。
     # inc-18 的搜索窗口在启动时钉死在 [00:00,18:00)，18 点后发的帖它看不见；19:00 只采评论；
     # 下一个发现新帖的批次是次日 00:00 —— 这段帖只能靠 _late_posts() 回补进次日快报（晚一天）。
     # 实测近 7 天 18-20 点发帖 1226 条（占当日 12%），平台分布 dy 38.3% / tt 10.2% / wb 44.0%。
     # 本批由 run_comment_tiers.ps1 在评论批结束后内联调用（约 19:45），也可手工跑；只补 dy+tt、只入库不采评论（实测 12 词/18 秒，44 词约 3-5 分钟），
     # 赶在 20:30 出报前入库。微博那段塞不进 30 分钟窗口（T1 单主题 23 分钟），仍走次日回补。
-    window: ["19:30", "20:12"]
+    #
+    # 2026-12-15：window 起点 19:30 → 19:00。原时段与调用时机错位——本批唯一的
+    # 生产调用方是评论批跑完后的内联触发，而评论批常在 19:00~19:30 之间就结束
+    # （12-12 19:09 / 12-13 19:00 两次调用全撞 out_of_window，近 4 天只成功 1 次）。
+    # 起点对齐评论批自身的 window 起点（19:00），谁来调都不再被时段闸挡掉；
+    # 终点仍是 20:12（留给 20:30 晚报 18 分钟入库 + 定稿）。
+    window: ["19:00", "20:12"]
     deadline: "20:12"
     lock: "logs/.crawl.lock"
     wait_lock_sec: 300
@@ -62,10 +79,22 @@ jobs:
     platforms: [dy, tt]
 
   comment_full:
-    after: [crawl_full]      # 全量批把热帖采进来之后才有意义
-    window: ["03:10", "09:30"]
-    deadline: "09:30"
-    wait_after_sec: 10800    # 等全量批收尾最多 3h（它软停在 06:30）
+    label: "全量评论补齐"
+    desc: "03:10 起对全量批的热点帖分层深采评论，最晚 13:30 收尾"
+    task: ai-sentiment-comment-full
+    gate: "编排闸门：依赖 crawl_full；03:10 起最多等 7h，13:30 截断"
+    after: [crawl_full]      # 全量批（含尾部抖音补读）真正结束后才有意义
+    window: ["03:10", "09:45"]
+    deadline: "13:30"        # 09:30 补跑后留 4 小时；干跑估算约 225 分钟，到点由 wrapper 截断
+    # 2026-12-15：18000（5h）→ 25200（7h），实测差 42 分钟功亏一篑。
+    # 八平台接入后全量批从 3.5h 涨到 6h52m（12-15），而全量批软停是 6.5h、
+    # 硬顶 8h（crawl_common FULL_SOFT_MAX_HOURS/FULL_MAX_HOURS）。5h 的等待上限
+    # 比全量批正常耗时还短，等于「只要全量批慢就用不上评论深采」——12-15 的
+    # 10 个热点帖（预估 225 分钟工作量）当天一条评论都没采到。
+    # 取 7h：覆盖软停线 6.5h + 收尾（dy_stats/clean_tmp）余量。全量批硬顶 8h 是
+    # 从 00:00 起算，最晚 08:00 必结束，所以 03:10+7h 足够兜住任何正常批次；
+    # 真卡死时由 wrapper 的 13:30 墙钟截止截断，不会无限等。
+    wait_after_sec: 25200    # 03:10 起最多等到 10:10；等不到还有 09:30 当日补跑
     wait_lock_sec: 1800
     retry: 1
     required: true
@@ -73,6 +102,10 @@ jobs:
     runlog: {kind: comment_tiers, match: "tier=full"}
 
   comment_tiers_18:
+    label: "18 点分层评论"
+    desc: "19:00 起对当日热点帖分层补采评论，赶在 20:30 晚报前入库"
+    task: ai-sentiment-comment-tiers-18
+    gate: "编排闸门：19:00–20:30；跑完内联触发 crawl_inc_eve；20:25 保险丝"
     # 2026-12-10：去掉 after 依赖，19:00 不再死等 18:00 增量批跑完。
     # 原 wait_after_sec 4200（70 分钟）导致 12-03 拖到 19:56 才起跑，只剩 19 分钟。
     # 改为 19:00 直接抢锁：增量批正常 38 分（18:38 释放）就立刻能拿；最坏 86 分
@@ -86,6 +119,10 @@ jobs:
     runlog: {kind: comment_tiers, not_match: "tier=full"}
 
   site_collect:
+    label: "属地站点采集"
+    desc: "直采 7 家属地媒体/政务网站稿件（计划任务每 2 小时触发，仅 08/12/16/20 点出工）"
+    task: ai-sentiment-site
+    gate: "脚本内闸门：每 2 小时都会触发，但只在 08/12/16/20 点出工，其余轮次秒退"
     window: ["07:00", "23:00"]
     deadline: "23:00"
     retry: 1
@@ -94,6 +131,12 @@ jobs:
     runlog: {kind: site_collect}
 
   wb_city_hot:
+    label: "同城热搜刷新"
+    desc: "刷新微博太原同城榜与抖音同城榜（计划任务每 2 小时一轮），供热榜线索与采集消费"
+    task: ai-sentiment-wb-city-hot
+    gate: "无时段闸门：每 2 小时全天刷新"
+    # 该脚本不走 jobctl/run_log，jobctl 看不到今日运行 → 用产物文件时间佐证（避免卡片显示「未运行」）
+    evidence_file: data/hot/weibo_taiyuan_hot.json
     window: ["07:00", "23:00"]
     deadline: "23:00"
     retry: 1

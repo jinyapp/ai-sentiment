@@ -1,5 +1,8 @@
 @echo off
 chcp 65001 >nul
-title 太原舆情 · 启动
+title Taiyuan Sentiment Console - Start
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\start_ai_sentiment.ps1"
-if errorlevel 1 pause
+echo.
+echo Startup check finished. Open the URL printed above in your browser.
+echo You can close this window; the background console keeps running.
+pause

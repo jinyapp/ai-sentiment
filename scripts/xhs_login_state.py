@@ -24,7 +24,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.stdout.reconfigure(errors="replace")
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 JS_LOGGED = ("() => String(((window.__INITIAL_STATE__||{}).user||{}).loggedIn"
              " && (window.__INITIAL_STATE__.user.loggedIn.value))")

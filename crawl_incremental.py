@@ -55,6 +55,7 @@ import gbk_guard  # noqa: F401  (计划任务 GBK 控制台守卫)
 import risk_control as rc_ctl  # noqa: E402  (B.1 节流/熔断/解耦开关，config/risk.yaml)
 import platform_switch  # noqa: E402  (config/platforms.yaml 平台停采开关，2026-10-22)
 import traffic_meter  # noqa: E402  (分段流量计量，logs/traffic_stages.jsonl，2026-10-22)
+from event_watch import as_themes, hits as ev_hits  # noqa: E402  (config/event_watch.yaml 事件追踪词)
 from collect_social import crawl, ingest_platform  # noqa: E402
 from comment_backfill import run as run_comment_backfill  # noqa: E402  (B.1 评论补齐批)
 from crawl_common import (_ci, acquire_lock, all_post_ids, heat_of,  # noqa: E402
@@ -80,6 +81,8 @@ def main() -> int:
     ap.add_argument("--end", default=None, help="手工窗口终点 'YYYY-MM-DD HH:MM:SS'（补爬用）")
     ap.add_argument("--max-comments", type=int, default=None,
                     help="单帖评论上限，默认 themes.yaml settings.max_comments_per_post")
+    ap.add_argument("--no-event-watch", action="store_true",
+                    help="本批不叠加事件追踪词（config/event_watch.yaml）")
     args = ap.parse_args()
 
     now = datetime.now()
@@ -159,8 +162,20 @@ def _run(args, start: datetime, end: datetime) -> int:
     themes = cfg.get("themes", []) or []
     theme_ids = [t.strip() for t in args.themes.split(",") if t.strip()] \
         if args.themes else None
+    # 事件级追踪词（config/event_watch.yaml）：临时主题，插在常规主题之前。
+    # 目的是让「某场火」的专名当天就进订阅，而不是等它成了话题才回头捞——
+    # 事后回捞受平台历史接口限制，捞不回来。未过期时才生效，到期自动消失。
+    # 事件主题不受 --themes 白名单约束：18:00 批固定带 --themes T1,T2,T4,T5，
+    # 若跟着白名单走，事件追踪在最主力的一批里永远进不来（2026-12-11 实测确认）。
+    # 要临时跳过事件追踪，用 --no-event-watch。
+    ev_themes = [] if args.no_event_watch else as_themes()
+    if ev_themes:
+        themes = ev_themes + themes
+        print("[inc] 事件追踪 %s（config/event_watch.yaml）"
+              % "、".join(t["name"] for t in ev_themes))
     themes = [t for t in themes
-              if not theme_ids
+              if t.get("event_watch")
+              or not theme_ids
               or (t.get("id") or t.get("theme_id")) in theme_ids
               or (t.get("name") or "").strip() in theme_ids]
     if not themes:
@@ -170,12 +185,19 @@ def _run(args, start: datetime, end: datetime) -> int:
         if args.platforms else None
     # 停采开关（2026-10-22，config/platforms.yaml）：themes.yaml 的 platforms 是词表生成物，
     # 停采走独立开关，避免改生成物、也便于一键恢复。
-    pf_off = platform_switch.disabled()
+    # 2026-12-15：改为「停采 ∪ 今日轮空」——platforms_alternate 的隔天轮换要让增量批
+    # 也生效，否则 18:00 批仍会去跑今天轮空的 bili/tieba（全量批省下的时间又被吃掉）。
+    # 注意 is_enabled() 不含轮空（那是排班、不是开关），这里必须显式取并集。
+    pf_off = platform_switch.disabled() | platform_switch.alternate_off()
     if pf_off:
-        print(f"[inc] 停采平台 {sorted(pf_off)}（config/platforms.yaml disabled）")
+        print(f"[inc] 跳过平台 {sorted(pf_off)}（停采∪隔天轮空，config/platforms.yaml）")
 
     kw_union: list[str] = []  # 非 proxy 主题关键词并集（keep_filter 用，必须是裸词）
+    ev_kw_union: list[str] = []  # 事件追踪词：命中即保留，不看属地与热度
     for t in themes:
+        if t.get("event_watch"):
+            ev_kw_union.extend(t.get("match_terms") or t.get("keywords") or [])
+            continue
         if not (bool(t.get("proxy")) or not t.get("keywords")):
             # 归一去前缀：即使词表被手改成「太原火灾」，剪枝仍按「火灾」判定
             kw_union.extend(_strip_qualifier(t.get("keywords") or [], qualifier))
@@ -201,7 +223,8 @@ def _run(args, start: datetime, end: datetime) -> int:
         kws = t.get("keywords") or []
         proxy = bool(t.get("proxy")) or not kws
         # 主题词搜索用「属地+事件词」组合；属地词主题（proxy）本身已是属地词，不加前缀
-        words = shudi if proxy else _qualify(kws, qualifier)
+        # 事件追踪词（no_qualify）已是可搜的完整串，再套「太原」前缀会搜不到
+        words = shudi if proxy else (kws if t.get("no_qualify") else _qualify(kws, qualifier))
         pfs = [p for p in (t.get("platforms") or [])
                if p not in pf_off and (not pf_whitelist or p in pf_whitelist)]
         if not pfs:
@@ -242,13 +265,20 @@ def _run(args, start: datetime, end: datetime) -> int:
     # 仅命中需伴随档词（解放路/滨河路/双塔…）且无城市名同帖共现的新增帖在此出窗。
     new_ids = new_post_ids(conn, snap)
     union_ci = _ci(kw_union)
+    ev_terms = list(ev_kw_union)
 
-    def keep_filter(row, _u=union_ci, _h=heat_min) -> bool:
+    def keep_filter(row, _u=union_ci, _h=heat_min, _e=ev_terms) -> bool:
         # 只看正文：keyword 是搜索词，不作为属地/主题证据（否则全国性热帖被误判属地）
-        if not is_shudi_text(post_content(row)):
+        body = post_content(row)
+        # 事件追踪词命中即保留：这些词本身就是本地某场具体事件的专名，
+        # 正文常只写「豪生公寓起火」不带「太原」，走属地判定会被误剪。
+        # 组合词要求同帖全中（「迎泽」+「公寓火灾」），单个成分不作为证据。
+        if _e and ev_hits(body, _e):
+            return True
+        if not is_shudi_text(body):
             return False
         if _u:
-            return hits_any(post_content(row), _u) or heat_of(row) >= _h
+            return hits_any(body, _u) or heat_of(row) >= _h
         return heat_of(row) >= _h  # 主题词并集为空（仅 proxy 主题）→ 仅热度门槛
 
     prune = prune_posts(conn, new_ids, start, end, keep_filter)

@@ -51,9 +51,13 @@ import risk_control as rc_ctl  # noqa: E402
 from db import get_conn, log_run, now_iso  # noqa: E402
 from collect_social import (DETAIL_PROFILE, DETAIL_PROFILE_BY_PLATFORM,  # noqa: E402
                            crawl_by_ids, ingest_platform)
+from crawl_common import detail_id_form  # noqa: E402
 
 # detail 通道的评论页码大小（估算请求量用；实际由平台接口决定）
-PAGE_SIZE = {"dy": 20, "wb": 20, "xhs": 10, "tt": 20}
+# B站/知乎/快手/贴吧 未做实测校准，按各自接口默认 20 条/页计，只影响「预计耗时」
+# 这个展示口径，不影响真实采集上限（上限是 max_comments）。
+PAGE_SIZE = {"dy": 20, "wb": 20, "xhs": 10, "tt": 20,
+             "bili": 20, "zhihu": 20, "ks": 20, "tieba": 20}
 DEFAULT_PAGE_SIZE = 20
 # 每帖的固定开销（打开详情页、签名、首屏），秒
 PER_POST_OVERHEAD_S = 3.0
@@ -86,13 +90,30 @@ def _rank_cfg(name: str) -> tuple[int, int]:
     return int(rk[0]) - 1, int(rk[1]) - 1      # 转成 0 起下标，右开
 
 
+def ceiling_cap() -> int:
+    """单帖评论硬天花板（comments.tiers.ceiling，2026-12-14）；0/未设 = 不限。"""
+    c = int(tiers_cfg().get("ceiling", 0) or 0)
+    return c if c > 0 else 0
+
+
 def _cap_of(tier: str) -> int:
-    """档位单帖上限；0 表示全量（这里折算成 max_pages×page_size 的硬顶）。"""
+    """档位单帖上限；0 表示全量（这里折算成 max_pages×page_size 的硬顶）。
+
+    最终值一律过一遍 ceiling（见 clamp_cap）——ceiling 是全局天花板，
+    档位 cap / 运行时 caps 覆盖都不得越过它。
+    """
     cap = int((tiers_cfg().get(tier) or {}).get("cap", 0) or 0)
     if cap > 0:
         return cap
-    pages = int((tiers_cfg().get("paging") or {}).get("max_pages", 120))
+    pages = int((_cfg().get("paging") or {}).get("max_pages", 120))
     return pages * 40          # 40 是各平台单页上限取大，防 hash 上限被低估
+
+
+def clamp_cap(v: int) -> int:
+    """把任意上限夹到单帖硬天花板内（ceiling=0 时不限）。"""
+    ceil_ = ceiling_cap()
+    v = int(v)
+    return min(v, ceil_) if ceil_ else v
 
 
 def select_tiers(conn, day: str, platforms: list[str] | None = None,
@@ -110,8 +131,8 @@ def select_tiers(conn, day: str, platforms: list[str] | None = None,
 
     def cap_for(t: str) -> int:
         if caps and t in caps:
-            return int(caps[t])
-        return _cap_of(t)
+            return clamp_cap(int(caps[t]))
+        return clamp_cap(_cap_of(t))
     w = cfg.get("score_weights") or {}
     min_cc = int(_cfg().get("backfill_min_comment_count", 1))
     rows = conn.execute(
@@ -190,7 +211,7 @@ def select_tiers(conn, day: str, platforms: list[str] | None = None,
         rnd = cfg.get("random") or {}
         n = int(rnd.get("size", 20) or 0) if rnd.get("enabled", True) else 0
         pick = random.Random(day).sample(dropped, min(n, len(dropped))) if n else []
-        cap_rand = int(rnd.get("cap", 10) or 10)
+        cap_rand = clamp_cap(int(rnd.get("cap", 10) or 10))
         out["rand"] = [{**r, "_cap": cap_rand} for r in pick]
 
     for t in out:
@@ -290,7 +311,7 @@ def estimate(sel: dict) -> dict:
     片间停顿与单帖间隔按平台档案计入（见 _detail_minutes），干跑的数才对得上
     真实日志；对不上的话「预算够不够」永远判断错。
     """
-    paging = tiers_cfg().get("paging") or {}
+    paging = _cfg().get("paging") or {}
     sec_page = float(paging.get("sec_per_page", 18) or 18)
     out = {}
     for tier in TIER_ORDER:
@@ -488,8 +509,18 @@ def run(conn, day: str, tiers: list[str] | None = None,
         # 全量档按平台拆开跑（crawl_by_ids 一次只服务一个平台）
         for pf in sorted({r["platform"] for r in rows}):
             sub_rows = [r for r in rows if r["platform"] == pf]
-            ids = [r["url"] if pf == "xhs" and r.get("url") else r["id"].split(":", 1)[-1]
-                   for r in sub_rows]
+            # 入参形态统一由 detail_id_form 分叉（2026-12-14 接 B站/知乎/快手后，
+            # 只认 URL 的平台从 xhs 扩到 xhs/bili/ks/zhihu；贴吧反过来只认裸 note_id）。
+            pairs = [(r, detail_id_form(pf, r["id"], r.get("url"))) for r in sub_rows]
+            kept_rows = [r for r, form in pairs if form]
+            n_nourl = len(pairs) - len(kept_rows)
+            if n_nourl:
+                print(f"[tiers] {tier} · {pf} 有 {n_nourl} 帖缺 URL（该平台 detail 只认 URL），跳过")
+                write_log(conn, day, [r for r, form in pairs if not form], tier, "no_url")
+            sub_rows = kept_rows
+            ids = [form for _, form in pairs if form]
+            if not ids:
+                continue
             dl = night_dl[tier] if night_group else evening_dl
             left = (dl - datetime.now()).total_seconds() / 60.0
             if left < 2:        # 剩不到 2 分钟起不了一个片，直接记预算耗尽

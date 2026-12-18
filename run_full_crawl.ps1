@@ -71,10 +71,6 @@ try {
     "=== 全量爬取结束 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Out-File -Append -FilePath $logFile -Encoding utf8
 }
 
-# 收尾对账：风控类失败标 failed_risk（不再重试），供 health 与日报「采集完整度」用
-& $py $ctl --job $jobName --finish --rc $code --log $logFile 2>&1 |
-    Out-File -Append -FilePath $logFile -Encoding utf8
-
 # 2026-12-10：抖音计数补读「gap 通道」。全量批内部那一步只刷热帖（--ids 来自热度榜），
 # 入库时数字小的帖永远轮不到。这里再按「近 24 小时未读过的属地帖」补一轮，上限 40 条。
 # 实测 6.5 秒/帖、每天约 10 条 ≈ 1 分钟，趁凌晨 Chrome 闲置（CDP 单实例，不能和采集并发）。
@@ -85,6 +81,30 @@ if (Test-Path $mcPy) {
         Out-File -Append -FilePath $logFile -Encoding utf8
 } else {
     "[dy-stats] 跳过：没找到 MediaCrawler venv" | Out-File -Append -FilePath $logFile -Encoding utf8
+}
+
+# 收尾对账必须放在抖音补读之后：comment_full 依赖 done 后立即开跑，
+# 若提前到这里，评论采集会与尾部 dy_stats_refresh 抢同一个 CDP Chrome。
+& $py $ctl --job $jobName --finish --rc $code --log $logFile 2>&1 |
+    Out-File -Append -FilePath $logFile -Encoding utf8
+
+# 2026-12-15：全量批一结束就触发夜间评论档，不再只靠 03:10 的固定触发。
+# run_comment_tiers 内的 jobctl 会做幂等：若 03:10 等待方已抢先开跑，这里自动跳过。
+#
+# 2026-12-15 二次修正：原来用 Start-Process 拉 powershell.exe，父进程（本脚本）
+# 收尾退出时子进程会被一起带走，等于没触发（12-15 就是这样：全量 06:52 结束，
+# 评论批没有任何日志）。改用 wscript + run_hidden.vbs —— 与全部计划任务同一套
+# 启动方式，子进程完全脱离父进程，已由长时间批次实证。
+if ($code -eq 0) {
+    "[comment-full] 全量批完成，触发评论深采 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" |
+        Out-File -Append -FilePath $logFile -Encoding utf8
+    $vbs = Join-Path $root "scripts\run_hidden.vbs"
+    if (Test-Path -LiteralPath $vbs) {
+        & "$env:SystemRoot\System32\wscript.exe" $vbs (Join-Path $root "run_comment_tiers.ps1") "-Tiers" "full"
+        "[comment-full] 已交给 wscript 拉起" | Out-File -Append -FilePath $logFile -Encoding utf8
+    } else {
+        "[comment-full] 跳过：找不到 $vbs" | Out-File -Append -FilePath $logFile -Encoding utf8
+    }
 }
 
 # 临时目录每天清一次（2026-12-08）：各脚本把 TEMP 钉在 .tmp，进程被强杀后留下垃圾，

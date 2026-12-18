@@ -45,7 +45,9 @@ def rebuild(conn: sqlite3.Connection, day: str, days_back: int = 1) -> dict:
                   p.share_count, ep.event_id
              FROM posts p
              JOIN event_posts ep ON ep.post_id = p.id
+             JOIN events e ON e.id = ep.event_id
             WHERE p.published_at >= ? AND p.published_at < ?
+              AND COALESCE(e.scope,-1) <> 0
             ORDER BY p.published_at""", (ws, we)).fetchall()
 
     members: dict[int, list] = {}

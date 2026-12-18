@@ -15,6 +15,7 @@ DataFetchError（11-10~11-16 每天固定两批、第一片即崩，一直被误
 用法: vendor\\MediaCrawler\\.venv\\Scripts\\python.exe scripts\\xhs_cookie_from_cdp.py
 """
 import hashlib
+import os
 import re
 import shutil
 import sys
@@ -22,7 +23,17 @@ from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.stdout.reconfigure(errors="replace")
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+# playwright 连接时要在 TEMP 下 mkdtemp；系统 Temp 常 EPERM（项目已知坑）。
+# 以前靠调用方（xhs_login._env）代为设置，直接运行本脚本就会
+# `EPERM: mkdtemp 'C:\...\Temp\playwright-artifacts-XXXXXX'`，故在此自己钉一次（2026-12-14）。
+_TMP = ROOT / ".tmp"
+try:
+    _TMP.mkdir(parents=True, exist_ok=True)
+    os.environ["TEMP"] = os.environ["TMP"] = os.environ["TMPDIR"] = str(_TMP)
+except OSError:
+    pass
 
 try:
     from playwright.sync_api import sync_playwright

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>采集运行 · 太原舆情控制台</title>
+<title>采集运行 · AI全网太原舆情监测感知系统</title>
 <link rel="stylesheet" href="/console.css">
 </head>
 <body data-page="crawl">
@@ -15,6 +15,13 @@
     <label>日期 <input type="date" id="day" style="font:inherit;padding:3px 6px;border:1px solid var(--line-strong);border-radius:6px;background:var(--panel)"></label>
     <button id="reload" style="font:inherit;font-size:12.5px;padding:5px 11px;border-radius:6px;border:1px solid var(--line-strong);background:var(--panel);cursor:pointer">刷新</button>
     <span class="note" id="asof" style="margin:0"></span>
+  </div>
+
+  <div class="card" id="orch-card">
+    <h2 style="cursor:pointer;user-select:none" id="orch-toggle" title="点击展开/收起">
+      <span id="orch-arrow">▸</span> 任务编排状态 <span class="n">config/jobs.yaml · 今日 jobctl 对账</span>
+    </h2>
+    <div id="orch-body" style="display:none"></div>
   </div>
 
   <div class="kpis">
@@ -46,7 +53,7 @@
   </div>
 
   <div class="card">
-    <h2>评论抓取 <span class="n">comment_crawl_log：期望 vs 实得，止损原因</span></h2>
+    <h2>评论抓取 <span class="n">分层评论台账与全渠道入库口径分列展示</span></h2>
     <div id="comments"></div>
     <div id="reasons" style="margin-top:10px"></div>
   </div>
@@ -54,19 +61,144 @@
 <script src="/console.js"></script>
 <script>
 function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]})}
-function tbl(head, rows, empty){
+function tbl(head, rows, empty, numCols){
   if(!rows.length) return '<div class="empty">'+esc(empty||"暂无数据")+'</div>';
-  return '<table><thead><tr>'+head.map(function(h){return '<th>'+h+'</th>'}).join('')+
-    '</tr></thead><tbody>'+rows.join('')+'</tbody></table>';
+  numCols = numCols || [];
+  return '<table><thead><tr>'+head.map(function(h,i){
+    return '<th'+(numCols.indexOf(i)>=0?' class="num"':'')+'>'+h+'</th>'
+  }).join('')+'</tr></thead><tbody>'+rows.join('')+'</tbody></table>';
 }
 var dayEl=document.getElementById('day');
 function today(){var d=new Date();return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')}
 dayEl.value=today();
 
+var JOB_NAMES={crawl_full:"全量采集",comment_full:"全量评论补齐",crawl_inc_18:"18点增量采集",comment_tiers_18:"18点分层评论",crawl_inc_eve:"晚间增量补采",site_collect:"属地站点采集",wb_city_hot:"同城热搜刷新"};
+var STATUS_NAMES={done:"已完成",failed:"失败",skipped:"已跳过",running:"运行中",pending:"等待中"};
+var REASON_NAMES={done:"正常跑完",budget:"时间／条数预算用尽",breaker:"触发风控熔断",skipped_cooldown:"平台冷却中，跳过",capped:"达到采集上限",no_url:"缺少原帖链接",skipped:"前置条件未满足，跳过"};
+function jobName(j){return (JOB_NAMES[j.job]||"其他任务")+"（"+j.job+"）"}
+function statusName(s){return STATUS_NAMES[s]||s||"未知"}
+function reasonName(r,j){
+  if(!r) return j.status==="done"?"正常结束":"无附加说明";
+  if(r.indexOf("dep_pending:")===0) return "前置任务尚未完成（"+r.slice(12)+"），本次跳过";
+  return (REASON_NAMES[r]||"其他原因")+"（"+r+"）";
+}
+function tsRange(a,b){
+  function hh(t){t=String(t||'');return t.length>=16?t.slice(11,16):''}
+  var x=hh(a),y=hh(b);
+  if(!x&&!y) return '—';
+  if(!y||x===y) return x||y;
+  return x+'~'+y;
+}
+function rcName(rc){
+  if(rc===null||rc===undefined||rc==="") return "未执行";
+  if(rc===0) return "成功";
+  var signals={128:"退出信号 128",129:"挂断信号 129",130:"中断信号 130",131:"退出信号 131",132:"非法指令信号 132",134:"异常终止信号 134",137:"强制终止信号 137",143:"终止信号 143"};
+  return signals[rc]||("退出码 "+rc);
+}
+
+function orchStatusCls(s){
+  if(s==="done") return "pos";
+  if(s==="failed"||s==="failed_risk") return "bad";
+  if(s==="未运行") return "";
+  return "warn";
+}
+var _orchTimer=null;
+function _orchSchedule(){
+  if(_orchTimer) clearTimeout(_orchTimer);
+  _orchTimer=setTimeout(function(){
+    var b=document.getElementById('orch-body');
+    if(b&&b.style.display!=='none') loadOrch();
+  },30000);
+}
+function loadOrch(){
+  fetch('/api/jobs').then(function(r){return r.json()}).then(function(d){
+    var jobs=d.jobs||[], cool=d.cooldowns||[], br=d.breakers||[];
+    var reqDone=jobs.filter(function(j){return j.required&&j.status==="done"}).length;
+    var reqTotal=jobs.filter(function(j){return j.required}).length;
+    var overdue=jobs.filter(function(j){return j.status==="未运行"&&!j.in_window&&j.deadline});
+    var html='<div class="note" style="margin:0 0 8px">'+esc(d.note||'')+
+      (d.refreshed_at?' <span class="n">· 状态读取于 '+esc(d.refreshed_at)+'</span>':'')+'</div>'+
+      (d.status_note?'<div class="note" style="margin:0 0 8px">'+esc(d.status_note)+'</div>':'');
+    html+='<div class="note" style="margin:0 0 8px">必需任务今日完成 <b>'+reqDone+'/'+reqTotal+'</b>'+
+      (overdue.length?'　·　<span style="color:var(--bad)">已过点仍未运行：'+esc(overdue.map(function(j){return j.name+(j.deadline?'('+j.deadline+')':'')}).join('、'))+'</span>':'')+'</div>';
+    html+=tbl(['任务','触发 / 闸门','窗口','deadline','级别','今日状态','rc','说明'],
+      jobs.map(function(j){
+        var dep=j.after&&j.after.length?' <span class="n">依赖 '+esc(j.after.join(','))+'</span>':'';
+        var reason=j.reason?' <span class="n">'+esc(j.reason)+'</span>':'';
+        var win=(j.window||[]).join('–');
+        var nm='<b>'+esc(j.label||j.name)+'</b> <span class="n">'+esc(j.name)+'</span>'+
+          (j.desc?'<div class="n" style="margin-top:2px;line-height:1.45">'+esc(j.desc)+'</div>':'')+dep;
+        var trig=(j.trigger?'<div>'+esc(j.trigger)+'</div>':'')+
+          (j.task?'<div class="n">计划任务 '+esc(j.task)+'</div>':'')+
+          (j.gate?'<div class="n" style="margin-top:2px;line-height:1.45">'+esc(j.gate)+'</div>':'');
+        var lvl=j.required
+          ? '<span class="tag warn" title="必需：当天未完成会告警对账">必需</span>'
+          : '<span title="可选＝非必需：当天未完成不告警、不影响其他任务；不是「每隔几小时跑」" style="cursor:help">可选</span>';
+        return '<tr><td>'+nm+'</td><td>'+trig+
+          '</td><td class="num">'+esc(win)+
+          '</td><td class="num">'+esc(j.deadline||'—')+'</td><td>'+lvl+
+          '</td><td><span class="tag '+orchStatusCls(j.status)+'">'+esc(j.status)+'</span>'+
+          (j.attempt?' <span class="n">#'+j.attempt+'</span>':'')+
+          (j.evidence?'<div class="n" style="margin-top:2px">'+esc(j.evidence)+'</div>':'')+
+          '</td><td class="num">'+esc(rcName(j.rc))+
+          '</td><td>'+reason+'</td></tr>';
+
+      }),'没有任务定义');
+    if(cool.length||br.length){
+      var pm={},order=[];
+      function addRisk(pf,st,cls,until,mk,adv){
+        if(!pm[pf]){pm[pf]={pf:pf,sts:[],until:until||'—',mk:[],adv:[]};order.push(pf);}
+        if(!pm[pf].sts.some(function(x){return x.t===st})) pm[pf].sts.push({t:st,cls:cls});
+        if(until&&until!=='—') pm[pf].until=until;
+        if(mk&&pm[pf].mk.indexOf(mk)<0) pm[pf].mk.push(mk);
+        if(adv&&pm[pf].adv.indexOf(adv)<0) pm[pf].adv.push(adv);
+      }
+      cool.forEach(function(c){addRisk(c.platform,'冷却中','bad',c.until,c.marker,c.advice)});
+      br.forEach(function(b){
+        if(b.blocking){
+          addRisk(b.platform,'上轮熔断','bad','',b.marker,b.advice);
+        }else{
+          addRisk(b.platform,'已过冷却·上轮熔断','warn',
+            (b.expired_at?'已过期 '+b.expired_at:'—'),b.marker,b.advice);
+        }
+      });
+      html+='<div style="margin-top:12px"><h2 style="margin:0 0 4px">平台状态与处理建议</h2>'+
+        tbl(['平台','状态','到期','标记','操作建议'],
+          order.map(function(pf){
+            var r=pm[pf];
+            var dis=(d.disabled_platforms||[]).indexOf(r.pf)>=0;
+            return '<tr><td>'+esc(r.pf)+'</td><td>'+r.sts.map(function(s){return '<span class="tag '+s.cls+'">'+esc(s.t)+'</span>'}).join(' ')+
+              (dis?' <span class="tag">已停采</span>':'')+
+              '</td><td class="num">'+esc(r.until)+'</td><td class="num">'+esc(r.mk.join(' / ')||'—')+
+              '</td><td>'+esc(r.adv.join('；'))+'</td></tr>';
+          }),'')+
+        (d.login_hint?'<div class="note" style="margin:5px 0 0">'+esc(d.login_hint)+'</div>':'')+'</div>';
+    }
+    (d.alerts||[]).forEach(function(a){html+='<div class="err">· '+esc(a)+'</div>'});
+    document.getElementById('orch-body').innerHTML=html;
+    _orchSchedule();
+  }).catch(function(e){
+    document.getElementById('orch-body').innerHTML='<div class="err">加载失败：'+esc(e)+'</div>';
+    _orchSchedule();
+  });
+}
+document.getElementById('orch-toggle').addEventListener('click',function(){
+  var b=document.getElementById('orch-body');
+  var open=b.style.display!=='none';
+  b.style.display=open?'none':'';
+  document.getElementById('orch-arrow').textContent=open?'▸':'▾';
+  if(!open){ loadOrch(); }
+  else if(_orchTimer){ clearTimeout(_orchTimer); _orchTimer=null; }
+});
+
 function load(){
-  var day=dayEl.value||today();
-  document.getElementById('asof').textContent='查询 '+day;
-  fetch('/api/crawl?day='+encodeURIComponent(day)).then(function(r){return r.json()}).then(function(d){
+  var requested=dayEl.value||today();
+  fetch('/api/crawl?day='+encodeURIComponent(requested)).then(function(r){return r.json()}).then(function(d){
+    var day=d.day||requested;
+    dayEl.max=d.server_today||today();
+    dayEl.value=day;
+    document.getElementById('asof').textContent=d.requested_day&&d.requested_day!==day?
+      '查询 '+d.requested_day+'（未来日期，已回退到 '+day+'）':'查询 '+day;
     var jobs=d.jobs||[], posts=d.posts||[], eg=d.egress||[];
     document.getElementById('k-jobs').textContent=jobs.length;
     var tot=posts.reduce(function(a,p){return a+p.n},0);
@@ -74,13 +206,19 @@ function load(){
     var fails=(d.failures||[]).length;
     document.getElementById('k-fail').innerHTML=fails+' <small>片</small>';
     if(fails) document.getElementById('k-fail').parentNode.className='kpi warn';
+    var comments=d.comments||[];
+    var actual=d.comment_totals||[];
+    var fetched=actual.reduce(function(a,c){return a+(c.fetched||0)},0);
+    var expected=comments.reduce(function(a,c){return a+(c.expected||0)},0);
+    document.getElementById('k-cm').innerHTML=fetched+' <small>条</small>';
+    document.getElementById('k-cm').title='当天全渠道实际入库 '+fetched+' 条；下方台账期望 '+expected+' 条仅覆盖被登记的帖子，两者不是同一统计范围';
 
     document.getElementById('jobs').innerHTML=tbl(['任务','状态','rc','开始','结束','说明'],
       jobs.map(function(j){
         var cls=j.status==='done'?'pos':(j.status==='failed'?'bad':'warn');
-        return '<tr><td><code>'+esc(j.job)+'</code></td><td><span class="tag '+cls+'">'+esc(j.status)+'</span></td>'+
-          '<td class="num">'+esc(j.rc)+'</td><td>'+esc((j.started_at||'').slice(11))+'</td><td>'+esc((j.ended_at||'').slice(11))+
-          '</td><td>'+esc(j.reason||'')+'</td></tr>';
+        return '<tr><td>'+esc(jobName(j))+'</td><td><span class="tag '+cls+'">'+esc(statusName(j.status))+'</span></td>'+
+          '<td>'+esc(rcName(j.rc))+'</td><td>'+esc((j.started_at||'').slice(11))+'</td><td>'+esc((j.ended_at||'').slice(11))+
+          '</td><td>'+esc(reasonName(j.reason,j))+'</td></tr>';
       }),'这天没有批次记录');
 
     var max=Math.max.apply(null,posts.map(function(p){return Math.max(p.n,p.prev)||0}).concat([1]));
@@ -92,13 +230,14 @@ function load(){
         return '<tr><td>'+esc(p.platform)+hot+'</td><td class="num">'+p.n+'</td><td class="num">'+p.prev+
           '</td><td><span class="tag '+cls+'">'+arrow+' '+Math.abs(dlt)+'</span> '+
           '<div class="bar" style="margin-top:4px"><i style="width:'+(p.n/max*100).toFixed(0)+'%"></i></div></td></tr>';
-      }),'这天没有入库');
+      }),'这天没有入库',[1,2]);
 
-    document.getElementById('egress').innerHTML=tbl(['平台','出口','片数','手机 MB','失败片'],
+    document.getElementById('egress').innerHTML=tbl(['平台','出口','时间','片数','手机 MB','失败片'],
       eg.map(function(x){
         return '<tr><td>'+esc(x.platform)+'</td><td><span class="tag '+(x.egress==='phone'?'warn':'')+'">'+esc(x.egress||'—')+
-          '</span></td><td class="num">'+x.runs+'</td><td class="num">'+(x.phone_mb||0).toFixed(1)+'</td><td class="num">'+x.fail+'</td></tr>';
-      }),'这天没有分片台账');
+          '</span></td><td class="num">'+esc(tsRange(x.first_ts,x.last_ts))+
+          '</td><td class="num">'+x.runs+'</td><td class="num">'+(x.phone_mb||0).toFixed(1)+'</td><td class="num">'+x.fail+'</td></tr>';
+      }),'这天没有分片台账',[2,3,4,5]);
 
     var fr=(d.failures||[]);
     document.getElementById('failures').innerHTML=fr.length?('<div class="note">失败分片明细（前 30 条）</div>'+
@@ -106,17 +245,25 @@ function load(){
         return '<tr><td>'+esc((r.ts||'').slice(11))+'</td><td>'+esc(r.platform)+'</td><td>'+esc(r.stage)+
           '</td><td>'+esc(r.chunk)+'</td><td>'+esc(r.egress||'—')+'</td><td class="num">'+esc(r.rc)+
           '</td><td>'+esc(r.marker||'—')+'</td><td>'+esc(r.note||'')+'</td></tr>';
-      }))):'';
+      }),'',[5])):'';
 
-    document.getElementById('comments').innerHTML=tbl(['平台','帖数','期望评论','实得','熔断'],
+    var actualByPlatform={}, actualTs={}; actual.forEach(function(c){actualByPlatform[c.platform]=c.fetched||0;actualTs[c.platform]=c});
+    document.getElementById('comments').innerHTML=tbl(['平台','时间','台账帖数','帖面期望评论','已入库（这些帖累计）','当日新增（全渠道）','触发熔断'],
       (d.comments||[]).map(function(c){
-        return '<tr><td>'+esc(c.platform)+'</td><td class="num">'+c.posts+'</td><td class="num">'+(c.expected||0)+
-          '</td><td class="num">'+(c.fetched||0)+'</td><td class="num">'+(c.breaker||0)+'</td></tr>';
-      }),'这天没有评论采集记录');
+        var at=actualTs[c.platform]||{};
+        return '<tr><td>'+esc(c.platform)+'</td><td class="num">'+esc(tsRange(c.first_ts,c.last_ts))+
+          '</td><td class="num">'+c.posts+'</td><td class="num">'+(c.expected||0)+
+          '</td><td class="num">'+(c.fetched||0)+'</td><td class="num">'+(actualByPlatform[c.platform]||0)+
+          (at.first_ts?' <span class="note" title="当日新增实际入库时段">'+esc(tsRange(at.first_ts,at.last_ts))+'</span>':'')+
+          '</td><td class="num">'+(c.breaker||0)+'</td></tr>';
+      }),'这天没有评论采集记录',[1,2,3,4,5,6])+
+      '<div class="note">“帖面期望”是平台显示的评论总数（含回复）；“实得”是这些已登记帖子在库里的全部评论存量，包含以前批次采集的评论；“当日入库”是当天各采集通道实际新增的评论，范围更广。因此两列不能直接相减判断本次抓取是否失败。台账按“帖子＋发布日”保存最新一次运行快照，后续档位会覆盖旧记录，也不是历史累计值。</div>';
     document.getElementById('reasons').innerHTML=(d.comment_reasons||[]).length?'<div class="note">止损原因分布</div>'+
-      tbl(['平台','原因','帖数'],(d.comment_reasons||[]).map(function(r){
-        return '<tr><td>'+esc(r.platform)+'</td><td>'+esc(r.reason||'（正常跑完）')+'</td><td class="num">'+r.n+'</td></tr>';
-      })):'';
+      tbl(['平台','时间','原因','帖数'],(d.comment_reasons||[]).map(function(r){
+        return '<tr><td>'+esc(r.platform)+'</td><td class="num">'+esc(tsRange(r.first_ts,r.last_ts))+
+          '</td><td>'+esc(REASON_NAMES[r.reason]||r.reason||'正常跑完')+
+          (r.reason?' <span class="note">（'+esc(r.reason)+'）</span>':'')+'</td><td class="num">'+r.n+'</td></tr>';
+      }),'',[3]):'';
 
     var al=d.alerts||[];
     document.getElementById('alerts-card').style.display=al.length?'':'none';
@@ -124,6 +271,8 @@ function load(){
   }).catch(function(e){
     document.getElementById('asof').innerHTML='<span class="err">加载失败：'+esc(e)+'</span>';
   });
+  // 编排卡展开时随主刷新一起更新（收起状态不请求，避免无谓开销）
+  if(document.getElementById('orch-body').style.display!=='none') loadOrch();
 }
 document.getElementById('reload').addEventListener('click',load);
 dayEl.addEventListener('change',load);

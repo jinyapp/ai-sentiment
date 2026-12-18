@@ -5,15 +5,20 @@
 #      已有一个在跑就直接用（config/llm.yaml 的 active=auto 会自动探到它）。
 #   ② CDP Chrome：9222 没起就调 scripts\ensure_chrome_cdp.ps1（幂等，起了就退出 0）。
 #   ③ 手机分流代理：7891，调 scripts\net_split.ps1 ensure（手机网卡不在就直连，不阻塞）。
-#   ④ 控制台：8787 没起就后台起 scripts\gov_server.py，然后打开浏览器。
+#   ④ 控制台：8787 已在跑时询问是否重启（确认后结束旧进程再拉起），没在跑就直接起，然后开浏览器。
 #
 # 用法：双击根目录「启动舆情控制台.cmd」，或
 #       powershell -NoProfile -ExecutionPolicy Bypass -File scripts\start_ai_sentiment.ps1
 #       ... -NoBrowser     只拉起服务不开浏览器
 #       ... -NoModel       跳过模型启动（只想看历史数据/治理事件时）
+#       ... -Restart       8787 在跑时强制重启，不询问（无人值守/自动化用）
+#       ... -KeepRunning   8787 在跑时保持现状，不询问
+#       双击 .cmd 不带参数 → 8787 在跑时交互询问 Y/N；非交互环境默认保持现状，不卡在 Read-Host。
 param(
     [switch]$NoBrowser,
-    [switch]$NoModel
+    [switch]$NoModel,
+    [switch]$Restart,
+    [switch]$KeepRunning
 )
 
 $ErrorActionPreference = "Continue"
@@ -90,13 +95,60 @@ if (Test-Port 7891) {
     Say "[3/4] 分流代理：7891 未起（手机热点没连？）→ 手机相关槽位自动退回直连"
 }
 
-# ④ 控制台
-if (Test-Port $port) {
-    Say "[4/4] 控制台：$port 已在运行"
+# ④ 控制台（2026-12-16 交互重启）：先探测；在跑就问是否重启，确认后结束旧进程再拉起。
+$govScript = Join-Path $root "scripts\gov_server.py"
+$startIt = $false
+if (-not (Test-Port $port)) {
+    $startIt = $true
 } else {
-    Say "[4/4] 控制台：正在启动 8787 …"
+    Say "[4/4] 控制台：$port 已在运行"
+    # 精确匹配本项目的 gov_server.py --port $port，避免误杀同机其它 python 进程
+    $old = @(Get-CimInstance Win32_Process | Where-Object {
+        $_.CommandLine -and $_.CommandLine -match "gov_server\.py" -and $_.CommandLine -match "--port\s+$port"
+    })
+    $tag = if ($old.Count) { "（PID " + ($old.ProcessId -join ",") + "）" } else { "" }
+
+    $answer = ""
+    if ($Restart) { $answer = "y" }
+    elseif ($KeepRunning) { $answer = "n" }
+    elseif ([Environment]::UserInteractive) {
+        # 只有双击 .cmd 才有真控制台可问；无人值守/计划任务里不卡在 Read-Host
+        try { $answer = Read-Host "      是否重启以加载最新代码？$tag [y/N]" }
+        catch { $answer = "" }
+    } else {
+        Say "      非交互环境：保持现有服务不重启（要重启请显式加 -Restart）"
+        $answer = "n"
+    }
+
+    if ($answer -match '^[yY]') {
+        foreach ($p in $old) {
+            # Stop-Process 在本机对部分进程会被拒，优先 .Kill()
+            try { (Get-Process -Id $p.ProcessId -ErrorAction Stop).Kill() }
+            catch { Stop-Process -Id $p.ProcessId -Force -Confirm:$false -ErrorAction SilentlyContinue }
+        }
+        Start-Sleep -Milliseconds 700
+        if (Test-Port $port) {
+            Say "      旧服务未退出，$port 仍被占用，本次不重复拉起"
+        } else {
+            Say "      旧服务已结束，正在重启…"
+            $startIt = $true
+        }
+    } else {
+        Say "      保持现有控制台运行（代码改动需重启才生效）"
+    }
+}
+if ($startIt) {
+    Say "[4/4] 控制台：正在启动 $port …"
+    # Windows 环境变量不区分大小写，但 Start-Process 会收到大小写重复的代理键并报错
+    foreach ($name in @("http_proxy", "https_proxy", "all_proxy", "no_proxy")) {
+        $upper = $name.ToUpperInvariant()
+        if ([Environment]::GetEnvironmentVariable($upper, "Process") -and
+            [Environment]::GetEnvironmentVariable($name, "Process")) {
+            [Environment]::SetEnvironmentVariable($name, $null, "Process")
+        }
+    }
     Start-Process -FilePath $py `
-        -ArgumentList (Join-Path $root "scripts\gov_server.py"), "--port", "$port" `
+        -ArgumentList $govScript, "--port", "$port" `
         -WorkingDirectory $root -WindowStyle Hidden `
         -RedirectStandardOutput (Join-Path $logDir "gov_server.out") `
         -RedirectStandardError (Join-Path $logDir "gov_server.err") | Out-Null
@@ -104,7 +156,7 @@ if (Test-Port $port) {
         Start-Sleep -Milliseconds 500
         if (Test-Port $port) { break }
     }
-    if (Test-Port $port) { Say "      8787 就绪" } else { Say "      8787 启动失败，看 logs\gov_server.err" }
+    if (Test-Port $port) { Say "      $port 就绪" } else { Say "      $port 启动失败，看 logs\gov_server.err" }
 }
 
 $url = "http://127.0.0.1:$port/"

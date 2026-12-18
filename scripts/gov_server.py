@@ -29,6 +29,7 @@
     GET  /api/traffic          流量与出口（额度/阶段/分片/域名/槽位）
     GET  /api/crawl?day=       采集运行（job_runs/平台产量/评论/失败分片）
     GET  /api/words            词表看板（结构/产帖排行/零产出）
+    GET  /api/tags?day=&days=  内容打标看板（热点话题/场景/类别分布·覆盖·趋势）
 """
 from __future__ import annotations
 
@@ -38,6 +39,7 @@ import re
 import sys
 import threading
 import traceback
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -49,8 +51,10 @@ import console_api as con  # noqa: E402
 import event_alias as ea  # noqa: E402
 import event_review as er  # noqa: E402
 import llm  # noqa: E402 —— 端点展示与切换（config/llm.yaml）
+import profile_api as pf  # noqa: E402 —— 手工画像产线（搜事件→当场出画像）
 
 WEB = ROOT / "web"
+PROFILE = ROOT / "event-profile"   # 专项报告页（四轨/全生命周期/v4 md），2026-12-14 挂到控制台
 QUEUE_FILE = er.QUEUE_JSON   # 与 nightly 共用同一个缓存文件
 
 _lock = threading.Lock()
@@ -58,17 +62,24 @@ _state = {"running": False, "msg": "空闲", "at": ""}
 
 _CTYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
            ".js": "application/javascript; charset=utf-8", ".json": "application/json; charset=utf-8",
-           ".png": "image/png", ".svg": "image/svg+xml", ".ico": "image/x-icon"}
+           ".png": "image/png", ".svg": "image/svg+xml", ".ico": "image/x-icon",
+           ".md": "text/markdown; charset=utf-8"}
 
 
 def _static_file(path: str):
-    """把 URL 路径映射到 web/ 下的文件；越界或后缀不在白名单就返回 None。"""
+    """把 URL 路径映射到 web/（默认）或 event-profile/（/event-profile/ 前缀）下的文件；
+    越界或后缀不在白名单就返回 None。"""
     rel = path.lstrip("/")
     if not rel or ".." in rel.replace("\\", "/").split("/"):
         return None
-    f = (WEB / rel).resolve()
+    # /event-profile/xxx → ROOT/event-profile/xxx；四轨页/全生命周期页/v4 md 由日报链接直达
+    if rel.startswith("event-profile/"):
+        base, sub = PROFILE, rel[len("event-profile/"):]
+    else:
+        base, sub = WEB, rel
+    f = (base / sub).resolve()
     try:
-        f.relative_to(WEB.resolve())
+        f.relative_to(base.resolve())
     except ValueError:
         return None
     ctype = _CTYPES.get(f.suffix.lower())
@@ -79,14 +90,68 @@ def _static_file(path: str):
 
 # ---------------------------------------------------------------- 业务包装
 
+def _queue_prune(drop: set[int] | None = None) -> int:
+    """把队列缓存里已经不成立（事件被合并/删除）的配对摘掉（2026-12-14）。
+
+    为什么必须有这一步：`gov_queue.json` 是扫描那一刻的快照，事件被合并后就从库里
+    消失了，但卡片还留在页面上——用户再点一次「并进 #xxx」只会拿到
+    「ValueError: 事件不存在」。与其让人对着报错猜，不如以库为准就地清一次。
+    drop 是本次操作刚并掉的事件 id，整对直接移除（另一侧的名字也已经躺在别名表里）。
+    """
+    if not QUEUE_FILE.exists():
+        return 0
+    try:
+        items = json.loads(QUEUE_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return 0
+    if not isinstance(items, list) or not items:
+        return 0
+    ids: set[int] = set()
+    for it in items:
+        for side in ("a", "b"):
+            try:
+                ids.add(int((it.get(side) or {}).get("id")))
+            except (TypeError, ValueError):
+                continue
+    alive: set[int] = set()
+    if ids:
+        conn = er.connect()
+        try:
+            q = ",".join("?" * len(ids))
+            alive = {int(r[0]) for r in conn.execute(
+                f"SELECT id FROM events WHERE id IN ({q})", tuple(ids))}
+        finally:
+            conn.close()
+    out = []
+    for it in items:
+        try:
+            ai = int((it.get("a") or {}).get("id"))
+            bi = int((it.get("b") or {}).get("id"))
+        except (TypeError, ValueError):
+            continue          # 结构坏掉的条目直接丢弃
+        if drop and (ai in drop or bi in drop):
+            continue
+        if ids and (ai not in alive or bi not in alive):
+            continue
+        out.append(it)
+    if len(out) != len(items):
+        QUEUE_FILE.write_text(json.dumps(out, ensure_ascii=False, indent=1),
+                              encoding="utf-8")
+    return len(out)
+
+
 def _queue_payload() -> dict:
     if not QUEUE_FILE.exists():
         return {"items": [], "at": "", "note": "还没有扫描过，点「重新扫描」"}
+    _queue_prune()          # 顺手清掉过期配对，避免点合并报「事件不存在」
     try:
         items = json.loads(QUEUE_FILE.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
         return {"items": [], "at": "", "note": "缓存文件损坏，请重新扫描"}
-    return {"items": items, "at": QUEUE_FILE.stat().st_mtime.__str__(), "note": ""}
+    at = datetime.fromtimestamp(QUEUE_FILE.stat().st_mtime).strftime("%m-%d %H:%M")
+    note = (f"最近扫描 {at}，当前没有待审配对；这表示没有达到规则的疑似重复事件，"
+            "不代表系统已证明所有事件都不重复。") if not items else ""
+    return {"items": items, "at": at, "note": note}
 
 
 def _scan_job(days: int, use_llm: bool) -> None:
@@ -129,23 +194,88 @@ def _auto_job(days: int) -> None:
             conn.close()
 
 
-def _events(q: str, limit: int = 60) -> list[dict]:
+def _place_heat(days: int = 7, district: str = "", kindname: str = "") -> dict:
+    """地点热度：近 N 天太原哪里在玩、都在玩什么。
+
+    实现在 scripts/place_heat.py（帖级地名抽取 + 游玩语义过滤），这里只做包装，
+    保证「接口」和「命令行」走同一条判定路径，不各写一套。
+    """
+    try:
+        import place_heat as ph
+        items, kinds = ph.aggregate(days, district, kindname)
+        ct = {} if district or kindname else ph.cross_table(days, 4)
+        return {"days": days, "items": items, "play_kinds": kinds,
+                "by_district": _sum_by(items, "district"),
+                # 玩法 × 地点：想玩哪一类该去哪儿。按区/类型筛选时不提供，
+                # 因为收窄后样本太小，交叉表会变成噪声。
+                "cross": ct}
+    except Exception as exc:  # noqa: BLE001 —— 地点层坏了不能让台账打不开
+        traceback.print_exc()
+        return {"days": days, "items": [], "play_kinds": {}, "by_district": {},
+                "cross": {}, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _sum_by(items: list[dict], key: str) -> dict:
+    out: dict[str, int] = {}
+    for x in items:
+        k = x.get(key) or "未知"
+        out[k] = out.get(k, 0) + int(x.get("pos_posts") or 0)
+    return dict(sorted(out.items(), key=lambda kv: -kv[1]))
+
+
+def _domain_list() -> list[dict]:
+    """台账筛选用的领域清单。真源是 config/domains.yaml，前端不硬编码。"""
+    try:
+        import yaml
+        with open(ROOT / "config" / "domains.yaml", encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+        return [{"id": d["id"], "label": d.get("label") or d["id"]}
+                for d in (cfg.get("domains") or [])]
+    except Exception:  # noqa: BLE001 —— 词表坏了不该让台账打不开
+        return []
+
+
+def _events(q: str, limit: int = 60, domain: str = "",
+            sort: str = "time") -> list[dict]:
+    """事件列表。q 搜名称/摘要；domain 按领域过滤（events.domains 是 JSON 数组）。
+
+    domain 走 `"id"` 精确匹配（带引号），避免 tourism 命中 agritourism 这类子串。
+    sort：time=最近动作优先（治理台默认，看「最近有什么事要处理」）；
+          posts=体量优先（按领域查「这块最大的几件事是什么」时用）。
+    """
     conn = er.connect()
     try:
+        cols = ("id, name, name_latest, first_day, last_day, posts_total, "
+                "heat_total, sentiment, risk, status, ev_type, ev_key, domains")
+        where, args = [], []
         if q:
-            rows = conn.execute(
-                """SELECT id, name, name_latest, first_day, last_day, posts_total,
-                          heat_total, sentiment, risk, status, ev_type, ev_key
-                     FROM events WHERE name LIKE ? OR IFNULL(summary,'') LIKE ?
-                    ORDER BY last_day DESC, heat_total DESC LIMIT ?""",
-                (f"%{q}%", f"%{q}%", limit)).fetchall()
-        else:
-            rows = conn.execute(
-                """SELECT id, name, name_latest, first_day, last_day, posts_total,
-                          heat_total, sentiment, risk, status, ev_type, ev_key
-                     FROM events ORDER BY last_day DESC, heat_total DESC LIMIT ?""",
-                (limit,)).fetchall()
-        return [dict(r) for r in rows]
+            where.append("(name LIKE ? OR IFNULL(summary,'') LIKE ?)")
+            args += [f"%{q}%", f"%{q}%"]
+        if domain:
+            where.append("IFNULL(domains,'') LIKE ?")
+            args.append(f'%"{domain}"%')
+        sql = f"SELECT {cols} FROM events"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        order = ("IFNULL(posts_total,0) DESC, last_day DESC"
+                 if sort == "posts" else "last_day DESC, heat_total DESC")
+        sql += f" ORDER BY {order} LIMIT ?"
+        rows = conn.execute(sql, args + [limit]).fetchall()
+        items = [dict(r) for r in rows]
+        for x in items:                       # 前端直接用数组，不用自己 parse
+            try:
+                x["domains"] = json.loads(x.get("domains") or "[]")
+            except Exception:  # noqa: BLE001
+                x["domains"] = []
+        # 手工画像产线：给列表补「有没有报告 / 正在生成吗」，按钮文案与分层角标要用。
+        # 批量取一次（注册表是文件，不能 JOIN），失败就当全部没有报告。
+        try:
+            states = pf.list_state([x["id"] for x in items])
+        except Exception:  # noqa: BLE001 —— 画像层坏了不能让事件列表 500
+            states = {}
+        for x in items:
+            x.update(states.get(x["id"]) or {"has_report": False, "state": "idle"})
+        return items
     finally:
         conn.close()
 
@@ -221,7 +351,7 @@ def _event_detail(eid: int) -> dict:
             ev["place"] = ev.get("place") or ""
         posts = [dict(r) for r in conn.execute(
             """SELECT p.id, p.platform, p.published_at, p.liked_count, p.comment_count,
-                      p.keyword, p.content, ep.day
+                      p.keyword, p.content, p.url, ep.day
                  FROM event_posts ep JOIN posts p ON p.id = ep.post_id
                 WHERE ep.event_id=? ORDER BY p.published_at DESC""", (eid,))]
         # 关键词与事件主题、正文两头都不搭的帖打标（只提示，不改归属）
@@ -303,11 +433,25 @@ class Handler(BaseHTTPRequestHandler):
                 with _lock:
                     return self._json(dict(_state))
             if path == "/api/events":
-                q = (qs.get("q") or [""])[0]
+                q = (qs.get("q") or [""])[0].strip()
                 lim = int((qs.get("limit") or ["60"])[0])
-                return self._json({"items": _events(q, lim)})
+                dom = (qs.get("domain") or [""])[0].strip()
+                srt = (qs.get("sort") or ["time"])[0].strip()
+                return self._json({"items": _events(q, lim, dom, srt)})
+            if path == "/api/domains":
+                return self._json({"items": _domain_list()})
+            if path == "/api/place-heat":
+                days = int((qs.get("days") or ["7"])[0])
+                dist = (qs.get("district") or [""])[0].strip()
+                kn = (qs.get("kind") or [""])[0].strip()
+                return self._json(_place_heat(days, dist, kn))
             if path == "/api/event":
                 return self._json(_event_detail(int(qs["id"][0])))
+            if path == "/api/profile/status":
+                # 手工画像：单事件的生成状态与热点判定（前端轮询用）
+                return self._json(pf.status(int(qs["eid"][0])))
+            if path == "/api/profile/selftest":
+                return self._json(pf.selftest())
             if path == "/api/alias":
                 conn = er.connect()
                 try:
@@ -328,8 +472,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(con.traffic_payload())
             if path == "/api/crawl":
                 return self._json(con.crawl_payload((qs.get("day") or [""])[0] or None))
+            if path == "/api/jobs":
+                return self._json(con.jobs_payload())
             if path == "/api/words":
                 return self._json(con.words_payload())
+            if path == "/api/tags":
+                day = (qs.get("day") or [""])[0] or None
+                days = int((qs.get("days") or ["7"])[0])
+                return self._json(con.tags_payload(day, days))
             if path == "/api/bulletin":
                 eid = (qs.get("id") or [""])[0]
                 return self._json(con.bulletin_payload(int(eid) if eid else None))
@@ -354,14 +504,21 @@ class Handler(BaseHTTPRequestHandler):
                                        bool(body.get("llm", True))),
                                  daemon=True).start()
                 return self._json({"ok": True, "msg": "已开始"})
+            if path == "/api/profile":
+                # 手工产线：任意 eid 当场出画像。不受自动产线的窗口/额度/幂等约束。
+                eid = int(body.get("eid") or 0)
+                if not eid:
+                    return self._json({"ok": False, "msg": "缺 eid"}, 400)
+                return self._json(pf.start(eid))
             if path == "/api/merge":
                 conn = er.connect()
                 try:
-                    return self._json({"ok": True,
-                                       **er.merge(conn, body["dup"], body["keeper"],
-                                                  reason="治理台人工合并")})
+                    r = er.merge(conn, body["dup"], body["keeper"],
+                                 reason="治理台人工合并")
                 finally:
                     conn.close()
+                _queue_prune({int(body["dup"])})   # 这一对已经处理完，卡片不该再出现
+                return self._json({"ok": True, **r})
             if path == "/api/automerge":
                 with _lock:
                     if _state["running"]:
@@ -387,9 +544,10 @@ class Handler(BaseHTTPRequestHandler):
                 conn = er.connect()
                 try:
                     ea.decide_pair(conn, int(body["a"]), int(body["b"]), "different")
-                    return self._json({"ok": True})
                 finally:
                     conn.close()
+                _queue_prune({int(body["a"]), int(body["b"])})   # 判过了就不再问
+                return self._json({"ok": True})
             if path == "/api/override":
                 conn = er.connect()
                 try:

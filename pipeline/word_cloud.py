@@ -31,6 +31,11 @@ TOPN = 40          # 每桶保留词数
 MIN_LEN = 2        # 中文词最短长度（单字信息量低）
 MIN_COUNT = 2      # 出现次数下限（只出现 1 次的多为噪声/错字）
 
+# 词性白名单首字母（2026-12-14）：n=名词 nr=人名 ns=地名 nt=机构 nz=专名 vn=名动词
+# an=名形词 v=动词 a=形容词。其余（d 副词 / p 介词 / c 连词 / u 助词 / r 代词 /
+# m 数词 / q 量词 / f 方位 / t 时间 / y 语气 / e 叹词 / o 拟声 / z 状态 / x 未知）全部丢弃。
+_KEEP_POS = ("n", "v", "a")
+
 # ---------------- 词表 ----------------
 
 # 内置兜底停用词：config/word_libs/词云停用词.txt 缺失时使用。
@@ -176,14 +181,22 @@ def _clean(text: str) -> str:
 
 
 def tokenize(text: str) -> list[str]:
-    """单条文本 → 过滤后的词列表。"""
-    import jieba
+    """单条文本 → 过滤后的词列表。
+
+    2026-12-14 加词性闸门：词表只能一个个补（具备/认定/影响…补完还有下一批），
+    而代词、副词、连词、量词在词性层面就不可能是舆情主体，先按词性砍掉一整类。
+    保留 n*（名词/人名/地名/机构/专名/名动词）、v（动词）、a（形容词）三类。
+    """
+    import jieba.posseg as pseg
     _ensure_jieba()
     stop = _load_stop()
     out: list[str] = []
-    for w in jieba.cut(_clean(text)):
+    for pair in pseg.cut(_clean(text)):
+        w, flag = pair.word, pair.flag
         w = w.strip()
         if len(w) < MIN_LEN or w in stop:
+            continue
+        if not flag or flag[0] not in _KEEP_POS:       # 代词/副词/连词/量词/数词 → 出局
             continue
         if w.isdigit() or _RE_NONWORD.fullmatch(w):   # 纯数字/纯英文数字串
             continue
@@ -193,9 +206,116 @@ def tokenize(text: str) -> list[str]:
     return out
 
 
+def _cut_plain(text: str) -> list[str]:
+    """轻量分词（不判词性）：只用于基线词频，够用且比 posseg 快一倍。"""
+    import jieba
+    _ensure_jieba()
+    stop = _load_stop()
+    return [w for w in (x.strip() for x in jieba.cut(_clean(text)))
+            if len(w) >= MIN_LEN and w not in stop
+            and not w.isdigit() and _RE_CN.search(w)]
+
+
 # ---------------- 汇总 ----------------
 
-def build(conn: sqlite3.Connection, day: str, topn: int = TOPN) -> dict:
+BG_DAYS = 3        # 基线窗口：前 3 天（够判断「天天都有」，又不至于把整个月跑一遍）
+BG_CAP = 300       # 基线每天最多取多少帖（量级够用，速度可控）
+_EPS = 0.004       # 平滑项 ≈ 每 250 帖出现 1 次；防止「基线 0 次」把 lift 撑到无穷
+
+
+def _bg_rates(conn: sqlite3.Connection, day: str,
+              n_days: int = BG_DAYS, cap: int = BG_CAP) -> tuple[dict, int]:
+    """前 N 天每词的「日均文档频率」（按天取均值，缺失天不计）。
+
+    只作排序参照，**不做过滤**：一个词该不该出现由词表和词性决定，
+    这里只决定「先显示哪个」。同时统计的天数一并返回，供调用方判断基线是否可信。
+    """
+    from crawl_common import is_shudi_text
+    import datetime as _dt
+    d0 = _dt.date.fromisoformat(day)
+    acc: dict[str, float] = {}
+    used = 0
+    for k in range(1, n_days + 1):
+        d = d0 - _dt.timedelta(days=k)
+        ws, we = f"{d} 00:00:00", f"{d + _dt.timedelta(days=1)} 00:00:00"
+        rows = [r[0] for r in conn.execute(
+            """SELECT content FROM posts
+                WHERE published_at >= ? AND published_at < ?
+                  AND content IS NOT NULL AND content != ''
+             ORDER BY rowid LIMIT ?""", (ws, we, cap))]
+        rows = [t for t in rows if is_shudi_text(t)]
+        if not rows:
+            continue
+        # 基线同样按内容归簇，否则「今天去重、基线不去重」两边分母不同，lift 会系统性偏高
+        seen: set[str] = set()
+        uniq = []
+        for t in rows:
+            k = _content_key(t)
+            if k and k in seen:
+                continue
+            seen.add(k)
+            uniq.append(t)
+        rows = uniq
+        used += 1
+        c: Counter = Counter()
+        for t in rows:
+            c.update(set(_cut_plain(t)))
+        n = len(rows)
+        for w, cnt in c.items():
+            acc[w] = acc.get(w, 0.0) + cnt / n
+    if used > 1:
+        acc = {w: v / used for w, v in acc.items()}
+    return acc, used
+
+
+def burst_score(df: int, n_posts: int, bg: dict, bg_days: int, w: str = "") -> float:
+    """突发度 = 当日帖数 × log(1 + 当日频率 / 基线频率)。
+
+    为什么需要它：光按帖数排，永远排在前面的都是「天天都在」的词
+    （安全/公安/中国/群众），它们出现得多只是因为哪条稿子都可能带一句。
+    用跨期基线做分母，今天才冒出来的词自然浮上来，常年背景词自动下沉；
+    帖数仍是主项，所以「今天确实铺天盖地」的词不会被冷门词挤掉。
+    基线不足（新装/断采）时不排序，退回纯帖数。
+    """
+    if bg_days <= 0 or not bg:
+        return float(df)
+    import math
+    r_today = df / max(n_posts, 1)
+    r_bg = (bg.get(w) or 0.0) if w else 0.0
+    lift = (r_today + _EPS) / (r_bg + _EPS)
+    return float(df) * math.log1p(lift)
+
+
+def _content_key(text: str) -> str:
+    """内容指纹：去 URL/标点后取前 120 字。
+
+    2026-12-14：实测当天 23.5% 的属地帖是「同一篇稿被不同号原样转发」
+    （机器人餐厅 14 条、战俘营 11 条、刺杀案 11 条…）。按帖计文档频率时，
+    一篇稿的词汇量能顶十篇独立稿，词云整页会被一条新闻的用词占满。
+    所以先按指纹归簇，**一簇算一篇**。
+    """
+    t = _RE_URL.sub("", str(text or ""))
+    t = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]", "", t)
+    return t[:120]
+
+
+def _dedup(rows: list) -> tuple[list, int]:
+    """同文帖归簇，返回（代表帖列表, 被折叠掉的重复帖数）。"""
+    seen: set[str] = set()
+    keep = []
+    dropped = 0
+    for r in rows:
+        k = _content_key(r["content"])
+        if k and k in seen:
+            dropped += 1
+            continue
+        seen.add(k)
+        keep.append(r)
+    return keep, dropped
+
+
+def build(conn: sqlite3.Connection, day: str, topn: int = TOPN,
+          burst: bool = True) -> dict:
     """day 当日窗口词频。返回 {"all"/"neg"/"pos": [{"w","n"}...], 元信息}。
 
     只统计**属地帖**（is_shudi_text，与报告/预警同一判定口径）——全国性财经、
@@ -217,6 +337,8 @@ def build(conn: sqlite3.Connection, day: str, topn: int = TOPN) -> dict:
         (ws,)) if is_shudi_text(r["content"])]
 
     buckets: dict[str, Counter] = {"all": Counter(), "neg": Counter(), "pos": Counter()}
+    n_raw = len(rows)
+    rows, n_dupe = _dedup(rows)
     n_posts = len(rows)
     n_empty = 0
     for r in rows:
@@ -232,16 +354,28 @@ def build(conn: sqlite3.Connection, day: str, topn: int = TOPN) -> dict:
             buckets["pos"].update(toks)
 
     words = {}
+    bg: dict = {}
+    bg_days = 0
+    if burst:
+        bg, bg_days = _bg_rates(conn, day)
     for k, c in buckets.items():
-        words[k] = [{"w": w, "n": n} for w, n in c.most_common(topn) if n >= MIN_COUNT]
+        cand = [(w, n) for w, n in c.items() if n >= MIN_COUNT]
+        # 排序：有基线按突发度，没基线按帖数（两者都以帖数为主要成分，退化是连续的）
+        cand.sort(key=lambda x: (-burst_score(x[1], n_posts, bg, bg_days, x[0]), -x[1], x[0]))
+        words[k] = [{"w": w, "n": n,
+                     "s": round(burst_score(n, n_posts, bg, bg_days, w), 2)}
+                    for w, n in cand[:topn]]
 
     return {
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "day": day,
         "window_start": ws,
-        "posts": n_posts,
+        "posts": n_posts,                 # 去重后的篇数（词频口径）
+        "posts_raw": n_raw,               # 原始条数（含转发）
+        "posts_dupe": n_dupe,             # 被折叠的转发条数
         "posts_no_words": n_empty,
         "topn": topn,
+        "burst": {"enabled": bool(burst), "bg_days": bg_days, "bg_words": len(bg)},
         "words": words,
     }
 
@@ -249,6 +383,27 @@ def build(conn: sqlite3.Connection, day: str, topn: int = TOPN) -> dict:
 def summarize_line(items: list[dict], limit: int = 15) -> str:
     """md 行流：`词×次数` 用顿号连。"""
     return "、".join(f"{it['w']}（{it['n']}）" for it in items[:limit])
+
+
+def review(conn: sqlite3.Connection, day: str, topn: int = 120) -> int:
+    """待审词清单：把当日 topN 词连同帖数/突发度/是否已在停用表打出来。
+
+    词表维护的正确姿势不是「词云丑了就去补两个词」，而是定期跑这个清单、
+    把看着不对的词一次性归类补进去。列 s（突发度）≈ 0 说明这个词天天都有，
+    多数是背景词；s 高且明显是套话，才是该补进表的。
+    """
+    data = build(conn, day, topn)
+    stop = _load_stop()
+    print(f"[review] {day} 属地帖 {data['posts_raw']} 条 → 去重 {data['posts_dupe']} 条转发"
+          f" → 计词 {data['posts']} 篇 · 基线 {data['burst']['bg_days']} 天"
+          f"/{data['burst']['bg_words']} 词")
+    for k, label in (("all", "全部"), ("neg", "负面"), ("pos", "正面")):
+        print(f"\n== {label}（top {len(data['words'][k])}）==")
+        print(f"{'词':<10}{'帖数':>5}{'突发度':>8}  停用表")
+        for it in data["words"][k]:
+            mark = "已在表" if it["w"] in stop else ""
+            print(f"{it['w']:<10}{it['n']:>5}{it['s']:>8.1f}  {mark}")
+    return 0
 
 
 # ---------------- CLI ----------------
@@ -261,10 +416,18 @@ def main() -> int:
     ap.add_argument("--topn", type=int, default=TOPN)
     ap.add_argument("--out", default=None, help="写入 JSON 文件路径")
     ap.add_argument("--show", action="store_true", help="打印 top15")
+    ap.add_argument("--review", action="store_true",
+                    help="导出待审词清单（词/帖数/突发度），维护停用表用")
+    ap.add_argument("--no-burst", action="store_true",
+                    help="关闭跨期基线排序，退回纯帖数排序（排查用）")
     args = ap.parse_args()
 
     conn = get_conn()
-    data = build(conn, args.day, args.topn)
+    if args.review:
+        rc = review(conn, args.day, max(args.topn, 120))
+        conn.close()
+        return rc
+    data = build(conn, args.day, args.topn, burst=not args.no_burst)
     conn.close()
 
     if args.show:

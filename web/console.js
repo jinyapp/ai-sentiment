@@ -11,7 +11,9 @@
     ["crawl", "/crawl.html", "采集运行"],
     ["traffic", "/traffic.html", "流量与出口"],
     ["words", "/words.html", "词表看板"],
-    ["bulletin", "/bulletin.html", "公告台账"]
+    ["bulletin", "/bulletin.html", "公告台账"],
+    ["explorer", "/event-profile/event-explorer.html", "专项画像"],
+    ["lifecycle", "/event-profile/event-lifecycle.html", "事件生命周期"]
   ];
   var cur = document.body.getAttribute("data-page") || "";
 
@@ -23,7 +25,7 @@
   }
 
   var bar = el("nav", "cbar");
-  bar.appendChild(el("span", "brand", "太原舆情 · 控制台"));
+  bar.appendChild(el("span", "brand", "AI全网太原舆情监测感知系统"));
   TABS.forEach(function (t) {
     var a = el("a", t[0] === cur ? "on" : "", t[2]);
     a.href = t[1];

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>词表看板 · 太原舆情控制台</title>
+<title>词表看板 · AI全网太原舆情监测感知系统</title>
 <link rel="stylesheet" href="/console.css">
 </head>
 <body data-page="words">
@@ -38,6 +38,18 @@
   <div class="card">
     <h2>其它段落 <span class="n">themes / topics / topic_vocab / trendradar</span></h2>
     <div id="sections"></div>
+  </div>
+
+  <div class="card" id="tagcard">
+    <h2>内容打标看板 <span class="n">热点话题 / 场景 / 类别 · post_tags</span>
+      <span class="grow" style="flex:1"></span>
+      <label style="font-size:12px;color:var(--ink-3)">日期 <input type="date" id="tag-day" style="font-family:inherit;font-size:12px;padding:3px 6px;border-radius:6px;border:1px solid var(--line);background:var(--panel);color:var(--ink)"></label>
+    </h2>
+    <div class="note" id="tag-hint"></div>
+    <div class="kpis" id="tag-kpis" style="margin-top:10px"></div>
+    <div id="tag-cols" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-top:4px"></div>
+    <h3 style="font-size:12.5px;margin:16px 0 8px;color:var(--ink-2)">近 7 天打标帖数趋势</h3>
+    <div id="tag-trend"></div>
   </div>
 </div>
 <script src="/console.js"></script>
@@ -95,6 +107,64 @@ fetch('/api/words').then(function(r){return r.json()}).then(function(d){
 }).catch(function(e){
   document.querySelector('.sub').innerHTML='<span class="err">加载失败：'+esc(e)+'</span>';
 });
+
+/* ---------- 内容打标看板（热点话题/场景/类别） ---------- */
+var TAG_COLORS={hot_topic:'var(--accent)',scene:'var(--warn)',category:'var(--pos)'};
+function loadTags(day){
+  var url='/api/tags'+(day?'?day='+encodeURIComponent(day):'');
+  fetch(url).then(function(r){return r.json()}).then(function(d){
+    if(d.error){document.getElementById('tag-hint').textContent='打标数据不可用：'+d.error;return}
+    document.getElementById('tag-hint').textContent=(d.hint||'')+'　窗口：'+d.day+' · 属地帖 '+(d.local||0)+' 条';
+    var types=d.types||{};
+    // KPI：三类打标帖数 + 覆盖率
+    var kp=['hot_topic','scene','category'].map(function(k){
+      var t=types[k]||{},pct=Math.round((t.coverage||0)*100);
+      return '<div class="kpi"><div class="t">'+esc(t.label||k)+' · 打标帖</div><div class="v">'+
+        (t.posts||0)+' <small>条 · 覆盖 '+pct+'%</small></div></div>';
+    }).join('');
+    document.getElementById('tag-kpis').innerHTML=kp;
+    // 三列 Top 标签：条数 + 环比箭头 + 条形
+    document.getElementById('tag-cols').innerHTML=['hot_topic','scene','category'].map(function(k){
+      var t=types[k]||{},top=t.top||[],mx=top.length?top[0].n:1,color=TAG_COLORS[k]||'var(--accent)';
+      var rows=top.map(function(x){
+        var dl=x.delta||0, ar=dl>0?'<span style="color:var(--neg)">▲'+dl+'</span>':
+          (dl<0?'<span style="color:var(--pos)">▼'+Math.abs(dl)+'</span>':'<span style="color:var(--ink-3)">—</span>');
+        return '<tr><td><b>'+esc(x.value)+'</b>'+(x.cat?'<div style="font-size:10.5px;color:var(--ink-3)">'+esc(x.cat)+'</div>':'')+
+          '</td><td class="num">'+x.n+'</td><td class="num">'+ar+'</td>'+
+          '<td style="width:32%"><div class="bar"><i style="width:'+(mx?x.n/mx*100:0)+'%;background:'+color+'"></i></div></td></tr>';
+      }).join('');
+      return '<div><h3 style="font-size:13px;margin:0 0 8px;color:'+color+'">'+
+        esc(t.label||k)+' <span style="font-size:11px;color:var(--ink-3);font-weight:400">Top '+top.length+' · '+esc(String(t.kinds||0))+' 种标签</span></h3>'+
+        (top.length?'<table><thead><tr><th>标签</th><th class="num">帖数</th><th class="num">环比</th><th>分布</th></tr></thead><tbody>'+
+          rows+'</tbody></table>':'<div class="empty">该窗口无打标数据</div>')+'</div>';
+    }).join('');
+    // 近 7 天趋势（纯 SVG 折线，三条）
+    var tr=d.trend||[],keys=['hot_topic','scene','category'];
+    if(!tr.length){document.getElementById('tag-trend').innerHTML='<div class="empty">近 7 天无趋势数据</div>';return}
+    var W=760,H=130,PAD=26,maxv=1;
+    tr.forEach(function(p){keys.forEach(function(k){if((p[k]||0)>maxv)maxv=p[k]})});
+    function X(i){return PAD+(tr.length<2?(W-2*PAD)/2:i*(W-2*PAD)/(tr.length-1))}
+    function Y(v){return H-PAD-v/maxv*(H-2*PAD)}
+    var svg='<svg viewBox="0 0 '+W+' '+H+'" style="width:100%;height:auto;font-family:var(--mono)">';
+    keys.forEach(function(k){
+      var pts=tr.map(function(p,i){return X(i)+','+Y(p[k]||0)}).join(' ');
+      svg+='<polyline points="'+pts+'" fill="none" stroke="'+(TAG_COLORS[k]||'var(--accent)')+'" stroke-width="2"/>';
+      svg+='<text x="'+(W-PAD)+'" y="'+(16+keys.indexOf(k)*14)+'" text-anchor="end" font-size="10" fill="'+(TAG_COLORS[k]||'var(--accent)')+'">'+
+        (({hot_topic:'热点话题',scene:'场景',category:'类别'})[k])+'</text>';
+    });
+    tr.forEach(function(p,i){
+      svg+='<text x="'+X(i)+'" y="'+(H-8)+'" text-anchor="middle" font-size="9.5" fill="var(--ink-3)">'+esc((p.day||'').slice(5))+'</text>';
+    });
+    svg+='</svg>';
+    document.getElementById('tag-trend').innerHTML=svg;
+  }).catch(function(e){
+    document.getElementById('tag-hint').textContent='打标看板加载失败：'+e;
+  });
+}
+var tagInput=document.getElementById('tag-day');
+tagInput.value=new Date().toISOString().slice(0,10);
+tagInput.addEventListener('change',function(){loadTags(tagInput.value)});
+loadTags(tagInput.value);
 </script>
 </body>
 </html>

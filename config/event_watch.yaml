@@ -1,0 +1,43 @@
+# 事件级追踪词 —— 临时加采通道（不写进词库真源）
+#
+# 本文件由 event-profile/sync_watch.py 从事件卡生成，手改会被覆盖。
+# 要加临时事件：在事件卡里加 watch 字段（keywords / until / enabled），再跑同步。
+#
+# 关键词填平台上真实会出现的连续串，不是分析用的组合词——平台搜索按整串匹配，
+# 「柳巷 火灾」这种带空格的词组多半搜出 0 条。
+#
+# 验证：cd pipeline && python event_watch.py
+settings:
+  default_platforms: [wb, xhs, dy, tt]
+events:
+- case: 迎泽火灾
+  name: 11·08 迎泽豪生公寓火灾
+  until: '2026-12-31'
+  enabled: true
+  no_qualify: true
+  keywords:
+  - 太原豪生公寓
+  - 柳巷火灾
+  - 太原火灾14人
+  pairs:
+  - [柳巷, 火灾]
+  - [柳巷, 着火]
+  - [迎泽, 火灾]
+  - [迎泽, 公寓]
+  - [豪生, 起火]
+- case: 初雪
+  name: 12·07 太原初雪
+  until: '2026-12-20'
+  enabled: false
+  no_qualify: true
+  keywords:
+  - 太原初雪
+  - 太原降雪
+- case: 空气异味
+  name: 12·01 全城烟味
+  until: '2026-12-20'
+  enabled: false
+  no_qualify: true
+  keywords:
+  - 太原烟味
+  - 太原空气异味

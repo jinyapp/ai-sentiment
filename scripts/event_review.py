@@ -304,8 +304,22 @@ def merge(conn, dup: int, keeper: int, mode: str = "manual", reason: str = "") -
         raise ValueError("两条事件 id 相同")
     a = conn.execute("SELECT * FROM events WHERE id=?", (dup,)).fetchone()
     b = conn.execute("SELECT * FROM events WHERE id=?", (keeper,)).fetchone()
-    if not a or not b:
-        raise ValueError("事件不存在")
+    if not b:
+        raise ValueError(f"目标事件 #{keeper} 不存在（可能已被并掉），刷新队列后重试")
+    if not a:
+        # 队列是扫描快照，合并后卡片不会自己消失，用户再点一次就会走到这里。
+        # 这种情况不是错误（活已经干完了），按「已经并过」返回，让前端刷新而不是报红。
+        prev = conn.execute(
+            """SELECT id FROM event_merge_log
+                WHERE dup=? AND keeper=? AND undone=0 ORDER BY id DESC LIMIT 1""",
+            (dup, keeper)).fetchone()
+        if prev:
+            after = dict(conn.execute(
+                "SELECT id, name, first_day, last_day, posts_total, heat_total, status"
+                " FROM events WHERE id=?", (keeper,)).fetchone())
+            return {"merged": dup, "keeper": after, "alias": "",
+                    "log_id": int(prev["id"]), "already": True}
+        raise ValueError(f"事件 #{dup} 不存在（可能已被并进别的事件），刷新队列后重试")
     snap = _snapshot(conn, dup)
     alias_key = ea.norm(a["name"])
     conn.execute(

@@ -221,11 +221,19 @@ def load_posts(conn: sqlite3.Connection, since: str) -> list[sqlite3.Row]:
 def write_events(conn: sqlite3.Connection, events: list[dict], since: str) -> int:
     """since 之后的公告事件整体替换（幂等），更早的不动。"""
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    # 正文里的预警日期可能早于重建起点（例如 12 月采集到 10 月旧预警），
+    # 仅按 start_day 删除会留下同 key 旧行，随后 INSERT 触发 UNIQUE 冲突。
+    keys = [event_key(ev) for ev in events]
     old = [r[0] for r in conn.execute(
         "SELECT id FROM bulletin_events WHERE start_day >= ?", (since,)).fetchall()]
-    for bid in old:
+    old += [r[0] for r in conn.execute(
+        "SELECT id FROM bulletin_events WHERE key IN (%s)" % ",".join("?" * len(keys)),
+        keys).fetchall()] if keys else []
+    for bid in set(old):
         conn.execute("DELETE FROM bulletin_posts WHERE bulletin_id=?", (bid,))
     conn.execute("DELETE FROM bulletin_events WHERE start_day >= ?", (since,))
+    if keys:
+        conn.execute("DELETE FROM bulletin_events WHERE key IN (%s)" % ",".join("?" * len(keys)), keys)
     for ev in events:
         k = event_key(ev)
         heat = sum((p.get("comments") or 0) + (p.get("likes") or 0) for p in ev["posts"])

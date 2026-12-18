@@ -41,6 +41,20 @@ try:
 except ImportError:  # 以包方式导入时
     from .textnorm import normalize_name as _norm_name
 
+# 影视解说/短剧识别（2026-12-17）：剧情帖不进归组池，防「火场追凶」这类
+# 短剧被关键词「太原 小区 火灾」抓回后冒充真实事件上报告（事件 822 事故）。
+try:
+    from fiction_filter import is_fiction_drama as _is_fiction
+except ImportError:
+    from .fiction_filter import is_fiction_drama as _is_fiction
+
+# 风险等级归一（2026-12-11）：reduce 二次归并会重写 risk，必须和落库口同一把尺子，
+# 否则分数型 risk 会从这条路径重新流回库里。
+try:
+    from event_lifecycle import norm_risk as _norm_risk
+except ImportError:
+    from .event_lifecycle import norm_risk as _norm_risk
+
 ROOT = Path(__file__).parent.parent
 DB_PATH = ROOT / "data" / "sentiment.db"
 
@@ -89,7 +103,7 @@ def load_posts(days: int, limit: int, window_start: str | None = None,
     rows = conn.execute(
         f"""
         SELECT p.id, p.platform, p.keyword, p.content, p.comment_count,
-               p.liked_count, p.published_at,
+               p.liked_count, p.published_at, p.nickname,
                a.sentiment, a.risk, a.topic, a.summary, p.is_local
         FROM posts p
         LEFT JOIN analyses a ON a.post_id = p.id
@@ -102,23 +116,103 @@ def load_posts(days: int, limit: int, window_start: str | None = None,
     conn.close()
 
     posts = []
+    fiction_n = 0
     for r in rows:
+        # 影视解说/短剧帖（如「豪宅火灾疑点重重…#火场追凶」）不进归组池：
+        # 它们靠关键词「太原 小区 火灾」被抓回，正文是剧情，冒充真实事件。
+        # 只看 content + nickname，不看 keyword（见 fiction_filter 设计说明）。
+        if _is_fiction(r[3] or "", r[7] or ""):
+            fiction_n += 1
+            continue
         c = re.sub(r"\s+", " ", r[3] or "").strip()
         posts.append({
             "id": r[0],
             "platform": r[1],
             "keyword": r[2],
             "content": c[:120],
-            "summary": re.sub(r"\s+", " ", r[10] or "").strip()[:100],
+            "nickname": r[7] or "",  # 剧情伪事件闸用（账号名带「剧」等强信号）
+            "summary": re.sub(r"\s+", " ", r[11] or "").strip()[:100],
             "comment_count": r[4] or 0,
             "liked_count": r[5] or 0,
             "published_at": (r[6] or "")[:10],
-            "sentiment": r[7] or "未知",
-            "risk": r[8] or "未知",
-            "topic": r[9] or "",
-            "is_local": r[11],
+            "sentiment": r[8] or "未知",
+            "risk": r[9] or "未知",
+            "topic": r[10] or "",
+            "is_local": r[12],
         })
+    if fiction_n:
+        print(f"[events] 影视解说/短剧过滤：{fiction_n} 帖未进归组池")
     return posts
+
+
+def _apply_scope_gate(events: list[dict], posts_by_id: dict) -> list[dict]:
+    """剔除非太原属地的事件（2026-12-16）。
+
+    为什么放在这里而不是在归组 prompt 里：模型对「外地」没有稳定判据，让它别归组
+    只是少一半，管不住；而且历史归组结果已经进库，prompt 改了对存量无效。放在
+    「归组完成 → 写台账」这一段，三条来帖路径（主归组/散帖兜底/单帖高热）一次覆盖，
+    并且剔除是**可解释**的：每条都打印判据，治理台能追。
+
+    口径（三级，越靠前越硬）：
+      ① event_scope()：事件名的太原证据 → 留；名称/place 里的外地地名 → 剔；
+      ② 都不确定时看成员帖：is_local 明确为 0 占比过半且属地帖 <2 条 → 剔；
+      ③ 仍不确定（含 is_local 全 NULL 的老帖）→ **留**。宁可漏放，不可错杀：
+         漏进来的下次还能靠 ①② 拦住，错杀掉的本地事件没人来找回。
+
+    被剔的事件不删帖子、不改 posts 表，只在 events.json 里不出现；下次跑批若判定
+    有变（例如补到了太原地点）会自然回来。
+    """
+    try:
+        from event_place import event_scope, event_scope_by_posts, LOCAL, NONLOCAL
+        from fiction_event_gate import is_fiction_event
+    except ImportError:
+        from .event_place import event_scope, event_scope_by_posts, LOCAL, NONLOCAL
+        from .fiction_event_gate import is_fiction_event
+
+    kept: list[dict] = []
+    dropped: list[tuple[str, str]] = []
+    for ev in events:
+        nm = str(ev.get("name") or "")
+        # 这里 ev 是**归组当场**的事件对象，还没有 name_latest（那要到下一次归组才写入库），
+        # 传 .get 只是让签名一致、不报错。真正的补证在存量/运行时路径上生效：
+        # event_lifecycle._judge_scope() 与 scripts/mark_event_scope.py 都会读库里的
+        # name_latest。归组当场的口径本来就该只看「此刻已知的名字」，不该为了口径统一
+        # 去反查上一版的名字。
+        verdict = event_scope(nm, ev.get("place") or "", ev.get("summary") or "",
+                              ev.get("keywords") or "", ev.get("name_latest") or "")
+        why = "事件地点"
+        # 2026-12-17 剧情伪事件闸：event_scope 第①档看名字带「太原」直接放行，
+        # 剧情帖没机会被成员帖判定拦下（822 就是这么进来的）。事件名带属地词、
+        # 本该放行时，再复核一次「整个事件像不像在演戏」。只看归组当场的 verdict，
+        # 不碰 event_scope 判出的「外地」结论。
+        if verdict == LOCAL:
+            pids = [str(x) for x in (ev.get("post_ids") or [])]
+            fp = [{"content": posts_by_id.get(p, {}).get("content") or "",
+                   "nickname": posts_by_id.get(p, {}).get("nickname") or ""} for p in pids]
+            meta = " ".join(str(ev.get(k) or "") for k in
+                            ("name", "name_latest", "summary", "keywords"))
+            bad, fwhy = is_fiction_event(meta, fp)
+            if bad:
+                verdict, why = NONLOCAL, f"剧情伪事件[{fwhy}]"
+        if verdict is None:
+            pids = [str(x) for x in (ev.get("post_ids") or [])]
+            loc = sum(1 for p in pids if posts_by_id.get(p, {}).get("is_local") == 1)
+            non = sum(1 for p in pids if posts_by_id.get(p, {}).get("is_local") == 0)
+            verdict = event_scope_by_posts(loc, non)
+            why = f"成员帖属地 太原{loc}/非太原{non}"
+        if verdict == NONLOCAL:
+            dropped.append((nm, why))
+            continue
+        kept.append(ev)
+
+    if dropped:
+        print(f"[events] 属地闸：剔除 {len(dropped)} 个非太原事件"
+              f"（保留 {len(kept)} 个）")
+        for nm, why in dropped[:12]:
+            print(f"    - {nm[:26]:28s} [{why}]")
+        if len(dropped) > 12:
+            print(f"    … 其余 {len(dropped) - 12} 条同上")
+    return kept
 
 
 def build_prompt(chunk, idx: int, total: int) -> list[dict]:
@@ -168,7 +262,16 @@ def build_prompt(chunk, idx: int, total: int) -> list[dict]:
         "没有可归组的事件则 events 为空数组。\n"
         "特别注意：「关键词」只是这条帖子被哪次搜索抓到的**检索词**（采集标签），"
         "不是帖子内容，**不是事件主体的证据**。事件名、owner、place 只能来自「内容」本身；"
-        "不要因为关键词里带「太原」就把外地事件写成太原事件，内容看不出属地就留空字符串。"
+        "不要因为关键词里带「太原」就把外地事件写成太原事件，内容看不出属地就留空字符串。\n"
+        "属地范围：本系统的服务范围是**太原市**（含小店/迎泽/杏花岭/尖草坪/万柏林/"
+        "晋源六城区及清徐/阳曲/娄烦/古交）。内容是外地事的**不要归组**，宁可漏过：\n"
+        "  - 发生在山西省内其他地市（大同、吕梁、晋中、运城、临汾、长治、晋城、"
+        "忻州、朔州、阳泉）的，属外地；\n"
+        "  - 发生在山西省外的，属外地；\n"
+        "  - 但省域级政策/气象预警（如「山西多地降雪预警」「山西文旅新规」）"
+        "若覆盖太原、或正文提到太原，可以归组；\n"
+        "  - 太原人在外地遇到的事（如「太原司机在库尔勒」），若事件本身在太原落地"
+        "（返并、由太原部门处理）可归组，纯粹发生在异地的不要归组。"
         % (idx, total, len(chunk))
     )
     return [
@@ -402,7 +505,7 @@ def reduce_events(evs: list[dict], posts_by_id: dict) -> list[dict]:
                 "post_count": len(pids),
                 "total_comments": sum(posts_by_id.get(pid, {}).get("comment_count", 0) for pid in pids),
                 "sentiment": (str(item.get("sentiment") or base["sentiment"]))[:10],
-                "risk": (str(item.get("risk") or base["risk"]))[:10],
+                "risk": _norm_risk(item.get("risk") or base.get("risk")),
                 "summary": (str(item.get("summary") or base["summary"]))[:200],
                 "suggestion": (str(item.get("suggestion") or base["suggestion"]))[:200],
                 # reduce 会重起名字，身份要素必须跟着走（2026-12-09），否则落库时
@@ -615,6 +718,13 @@ def main() -> int:
         print(f"[events] 散帖兜底归组：{len(_left)} 个事件，"
               f"收编 {sum(e['post_count'] for e in _left)} 帖")
         merged = merged + _left
+
+    # 属地闸（2026-12-16）：此前只在「单帖高热补入」一处拦 is_local=0（2026-12-08），
+    # 主归组与散帖兜底两条路径完全没拦——河南滑县食堂、大同兽药猪肉、汾酒男篮这类
+    # 成员帖 100% 非属地的事件天天进台账（12 月实测每天 2~7 条）。这里改成在
+    # 「进台账之前」统一判定一次，三条路径一视同仁，且不依赖单帖的帖级标记。
+    # 判定用事件级地名证据（event_place.event_scope）+ 成员帖占比兜底，口径见该模块。
+    merged = _apply_scope_gate(merged, posts_by_id)
 
     # 生命周期归属（2026-10-27）：把本期归组结果并入事件台账（events / event_posts /
     # event_days）。三级匹配——帖子重叠 > 名称相似 > LLM 语义判定，命中即延续已有事件

@@ -115,6 +115,7 @@ def select_events(conn, ws: str, we: str, limit: int) -> list[dict]:
              JOIN event_posts ep ON ep.event_id = ev.id
              JOIN posts p ON p.id = ep.post_id
             WHERE p.published_at >= ? AND p.published_at < ?
+              AND COALESCE(ev.scope,-1) <> 0
             GROUP BY ev.id
            HAVING win_posts >= 2 OR ev.risk LIKE '高%' OR ev.risk LIKE '中%'
             ORDER BY CASE WHEN ev.risk LIKE '高%' THEN 0

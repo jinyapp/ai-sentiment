@@ -140,7 +140,9 @@ def build(conn: sqlite3.Connection, day: str, days: int = 7, drill: bool = False
     ev_rows = conn.execute(
         """SELECT ep.event_id, ep.post_id, p.content
              FROM event_posts ep JOIN posts p ON p.id = ep.post_id
-            WHERE p.published_at >= ? AND p.published_at < ?""",
+             JOIN events e ON e.id = ep.event_id
+            WHERE p.published_at >= ? AND p.published_at < ?
+              AND COALESCE(e.scope,-1) <> 0""",   # 非属地事件不归区（2026-12-17，事件822剧情帖混入）
         (start, end_excl)).fetchall()
     ev_posts: dict[int, list[str]] = {}
     for r in ev_rows:

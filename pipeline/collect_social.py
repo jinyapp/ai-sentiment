@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -31,6 +32,7 @@ import risk_control as rc_ctl  # noqa: E402  (B.1 节流/熔断统一策略，co
 import platform_switch  # noqa: E402  (config/platforms.yaml 平台停采开关，2026-10-22)
 import tab_sweeper  # noqa: E402  (CDP 残留标签清扫，2026-10-22 流量复盘)
 from db import get_conn, insert_post, insert_comment, bump_post_stats, log_run  # noqa: E402
+from bilibili_ids import bv_url  # noqa: E402  (av↔BV 换算，detail 直采只认 BV)
 
 ROOT = Path(__file__).resolve().parent.parent
 MC_DIR = ROOT / "vendor" / "MediaCrawler"
@@ -114,7 +116,8 @@ def xhs_logged_in() -> bool | None:
     try:
         r = subprocess.run([str(MC_PY), str(state_py), "--json", "--reload-on-unknown"],
                            cwd=str(ROOT), capture_output=True, text=True,
-                           timeout=120, env={**os.environ, **_tmp_env()})
+                           encoding="utf-8", errors="replace", timeout=120,
+                           env={**os.environ, **_tmp_env(), "PYTHONIOENCODING": "utf-8"})
     except (subprocess.TimeoutExpired, OSError) as e:
         print(f"[xhs] 登录态检测失败（不阻断）：{e}")
         return None
@@ -134,6 +137,42 @@ def xhs_logged_in() -> bool | None:
     if v is True or v is False:
         return v
     return None
+
+
+# 2026-12-14 接入：这四个平台的点击登录态走 CDP 专用 Chrome，采前需判活（见 crawl()）。
+_LOGIN_GATED_PLATFORMS = ("bili", "zhihu", "ks", "tieba")
+
+
+def _platform_logged_in(platform: str) -> bool | None:
+    """B站/知乎/快手/贴巴的登录态（2026-12-14）。
+
+    为什么要判：MediaCrawler 的 start() 在 pong() 为假时会走 login_by_qrcode()，
+    二维码在后台 Chrome 没人扫 → 每片空等约 10 分钟才抛错，整批拖死。
+    这里直接读 CDP Chrome 的登录 cookie（scripts/platform_login_state.py，不开页）：
+      返回 True 已登录 / False 未登录 / None 未知（CDP 不在、读不到）。
+    None 时不阻断（按老路跑，可能走扫码等待）——与 xhs_logged_in 的语义一致。
+    需要 MediaCrawler venv（playwright），故走子进程。
+    """
+    state_py = ROOT / "scripts" / "platform_login_state.py"
+    if not (MC_PY.exists() and state_py.exists()):
+        return None
+    try:
+        r = subprocess.run([str(MC_PY), str(state_py), "--platform", platform, "--json"],
+                           cwd=str(ROOT), capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=90,
+                           env={**os.environ, **_tmp_env(), "PYTHONIOENCODING": "utf-8"})
+    except (subprocess.TimeoutExpired, OSError) as e:
+        print(f"[{platform}] 登录态检测失败（不阻断）：{e}")
+        return None
+    seg = (r.stdout or "").strip().splitlines()
+    if not seg:
+        return None
+    try:
+        d = json.loads(seg[-1])
+    except json.JSONDecodeError:
+        return None
+    v = d.get("logged_in")
+    return v if isinstance(v, bool) else None
 
 
 def _cdp_env(platform: str) -> dict | None:
@@ -184,7 +223,16 @@ def _is_local_proxy(url: str) -> bool:
 
 
 def _local_proxy_alive(url: str, timeout: float = 1.5) -> bool:
-    """本机代理端口能否连上（手机流量分流代理，见 pipeline/netbind.py）。"""
+    """本机代理端口能连上，且它绑定的手机源地址仍在位。
+
+    2026-12-15：只判端口会漏掉「僵尸代理」——监听活着、TCP 握手成功，但启动时冻结的
+    源地址（如热点断了之后的 172.20.10.8）早已失效，每条转发都在出站那步抛 OSError，
+    客户端只看到 RemoteDisconnected。当天 7891 就是这个状态：requests=0，而批次以为
+    出口正常，把所有平台都推到了这条死代理后面。
+
+    判据用 netbind_stats.json 里记的绑定 IP 与当前网卡比对，零网络开销。
+    读不到 stats 就只按端口判（老代理/刚起的两秒窗口，宁可放过也不要误杀）。
+    """
     try:
         from urllib.parse import urlsplit
 
@@ -192,8 +240,40 @@ def _local_proxy_alive(url: str, timeout: float = 1.5) -> bool:
         host, port = u.hostname or "127.0.0.1", u.port or 80
         with socket.create_connection((host, port), timeout) as s:
             s.close()
-        return True
     except OSError:
+        return False
+
+    try:
+        bound = (json.loads((ROOT / "logs" / "netbind_stats.json")
+                            .read_text(encoding="utf-8")).get("phone_ip") or "").strip()
+    except Exception:
+        return True
+    if not bound:
+        return True
+    try:
+        import netbind
+
+        cur = netbind.phone_ip()
+    except Exception:
+        return True
+    if cur is None:
+        return False                      # 手机网卡不在 → 这条代理已无出口
+    return cur == bound
+
+
+def _kill_stale_proxy() -> bool:
+    """结束 logs/netbind.pid 里那个进程（僵尸代理占着端口会让新进程 bind 失败）。"""
+    try:
+        pid = int((ROOT / "logs" / "netbind.pid").read_text(encoding="ascii").strip())
+    except Exception:
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+        time.sleep(0.8)
+        return True
+    except Exception as exc:
+        code = getattr(exc, "winerror", None) or getattr(exc, "errno", None) or "?"
+        print(f"[net] 结束旧代理 pid={pid} 失败：{type(exc).__name__} {code}")
         return False
 
 
@@ -211,6 +291,17 @@ def _ensure_local_proxy(url: str) -> bool:
     if url in _SPAWN_TRIED:
         return False
     _SPAWN_TRIED.add(url)
+    # 端口还占着却判不健康 = 僵尸，先收掉，否则下面 Popen 起来的进程 bind 会失败
+    try:
+        from urllib.parse import urlsplit as _us
+
+        _u = _us(str(url))
+        with socket.create_connection((_u.hostname or "127.0.0.1", _u.port or 7891), 1.0) as _s:
+            _s.close()
+        print(f"[net] 本地代理端口开着但不可用（源地址已失效）→ 收掉僵尸进程后重起")
+        _kill_stale_proxy()
+    except OSError:
+        pass
     try:
         from urllib.parse import urlsplit
 
@@ -324,11 +415,17 @@ MC_RUN_TIMEOUT = 6 * 3600
 DETAIL_PROFILE = "detail"
 # 平台级覆盖（2026-12-08）：微博评论端点比抖音更敏感，单独再降一档
 # （8 帖/片、28s/帖、片间 300s）。没列出的平台仍走 DETAIL_PROFILE。
+# 2026-12-14 接入四平台：B站/知乎评论端点同样敏感，先沿用 detail 档；
+# 未单独收紧（无实测数据前不盲目加码，等真跑出风控信号再降速）。
 DETAIL_PROFILE_BY_PLATFORM = {"wb": "detail_wb", "dy": "detail_dy"}
 
 # --platform 短名 -> jsonl 目录名（MediaCrawler AsyncFileWriter 的 platform 字符串；
 # tt=今日头条走自带 pipeline/toutiao.py 无登录搜索，目录名与短名一致）
-PLATFORM_DIR = {"wb": "weibo", "xhs": "xhs", "dy": "douyin", "tt": "tt"}
+# 2026-12-14 接入 B站/知乎/快手/贴吧：目录名取自各平台 store/*_store_impl.py 里
+# AsyncFileWriter(platform="…") 的硬编码值（bili 用 "bili" 不是 "bilibili"；
+# ks 短名对 "kuaishou"）。改错这里 → ingest 读不到 jsonl，表现为「采集完新增 0」。
+PLATFORM_DIR = {"wb": "weibo", "xhs": "xhs", "dy": "douyin", "tt": "tt",
+                "bili": "bili", "zhihu": "zhihu", "ks": "kuaishou", "tieba": "tieba"}
 
 
 def _int(v) -> int:
@@ -489,6 +586,17 @@ def crawl(platform: str, keywords=None, max_comments: int | None = None,
         st.update({"chunks_skipped": len(chunks), "markers": ["登录已过期"],
                    "breaker_tripped": True, "skip_reason": "xhs_not_logged_in"})
         set_risk_cooldown(platform, "登录已过期")
+        return 4
+
+    # 2026-12-14：B站/知乎/快手/贴吧 采前判活。这几个平台的 core.start() 在
+    # `pong()` 为假时会走 login_by_qrcode()，而二维码在无头/后台 Chrome 没人扫 →
+    # 每片要空等约 10 分钟（check_login_state 600×1s）才抛错，整批被拖死。
+    # 明确判一次登录 cookie，未登录直接跳过并写明原因（不写冷却：不是风控，是没登录）。
+    if platform in _LOGIN_GATED_PLATFORMS and not _platform_logged_in(platform):
+        print(f"[{platform}] CDP Chrome 里**未登录**该平台 → 跳过本平台采集；"
+              f"请跑 scripts\\platform_login.py --platform {platform} 扫码后重跑")
+        st.update({"chunks_skipped": len(chunks), "markers": [],
+                   "breaker_tripped": False, "skip_reason": f"{platform}_not_logged_in"})
         return 4
 
     for i, chunk in enumerate(chunks):
@@ -659,6 +767,14 @@ def _mc_run_once(platform: str, kws: list[str], max_comments: int | None,
             # 批次窗口最长 24h（full），取 ONE_DAY=1 覆盖；窗口剪枝仍是最终守门人。
             env["MC_PUBLISH_TIME_TYPE"] = "1"
             print("[crawl] 平台=dy: 发布时限=1天（MC_PUBLISH_TIME_TYPE 注入）")
+        if platform == "bili":
+            # 2026-12-14：B站 搜索默认 order=DEFAULT（综合排序），搜「太原」召回的是
+            # 好几年前的爆款（实测 20 帖里最新的一条也是 5 天前），当日窗内新帖进不来，
+            # bili 会长期 0 产出、白占一轮平台时间。改为 pubdate（最新发布）——
+            # 与 xhs 的 MC_XHS_SORT_TYPE=time_descending、dy 的 MC_PUBLISH_TIME_TYPE=1 同思路。
+            # 窗口剪枝仍是最终守门人（宽召回不会污染报告）。
+            env["MC_BILI_SEARCH_ORDER"] = "pubdate"
+            print("[crawl] 平台=bili: 搜索排序=最新发布（MC_BILI_SEARCH_ORDER 注入）")
         if platform == "xhs":
             # 2026-10-21：xhs_config.SORT_TYPE 原为 popularity_descending（最热）→ 搜「太原」
             # 只召回历史爆款（corner_tag 显示 10-13/3天前），新帖进不了窗口，[ingest] xhs 长期 0。
@@ -744,7 +860,11 @@ _RISK_MARKERS = ("461", "216", "blocked", "captcha", "登录已过期", "datafet
 # 冷却时长按平台分级：xhs 461/216 最重（216=账号级→当日停跑到次日 00:00）；
 # wb blocked 常为评论端点软封/空帖误报 → 短冷却；dy 中。
 RISK_COOLDOWN_FILE = ROOT / "logs" / "risk_cooldown.json"
-_COOLDOWN_H = {"xhs": 24.0, "wb": 2.0, "dy": 4.0}
+# 2026-12-14 接入四平台：B站/知乎/快手/贴吧默认 4h（与 dy 同档，未实测前不激进）。
+# 这些平台没有 xhs 那种「461 验证页 = 账号级风控需人工过滑块」的已知模式，
+# 命中登录失效/频率限制时 4h 冷却足够，不占用整日停跑。
+_COOLDOWN_H = {"xhs": 24.0, "wb": 2.0, "dy": 4.0,
+               "bili": 4.0, "zhihu": 4.0, "ks": 4.0, "tieba": 4.0}
 # xhs 2026-12-04 由 4h 提到 24h：461 落的是**验证页**（verifyBiz=461），属账号级风控，
 # 4 小时连滑块都没人过就自动解冻，第二天接着撞——实测 12-03/12-04 连续两天同一枚会话被拦。
 # 账号恢复只能靠人工过验证，冷却的职责是「别在坏号上继续打」，所以给足 24h。
@@ -828,14 +948,36 @@ def last_risk_marker(platform: str, prefix: str = "crawl") -> str | None:
     # 09-15 修正：只在 WARNING/ERROR 级日志行里找标记。此前对整段做子串匹配，
     # 而成功采集时 INFO 行会打印帖/评论 JSON，creator_hash/计数字段可能恰好
     # 包含 "461" 等子串（实测 creator_hash '461b652b…' 触发假 461 → 误设 4h 冷却）。
-    # 真实风控信号（461/216/blocked/登录已过期/datafetcherror）恒出现在
-    # MediaCrawler WARNING/ERROR 行或 RetryError/Traceback 块里。
+    # 12-17 再修：只判断「行里有没有 error 字样」还不够——实测 00:16 那次 216 熔断
+    # 是纯误报，命中的是一条 **INFO** 行：
+    #   `Search notes response: {... user: {nickname: 'ERROR 404' ... cover: {height: 2160} ...}`
+    # 昵称恰好叫「ERROR 404」+ 图片高 2160（216 是它的前缀）→ 判成「ERROR 行含 216」，
+    # 直接把账号熔断到次日 00:00。该段日志真实告警只有 1 条 CDP 重连，12 次搜索全
+    # `has_more: True` 正常。两条修正：
+    #   ① 认**日志级别字段**（`MediaCrawler WARNING (` / `MediaCrawler ERROR (` /
+    #      Traceback 块），不认正文里出现的 error 字样；
+    #   ② 数字标记用**词边界**匹配，`2160` / `4616` 不算 216 / 461，且逐个标记
+    #      独立校验（否则看到 216 会误报成 461）。
+    # 注意日志级别的实际写法是 `MediaCrawler ERROR (core.py:300)`——级别词后面跟的是
+    # 模块名括号，不是 `(ERROR)`。第一版按 `(ERROR)` 写导致真风控全漏，已改。
+    _LEVEL_RE = re.compile(r"MediaCrawler (?:WARNING|ERROR|CRITICAL) \(")
+    _NUM_MARK_RE = {m: re.compile(rf"(?<![0-9]){m}(?![0-9])")
+                    for m in _RISK_MARKERS if m.isdigit()}
+    in_tb = False
     for line in seg.splitlines():
         low = line.lower()
-        if ("error" not in low) and ("warning" not in low) and "traceback" not in low:
+        is_level = bool(_LEVEL_RE.search(line))
+        if line.lstrip().startswith("Traceback (most recent call last)"):
+            in_tb = True
+        elif is_level:
+            in_tb = False
+        if not (is_level or in_tb):
             continue
         for m in _RISK_MARKERS:
-            if m in low:
+            if m.isdigit():
+                if _NUM_MARK_RE[m].search(line):
+                    return m
+            elif m in low:
                 return m
     return None
 
@@ -939,8 +1081,8 @@ def crawl_by_ids(platform: str, id_or_urls: list[str],
             if sub_comments:
                 env["MC_ENABLE_GET_SUB_COMMENTS"] = "1"
                 env["MC_MAX_SUB_COMMENT_PAGES"] = str(int(
-                    (rc_ctl.section("comments").get("tiers") or {})
-                    .get("paging", {}).get("max_sub_comment_pages", 3)))
+                    (rc_ctl.section("comments").get("paging") or {})
+                    .get("max_sub_comment_pages", 3)))
             try:
                 r = subprocess.run(cmd, cwd=MC_DIR, stdout=lf, stderr=subprocess.STDOUT,
                                    timeout=t_s, env=env)
@@ -1008,45 +1150,116 @@ def crawl_by_ids(platform: str, id_or_urls: list[str],
 
 
 def _map_post(platform: str, d: dict) -> dict | None:
-    """微博/小红书用 note_id，抖音用 aweme_id；无 ID 返回 None（跳过）。"""
-    pid = str(d.get("note_id") or d.get("aweme_id") or d.get("id") or "").strip()
+    """把各平台 jsonl 的一行归一成 posts 表字段；无 ID 返回 None（跳过）。
+
+    字段差异（2026-12-14 接入四平台时按 store/*_store_impl.py 的实际落盘字段核对）：
+      wb/xhs   : note_id, content/desc/text, note_url, attitudes/reposts
+      dy       : aweme_id, desc, aweme_url
+      bili     : video_id, title+desc, pubdate(epoch秒), like, reply(评论数), share, video_url
+      zhihu    : content_id, content_text(+title/desc), created_time(epoch秒),
+                 voteup_count(赞), comment_count, content_url
+      ks       : video_id, title/desc(=caption), timestamp(epoch毫秒/秒), realLikeCount, video_url
+      tieba    : note_id, title+desc, note_url, publish_time("YYYY-MM-DD HH:MM:SS" 字符串),
+                 total_replay_num(回复数)
+    """
+    pid = str(d.get("note_id") or d.get("aweme_id") or d.get("video_id")
+              or d.get("content_id") or d.get("id") or "").strip()
     if not pid:
         return None
-    content = (d.get("content") or d.get("desc") or d.get("text") or "").strip()
-    title = (d.get("title") or "").strip()
-    if title and title != content:
-        content = f"{title}\n{content}".strip()
+
+    if platform == "bili":
+        content = "\n".join(x for x in ((d.get("title") or "").strip(),
+                                        (d.get("desc") or "").strip()) if x).strip()
+        # URL 规范化到 BV 形态（2026-12-14）：B站 落盘的是 `/video/av{aid}`，而 detail
+        # 直采的入参解析只认 `/video/BV…`（见 pipeline/bilibili_ids.py 头部说明）。
+        # 存 BV 链接后，热帖刷新/评论补齐都能直接喂 posts.url，不必再转。
+        url = bv_url(d.get("video_url") or d.get("url") or pid) \
+            or d.get("video_url") or d.get("url")
+        liked = d.get("liked_count")
+        cmt = d.get("video_comment", d.get("comment_count"))
+        shr = d.get("video_share_count", d.get("share_count"))
+        ts = d.get("create_time") or d.get("pubdate")
+    elif platform == "zhihu":
+        content = "\n".join(x for x in ((d.get("title") or "").strip(),
+                                        (d.get("content_text") or d.get("desc") or "").strip()) if x).strip()
+        url = d.get("content_url") or d.get("url")
+        liked = d.get("voteup_count", d.get("liked_count"))
+        cmt = d.get("comment_count")
+        shr = d.get("share_count")
+        ts = d.get("created_time") or d.get("create_time")
+    elif platform == "ks":
+        content = "\n".join(x for x in ((d.get("title") or "").strip(),
+                                        (d.get("desc") or "").strip()) if x).strip()
+        if not content:
+            content = (d.get("caption") or "").strip()
+        url = d.get("video_url") or d.get("url")
+        liked = d.get("liked_count")
+        cmt = d.get("comment_count")  # 快手内容行无评论数，留空（评论数由评论表另计）
+        shr = d.get("share_count")
+        ts = d.get("create_time") or d.get("timestamp")
+    elif platform == "tieba":
+        content = "\n".join(x for x in ((d.get("title") or "").strip(),
+                                        (d.get("desc") or "").strip()) if x).strip()
+        url = d.get("note_url") or d.get("url")
+        liked = d.get("liked_count")
+        cmt = d.get("total_replay_num", d.get("comment_count"))
+        shr = d.get("share_count")
+        ts = d.get("publish_time") or d.get("create_time")
+    else:  # wb / xhs / dy / tt —— 原逻辑不变
+        content = (d.get("content") or d.get("desc") or d.get("text") or "").strip()
+        title = (d.get("title") or "").strip()
+        if title and title != content:
+            content = f"{title}\n{content}".strip()
+        url = d.get("note_url") or d.get("aweme_url") or d.get("url") or d.get("source")
+        liked = d.get("liked_count", d.get("like_count", d.get("attitudes_count", 0)))
+        cmt = d.get("comments_count", d.get("comment_count", 0))
+        shr = d.get("shared_count", d.get("share_count", d.get("reposts_count", 0)))
+        ts = (d.get("create_date_time") or d.get("create_time")
+              or d.get("time") or d.get("publish_time"))
+
     return {
         "id": f"{platform}:{pid}",
         "platform": platform,
         "keyword": d.get("source_keyword"),
         "content": content,
-        "nickname": d.get("nickname"),
+        "nickname": d.get("nickname") or d.get("user_nickname"),
         "author_hash": d.get("creator_hash") or d.get("user_id"),
-        "url": d.get("note_url") or d.get("aweme_url") or d.get("url") or d.get("source"),
-        "liked_count": _int(d.get("liked_count", d.get("like_count", d.get("attitudes_count", 0)))),
-        "comment_count": _int(d.get("comments_count", d.get("comment_count", 0))),
-        "share_count": _int(d.get("shared_count", d.get("share_count", d.get("reposts_count", 0)))),
-        "published_at": _norm_ts(d.get("create_date_time") or d.get("create_time") or d.get("time") or d.get("publish_time")),
+        "url": url,
+        "liked_count": _int(liked),
+        "comment_count": _int(cmt),
+        "share_count": _int(shr),
+        "published_at": _norm_ts(ts),
         "raw_json": json.dumps(d, ensure_ascii=False),
     }
 
 
 def _map_comment(platform: str, d: dict) -> dict | None:
+    """把各平台评论 jsonl 归一。评论的帖子外键字段各平台不同：
+      wb/xhs: note_id | dy: aweme_id | bili/ks: video_id | zhihu: content_id | tieba: note_id
+    时间字段：wb/xhs/dy 用 create_time/时间串；bili/ks 用 create_time；
+             zhihu 用 publish_time；tieba 用 publish_time（字符串）。"""
     cid = str(d.get("comment_id") or d.get("id") or "").strip()
-    # 微博/小红书用 note_id 关联帖子，抖音用 aweme_id
-    note_id = str(d.get("note_id") or d.get("aweme_id") or "").strip()
+    note_id = str(d.get("note_id") or d.get("aweme_id") or d.get("video_id")
+                  or d.get("content_id") or "").strip()
     if not cid or not note_id:
         return None
+    if platform in ("bili", "ks"):
+        ts = d.get("create_time") or d.get("timestamp")
+    elif platform in ("zhihu", "tieba"):
+        ts = d.get("publish_time") or d.get("create_time")
+    else:
+        ts = (d.get("create_date_time") or d.get("create_time")
+              or d.get("time") or d.get("publish_time"))
     return {
         "id": f"{platform}:{cid}",
         "post_id": f"{platform}:{note_id}",
         "platform": platform,
         "content": (d.get("content") or d.get("text") or "").strip(),
-        "nickname": d.get("nickname"),
-        "liked_count": _int(d.get("comment_like_count", d.get("like_count", d.get("liked_count", 0)))),
-        "parent_id": d.get("parent_comment_id") or None,
-        "published_at": _norm_ts(d.get("create_date_time") or d.get("create_time") or d.get("time") or d.get("publish_time")),
+        "nickname": d.get("nickname") or d.get("user_nickname"),
+        "liked_count": _int(d.get("comment_like_count", d.get("like_count",
+                            d.get("liked_count", 0)))),
+        "parent_id": (d.get("parent_comment_id") or d.get("parent") or None) or None,
+        "published_at": _norm_ts(ts),
         "raw_json": json.dumps(d, ensure_ascii=False),
     }
 

@@ -39,10 +39,18 @@ h1{font-size:16px;margin:6px 0 2px;font-weight:600}
 .kpi .v small{font-size:12px;color:var(--ink-3);font-weight:400;font-family:var(--sans)}
 .kpi.bad .v{color:var(--neg)}
 .kpi.warn .v{color:var(--warn)}
+/* 表格（2026-12-14）：表头与数字列同列对齐 + 淡斑马纹。
+   数字 td 带 class="num"；tbl() 会把首行出现 num 的列在表头也标 num，
+   于是「当日」「rc」这类表头与下方数字一起右对齐，不再错位。 */
 table{width:100%;border-collapse:collapse;font-size:12.5px}
-th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line)}
+thead th{background:var(--panel-2);border-bottom:1px solid var(--line-strong)}
+th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);
+  vertical-align:middle;line-height:1.45}
 th{color:var(--ink-3);font-weight:500;font-size:11.5px;letter-spacing:.3px;white-space:nowrap}
-td.num{font-family:var(--mono);text-align:right;white-space:nowrap}
+td.num,th.num{font-family:var(--mono);text-align:right;white-space:nowrap;
+  font-variant-numeric:tabular-nums}
+tbody tr:nth-child(even){background:var(--panel-2)}
+tbody tr:hover{background:#f2f0ea}
 tr:last-child td{border-bottom:0}
 .tag{display:inline-block;padding:1px 7px;border-radius:20px;font-size:11.5px;
   background:var(--neu-soft);color:var(--neu)}

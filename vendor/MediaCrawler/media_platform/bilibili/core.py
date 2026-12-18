@@ -39,6 +39,26 @@ from playwright.async_api import (
 )
 from playwright._impl._errors import TargetClosedError
 
+
+def _bili_search_order():
+    """ai-sentiment 补丁（2026-12-14）：搜索排序可由 MC_BILI_SEARCH_ORDER 覆盖。
+
+    取值见 media_platform/bilibili/field.py 的 SearchOrderType.value：
+    ""=综合 | pubdate=最新发布 | click=最多播放 | dm=最多弹幕 | stow=最多收藏。
+    非法/未设置 → 综合排序（厂商原行为）。
+    """
+    from media_platform.bilibili.field import SearchOrderType
+
+    raw = (os.getenv("MC_BILI_SEARCH_ORDER", "") or "").strip()
+    if not raw:
+        return SearchOrderType.DEFAULT
+    for t in SearchOrderType:
+        if t.value == raw:
+            return t
+    utils.logger.warning(
+        f"[BilibiliCrawler] 忽略未知 MC_BILI_SEARCH_ORDER={raw!r}，回退综合排序")
+    return SearchOrderType.DEFAULT
+
 import config
 from base.base_crawler import AbstractCrawler
 from proxy.proxy_ip_pool import IpInfoModel, create_ip_pool
@@ -206,7 +226,12 @@ class BilibiliCrawler(AbstractCrawler):
                     keyword=keyword,
                     page=page,
                     page_size=bili_limit_count,
-                    order=SearchOrderType.DEFAULT,
+                    # ai-sentiment 补丁（2026-12-14）：原写死 SearchOrderType.DEFAULT（综合排序），
+                    # 搜「太原」召回的全是几年前的爆款视频，当日窗内新帖进不来 → bili 恒 0 产出。
+                    # 改由 MC_BILI_SEARCH_ORDER 覆盖（pubdate=最新），未设置时保持 DEFAULT，
+                    # 手动 `uv run main.py` 行为不变。同 xhs 的 MC_XHS_SORT_TYPE / dy 的
+                    # MC_PUBLISH_TIME_TYPE，见 patches/media_crawler_bili_search_order.md。
+                    order=_bili_search_order(),
                     pubtime_begin_s=0,  # Publish date start timestamp
                     pubtime_end_s=0,  # Publish date end timestamp
                 )

@@ -972,6 +972,13 @@ topics:
     - xhs
     - dy
     - tt
+    # 2026-12-14 接入 B站/知乎/快手/贴吧（MediaCrawler --platform 短名；
+    # ks=Kuaishou、bili=Bilibili）。四个平台均需扫码登录态（CDP 专用 Chrome），
+    # 登录后用 scripts/platform_login.py 引导。未登录时批次会跳过并写冷却，不影响其它平台。
+    - bili
+    - zhihu
+    - ks
+    - tieba
     morning_top_n: 10
     max_posts_per_topic: 50
     max_comments_per_post: 10

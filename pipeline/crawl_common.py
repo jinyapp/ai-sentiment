@@ -33,6 +33,7 @@ if str(PIPE) not in sys.path:
     sys.path.insert(0, str(PIPE))
 
 import platform_switch  # noqa: E402  (config/platforms.yaml 平台停采开关，2026-10-22)
+from bilibili_ids import bv_url  # noqa: E402  (B站 detail 只认 BV，见 pipeline/bilibili_ids.py)
 from db import get_hot_articles, log_run  # noqa: E402
 from keyword_utils import load_wordlist, load_wordlib  # noqa: E402
 
@@ -53,6 +54,13 @@ LOCK_STALE_HOURS = 2.0
 FULL_MAX_HOURS = 8.0
 FULL_SOFT_MAX_HOURS = 6.5
 
+# 热帖刷新「无收益自动收窄」（2026-12-15，见 _hot_refresh_cap）：
+# 连续 _NOYIELD_PATIENCE 次台账 new_comments 全为 0 → 该平台名额降到 _CAP_WHEN_DRY，
+# 刷出评论即恢复。取 3 次（约 3 天）：一天为 0 可能是偶然（帖子确实没新评论），
+# 3 天连续为 0 才是「这批帖不会再长出评论」的稳定信号，同时避免误伤刚爆出来的事件。
+_NOYIELD_PATIENCE = 3
+_CAP_WHEN_DRY = 8
+
 # 锁心跳：合法长任务（03:00 全量 3 平台 + 热帖刷新可达 8~12h）期间持续刷新锁文件
 # mtime，避免超过 LOCK_STALE_HOURS 后被 15:00 增量误判为 stale 并覆盖 → 双
 # MediaCrawler 并行（2026-08-28 P0-3）。进程崩溃/被强杀时守护线程随之终止，
@@ -65,6 +73,9 @@ _HEARTBEAT_INTERVAL = 60.0
 _heartbeat_thread: threading.Thread | None = None
 _heartbeat_stop = threading.Event()
 _lock_started: str | None = None
+# 2026-12-10 按平台拆锁试点（运维笔记 #81/#82）：支持同一进程同时持有多把锁。
+# label -> (锁文件路径, 开始时间)。心跳线程统一遍历刷新 mtime，不再绑定单一路径。
+_held_locks: dict[str, tuple[Path, str]] = {}
 
 
 # ---------------- 锁主人存活探测（运维笔记 #52） ----------------
@@ -165,8 +176,8 @@ def lock_owner_alive(content: str) -> bool | None:
         return None
 
 
-def _write_lock(label: str, started: str) -> None:
-    LOCK_FILE.write_text(
+def _write_lock(label: str, started: str, path: Path | None = None) -> None:
+    (path or LOCK_FILE).write_text(
         f"pid={os.getpid()} label={label} started={started} "
         f"last_hb={datetime.now():%Y-%m-%d %H:%M:%S}\n", encoding="utf-8")
 
@@ -186,24 +197,33 @@ def full_soft_stop_hit() -> bool:
     return (datetime.now() - started_dt).total_seconds() / 3600.0 > FULL_SOFT_MAX_HOURS
 
 
-def _heartbeat_loop(label: str, started: str) -> None:
-    started_dt = datetime.strptime(started, "%Y-%m-%d %H:%M:%S")
+def _heartbeat_loop() -> None:
+    """统一心跳线程：遍历 _held_locks 逐个刷新 mtime（2026-12-10 多锁改造）。
+
+    原先只服务一把锁，参数由 acquire_lock 传入；改为读全局字典后，同一进程
+    可以同时持有全局锁和若干平台锁，不会互相覆盖心跳线程。
+    """
     while not _heartbeat_stop.wait(_HEARTBEAT_INTERVAL):
-        # 看门狗：全量超 FULL_MAX_HOURS 自杀，避免超长停滞饿死后续批次
-        if label == "full":
-            elapsed_h = (datetime.now() - started_dt).total_seconds() / 3600.0
-            if elapsed_h > FULL_MAX_HOURS:
-                sys.stderr.write(
-                    f"[watchdog] 全量已运行 {elapsed_h:.1f}h > {FULL_MAX_HOURS:g}h，"
-                    f"强制自杀释放锁\n")
-                os._exit(130)
-        try:
-            _write_lock(label, started)
-        except OSError:
-            pass  # 锁文件被外部删除：不重试，等下次心跳/正常释放
+        for label, (path, started) in list(_held_locks.items()):
+            # 看门狗：全量超 FULL_MAX_HOURS 自杀，避免超长停滞饿死后续批次
+            if label == "full":
+                try:
+                    elapsed_h = (datetime.now() - datetime.strptime(
+                        started, "%Y-%m-%d %H:%M:%S")).total_seconds() / 3600.0
+                except ValueError:
+                    elapsed_h = 0.0
+                if elapsed_h > FULL_MAX_HOURS:
+                    sys.stderr.write(
+                        f"[watchdog] 全量已运行 {elapsed_h:.1f}h > {FULL_MAX_HOURS:g}h，"
+                        f"强制自杀释放锁\n")
+                    os._exit(130)
+            try:
+                _write_lock(label, started, path)
+            except OSError:
+                pass  # 锁文件被外部删除：不重试，等下次心跳/正常释放
 
 
-def acquire_lock(label: str) -> None:
+def acquire_lock(label: str, path: Path | None = None) -> None:
     """运行互斥（计划任务无人值守保护）。
 
     锁文件存在，且「主人进程存活（或不可判定）」并在 LOCK_STALE_HOURS 内
@@ -217,14 +237,18 @@ def acquire_lock(label: str) -> None:
     正常超时应先由软停 FULL_SOFT_MAX_HOURS（6.5h）收尾采集步进分析/简报，硬顶只兜真卡死。
     """
     global _heartbeat_thread, _heartbeat_stop, _lock_started
-    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
-    if LOCK_FILE.exists():
+    lp = Path(path) if path is not None else LOCK_FILE
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    # 同一进程重复申请同一把锁：先释放旧的，避免自己挡自己（多平台循环常见）
+    if label in _held_locks:
+        release_lock(label)
+    if lp.exists():
         try:
-            age_h = max(0.0, (time.time() - LOCK_FILE.stat().st_mtime) / 3600.0)
+            age_h = max(0.0, (time.time() - lp.stat().st_mtime) / 3600.0)
         except OSError:
             age_h = 0.0
         try:
-            content = LOCK_FILE.read_text(encoding="utf-8", errors="replace")
+            content = lp.read_text(encoding="utf-8", errors="replace")
         except OSError:
             content = ""
         alive = lock_owner_alive(content)
@@ -232,7 +256,7 @@ def acquire_lock(label: str) -> None:
         who = f"pid={info['pid']} label={info['label']}" if info["pid"] else "主人未知"
         if age_h < LOCK_STALE_HOURS and alive is not False:
             sys.stderr.write(
-                f"[lock] 已有另一爬取在运行（锁文件 {LOCK_FILE.name} {who}，"
+                f"[lock] 已有另一爬取在运行（锁文件 {lp.name} {who}，"
                 f"{age_h:.1f} 小时前写入，存活探测: "
                 f"{'进程存活' if alive else '不可判定'}），本次运行跳过。\n")
             sys.exit(3)
@@ -242,21 +266,96 @@ def acquire_lock(label: str) -> None:
         else:
             print(f"[lock] 锁文件已 {age_h:.1f} 小时（> {LOCK_STALE_HOURS:g}h）且"
                   f"主人存活不可证，视为崩溃残留并覆盖")
-    _lock_started = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    _write_lock(label, _lock_started)
-    _heartbeat_stop = threading.Event()
-    _heartbeat_thread = threading.Thread(
-        target=_heartbeat_loop, args=(label, _lock_started), daemon=True)
-    _heartbeat_thread.start()
+    started = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if _lock_started is None:
+        _lock_started = started          # full_soft_stop_hit 依赖进程首个开始时间
+    _write_lock(label, started, lp)
+    _held_locks[label] = (lp, started)
+    # 心跳线程进程级单例：持多把锁时仍只有一个线程，遍历 _held_locks 逐个刷新
+    if _heartbeat_thread is None or not _heartbeat_thread.is_alive():
+        _heartbeat_stop = threading.Event()
+        _heartbeat_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
+        _heartbeat_thread.start()
 
 
-def release_lock() -> None:
-    """释放运行互斥（finally 中调用）；文件已被删/被覆盖时静默。幂等。"""
-    _heartbeat_stop.set()
+def release_lock(label: str | None = None, path: Path | None = None) -> None:
+    """释放运行互斥（finally 中调用）；文件已被删/被覆盖时静默。幂等。
+
+    2026-12-10 多锁改造后的三种调用形式（无参调用的行为与旧版完全一致）：
+    - release_lock()               → 释放本进程持有的全部锁（旧行为即全局锁）
+    - release_lock("dy")           → 只释放该 label 的锁
+    - release_lock(path=lock_path) → 只释放该路径的锁
+    全部释放后停心跳线程。
+    """
+    global _heartbeat_stop
+    if label is not None:
+        item = _held_locks.pop(label, None)
+        if item:
+            try:
+                item[0].unlink()
+            except OSError:
+                pass
+    elif path is not None:
+        target = Path(path)
+        for k, (p, _s) in list(_held_locks.items()):
+            if p == target:
+                _held_locks.pop(k, None)
+        try:
+            target.unlink()
+        except OSError:
+            pass
+    else:
+        for p, _s in list(_held_locks.values()):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        _held_locks.clear()
+    if not _held_locks and _heartbeat_stop is not None:
+        _heartbeat_stop.set()
+
+
+# ---------------- 按平台拆锁（2026-12-10，运维笔记 #81/#82） ----------------
+LOCK_DIR = LOCK_FILE.parent
+
+
+def lock_path_for(platform: str | None) -> Path:
+    """平台锁路径；platform 为空 → 全局锁 logs/.crawl.lock（旧行为）。"""
+    pf = (platform or "").strip().lower()
+    if not pf:
+        return LOCK_FILE
+    return LOCK_DIR / f".crawl-{pf}.lock"
+
+
+def per_platform_locks_enabled() -> bool:
+    """是否启用按平台拆锁：config/jobs.yaml 的 locks.per_platform，默认 false。
+
+    默认关闭 = 所有任务仍抢同一把 logs/.crawl.lock，行为与改造前完全一致；
+    打开后 hot-crawl 与各平台采集段才会改用 .crawl-{dy,wb,xhs}.lock，
+    dy 段与 wb 段互不阻塞。
+    """
     try:
-        LOCK_FILE.unlink()
-    except OSError:
-        pass
+        cfg = yaml.safe_load(
+            (ROOT / "config" / "jobs.yaml").read_text(encoding="utf-8")) or {}
+    except Exception:
+        return False
+    return bool((cfg.get("locks") or {}).get("per_platform", False))
+
+
+def acquire_platform_lock(label: str, platform: str) -> None:
+    """按平台段申请锁；开关关闭时退化为全局锁，保证灰度期行为不变。"""
+    if per_platform_locks_enabled():
+        acquire_lock(label, path=lock_path_for(platform))
+    else:
+        acquire_lock(label)
+
+
+def release_platform_lock(label: str, platform: str) -> None:
+    """与 acquire_platform_lock 配对；开关关闭时释放全局锁。"""
+    if per_platform_locks_enabled():
+        release_lock(label)
+    else:
+        release_lock()
 
 
 # ---------------- 词表与配置 ----------------
@@ -300,10 +399,12 @@ def load_topics() -> dict:
 
 
 def platforms_from_topics() -> list[str]:
-    """采集平台列表（topics.yaml settings.platforms）再剔除停采平台。
+    """采集平台列表（topics.yaml settings.platforms）再剔除停采 + 今日轮空的平台。
 
     2026-10-22：config/platforms.yaml 的 disabled 列表在此统一生效——
     全量批、增量批的入口都经过本函数/同源过滤，停一个平台只需改那一行。
+    2026-12-15：filter_enabled 叠加 platforms_alternate 的隔天轮换，
+    所以「今日轮空」也在这里被剔除（bili/tieba 单日只跑一家）。
     """
     pf = list(load_topics().get("settings", {}).get("platforms", ["wb", "xhs", "dy"]))
     return platform_switch.filter_enabled(pf)
@@ -684,11 +785,80 @@ def prune_posts(conn, new_ids: list[str], start: datetime, end: datetime,
 
 # ---------------- 热帖刷新 ----------------
 
+# detail 模式入参形态（2026-12-14 接 B站/知乎/快手/贴吧时踩到）：
+# MediaCrawler 里这几个平台的 core 都拿**完整 URL** 再解析出真实 id——
+#   bili/kuaishou: `parse_video_info_from_url(url)`；zhihu: `judge_zhihu_url(url)`
+# 换成裸 id（posts.id 去掉 `平台:` 前缀）不会抛错，而是解析失败、整片**静默 0 产出**，
+# 日志干净得像「这些帖没评论」，最难查。所以入参形态必须按平台分叉，
+# 三处 detail 通道（热帖刷新 / 负面刷新 / 评论补齐 / 分层评论）统一走本函数。
+URL_DETAIL_PLATFORMS = ("xhs", "bili", "ks", "zhihu")
+
+
+def detail_id_form(platform: str, raw_id: str, url: str | None) -> str | None:
+    """posts.id + posts.url → 该平台 detail 模式能吃的入参；无法构造时返回 None。
+
+    需要 URL 的平台（URL_DETAIL_PLATFORMS）缺 URL 就返回 None，由调用方计跳过数；
+    其余平台（wb/dy/tt/tieba）返回裸 id —— 贴吧的 `get_note_detail_async_task`
+    收的就是 `note_id`，不能喂 URL。
+
+    B站 额外收口（2026-12-14）：`parse_video_info_from_url` 只匹配 `/video/BV…`，
+    而 store 落盘的是 `/video/av{aid}`。这里统一转成 BV 链接，历史行（URL 仍是 av）
+    和未来行都能直接直采，见 pipeline/bilibili_ids.py。
+    """
+    if platform in URL_DETAIL_PLATFORMS:
+        u = (url or "").strip()
+        if platform == "bili":
+            # url 可能是 av 链接（历史行）；没有 url 时退一步用 posts.id 去 `bili:` 前缀的 aid。
+            return (bv_url(u) if u else None) or bv_url(str(raw_id or "").split(":", 1)[-1])
+        return u or None
+    rid = str(raw_id or "")
+    return rid.split(":", 1)[1] if ":" in rid else rid
+
+
+def _hot_refresh_cap(conn, platform: str, default_cap: int) -> int:
+    """按「近几次实际有没有刷出新评论」动态收窄热帖刷新名额（2026-12-15）。
+
+    背景（12-15 容量复盘）：热帖刷新是全量批里最贵的两个阶段之一
+    （dy 4120s + wb 3928s = 2.24h，占 6.85h 的 33%），而 wb 侧近 9 天有 5 天
+    新增评论为 0 —— 每次都刷 43~50 帖、每帖 28s + 8帖/片片间 300s，
+    约 65 分钟换 0 条评论。这不是配置问题（已顶到 detail_wb 档的节流上限），
+    是「刷了也不会有新评论」的帖在占配额。
+
+    判据只认 run_log 的 hot_refresh 台账，不猜：连续 `_NOYIELD_PATIENCE` 次
+    new_comments==0 → 名额降到 `_CAP_WHEN_DRY`（保留个位数，仍能发现爆点）；
+    一旦某次刷出评论立即恢复原名额。这样「安静期省 50 分钟、有事立刻恢复」，
+    不需人工调参。
+
+    注意：dy 不走这个收窄的降级路径也无所谓——它几乎每天都有 60~180 条新增，
+    台账判据自然不会命中，行为不变。
+    """
+    if default_cap <= _CAP_WHEN_DRY:
+        return default_cap
+    try:
+        rows = conn.execute(
+            """SELECT detail FROM run_log WHERE kind='hot_refresh'
+                AND detail LIKE ? ORDER BY ts DESC LIMIT ?""",
+            (f"{platform} ids=%", _NOYIELD_PATIENCE)).fetchall()
+    except Exception:  # noqa: BLE001 —— 判据取不到就按原名额跑，绝不因此少采
+        return default_cap
+    if len(rows) < _NOYIELD_PATIENCE:
+        return default_cap
+    for r in rows:
+        det = (r[0] if not isinstance(r, dict) else r.get("detail")) or ""
+        m = re.search(r"new_comments=(\d+)", det)
+        if not m or int(m.group(1)) > 0:
+            return default_cap
+    print(f"[hot] {platform} 近 {_NOYIELD_PATIENCE} 次热帖刷新新增评论均为 0 → "
+          f"名额收窄 {default_cap} → {_CAP_WHEN_DRY}（刷出新评论即恢复）")
+    return _CAP_WHEN_DRY
+
+
 def hot_items_by_platform(conn, per_platform: int = 30, days: int = 7,
                           min_hot: int = 100) -> dict[str, list[str]]:
     """近 7 天热度 Top N（每平台）→ {platform: [id_or_url, ...]}。
 
-    wb/dy 用裸帖子 ID（posts.id 去平台前缀）；xhs 用完整笔记 URL（无 URL 则跳过并提示）。
+    ID 形态见 detail_id_form：wb/dy/tt/tieba 用裸帖子 ID，xhs/bili/ks/zhihu 用
+    完整 URL（无 URL 则跳过并提示）。
 
     属地过滤（2026-10-22）：先过 is_shudi_text 再计入每平台名额。
     改前 314 条候选里 266 条（85%）是非属地全国热帖——detail 直采配额被它们吃掉，
@@ -697,26 +867,30 @@ def hot_items_by_platform(conn, per_platform: int = 30, days: int = 7,
     """
     arts = get_hot_articles(conn, days=days, min_hot=min_hot)
     per: dict[str, list[str]] = {}
-    skipped_xhs_nourl = 0
+    skipped_nourl: dict[str, int] = {}
     skipped_nonlocal = 0
+    # 每平台名额：默认 per_platform，若该平台近几次刷新都无收益则收窄（2026-12-15）
+    cap_cache: dict[str, int] = {}
+
+    def _cap(pf: str) -> int:
+        if pf not in cap_cache:
+            cap_cache[pf] = _hot_refresh_cap(conn, pf, per_platform)
+        return cap_cache[pf]
+
     for a in arts:
         if not is_shudi_text(a.get("content") or ""):
             skipped_nonlocal += 1
             continue
         pf = a["platform"]
-        if len(per.get(pf, [])) >= per_platform:
+        if len(per.get(pf, [])) >= _cap(pf):
             continue
-        raw_id = str(a["id"])
-        suffix = raw_id.split(":", 1)[1] if ":" in raw_id else raw_id
-        if pf == "xhs":
-            if not a.get("url"):
-                skipped_xhs_nourl += 1
-                continue
-            per.setdefault(pf, []).append(a["url"])
-        else:
-            per.setdefault(pf, []).append(suffix)
-    if skipped_xhs_nourl:
-        print(f"[hot] xhs 有 {skipped_xhs_nourl} 条热帖缺 URL，跳过 detail 直采")
+        form = detail_id_form(pf, a["id"], a.get("url"))
+        if form is None:
+            skipped_nourl[pf] = skipped_nourl.get(pf, 0) + 1
+            continue
+        per.setdefault(pf, []).append(form)
+    if skipped_nourl:
+        print(f"[hot] 缺 URL 跳过 detail 直采：{skipped_nourl}")
     if skipped_nonlocal:
         print(f"[hot] 属地过滤：{skipped_nonlocal} 条非属地热帖不占刷新配额")
     return per
@@ -732,7 +906,7 @@ def negative_refresh_ids(conn, days: int = 7, per_platform: int = 20,
     降序取 Top N = 优先刷「接近 100 门槛、最可能爆发」的那批，热度真涨过 100 后自动
     毕业进热帖刷新通道；一直低迷的静态帖交给「搜索重命中自动 bump」兜底，不占 detail 配额。
     注：主通路其实是 ingest_platform 对任何重复命中帖的自动 bump；本通道是给
-    增长候选的定向保底。ID 形态与 hot_items_by_platform 一致（wb/dy 裸 ID、xhs 完整 URL）。
+    增长候选的定向保底。ID 形态同 hot_items_by_platform（detail_id_form）。
     """
     cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
     rows = conn.execute(
@@ -752,14 +926,10 @@ def negative_refresh_ids(conn, days: int = 7, per_platform: int = 20,
         pf = a["platform"]
         if len(per.get(pf, [])) >= per_platform:
             continue
-        raw_id = str(a["id"])
-        suffix = raw_id.split(":", 1)[1] if ":" in raw_id else raw_id
-        if pf == "xhs":
-            if not a.get("url"):
-                continue
-            per.setdefault(pf, []).append(a["url"])
-        else:
-            per.setdefault(pf, []).append(suffix)
+        form = detail_id_form(pf, a["id"], a.get("url"))
+        if form is None:
+            continue
+        per.setdefault(pf, []).append(form)
     return per
 
 
@@ -956,7 +1126,7 @@ def top_warnings(conn, start: datetime, end: datetime, limit: int = 10):
 # ---------------- 事件聚合（事件维度，LLM 语义归组） ----------------
 
 PF_NAME = {"wb": "微博", "xhs": "小红书", "dy": "抖音", "tt": "今日头条",
-           "site": "官媒网站"}
+           "site": "官媒网站", "bili": "B站", "zhihu": "知乎", "ks": "快手", "tieba": "贴吧"}
 
 # 单帖事件下限（2026-11-06）：互动热度 ≥ 1 万的属地孤帖也进事件区，
 # 避免单源突发热点（只有 1 帖）被「≥2 帖才算事件」整条过滤掉。
@@ -1210,12 +1380,27 @@ def _pf_risk_marker(platform: str) -> str | None:
     # 09-15 修正（与 collect_social.last_risk_marker 同步）：只在 WARNING/ERROR 行找
     # 标记——成功采集的 INFO 行会打印帖/评论 JSON，creator_hash 等字段可能恰好含
     # "461" 子串（实测 creator_hash '461b652b…' 触发假 461 标注到简报）。
+    # 12-17 再同步：认**级别字段**而不是正文 error 字样，数字用词边界。
+    # 原逻辑会把 xhs 一条 INFO 行 `nickname:'ERROR 404' + height:2160` 判成 216 风控，
+    # 连带把简报标成「216 风控」并熔断 24h。详见 collect_social.last_risk_marker 注释。
+    _level_re = re.compile(r"MediaCrawler (?:WARNING|ERROR|CRITICAL) \(")
+    _num_re = {m: re.compile(rf"(?<![0-9]){m}(?![0-9])")
+               for m in _BRIEF_RISK_MARKERS if m.isdigit()}
+    in_tb = False
     for line in seg.splitlines():
         low = line.lower()
-        if ("error" not in low) and ("warning" not in low) and "traceback" not in low:
+        is_level = bool(_level_re.search(line))
+        if line.lstrip().startswith("Traceback (most recent call last)"):
+            in_tb = True
+        elif is_level:
+            in_tb = False
+        if not (is_level or in_tb):
             continue
         for m in _BRIEF_RISK_MARKERS:
-            if m in low:
+            if m.isdigit():
+                if _num_re[m].search(line):
+                    return m
+            elif m in low:
                 return m
     return None
 
@@ -1263,7 +1448,8 @@ def build_batch_brief(conn, batch: str, start: datetime, end: datetime,
     """
     ws = window_stats(conn, start, end)
     pf_names = {"wb": "微博", "xhs": "小红书", "dy": "抖音", "tt": "今日头条", "site": "官媒网站",
-                "wb_t3": "微博·同城热搜", "dy_t3": "抖音·太原热点"}
+                "wb_t3": "微博·同城热搜", "dy_t3": "抖音·太原热点",
+                "bili": "B站", "zhihu": "知乎", "ks": "快手", "tieba": "贴吧"}
     L: list[str] = []
     L.append(f"# 舆情爬取批次简报 · {batch} 点批次")
     L.append("")
@@ -1323,15 +1509,21 @@ def build_batch_brief(conn, batch: str, start: datetime, end: datetime,
                      f"| {_cell(ev['risk'])} | {ev['post_count']} "
                      f"| {_cell(ev['platforms'])} | {ev['heat']} | {_cell(ev['summary'])} |")
         L.append("")
-        for i, ev in enumerate(events[:5], 1):
+        # 详情块与上面的摘要表同为 events[:10]（events 已按 heat 降序），
+        # 因此「第 i 行摘要 ↔ 第 i 个详情块」一一对应，页面可点击摘要行跳到详情。
+        # 旧版详情只展开 5 个，18 点批 8 个事件时后 3 个只有摘要没有明细（2026-12-16 修）。
+        for i, ev in enumerate(events[:10], 1):
             L.append(f"**事件 {i} · {ev['name']}**（{ev['post_count']} 帖 · "
                      f"总热度 {ev['heat']} · 首发 {_ts_disp(ev['first_ts'])}）")
             L.append("")
             if ev.get("summary"):
                 L.append(f"> {ev['summary']}")
                 L.append("")
-            L.append("| 源帖 | 平台 | 发布时间 | 热度 | 内容摘录 | 链接 |")
-            L.append("|------|------|----------|------|----------|------|")
+            # 表头列数必须与下方数据单元格一致（平台/发布时间/热度/内容摘录/链接 共 5 列）。
+            # 旧版表头多写了「源帖」一列（6 表头 vs 5 数据），导致整行左移一格：
+            # 「发布时间」列显示成了热度值（2026-12-16 修复）。
+            L.append("| 平台 | 发布时间 | 热度 | 内容摘录 | 链接 |")
+            L.append("|------|----------|------|----------|------|")
             for p in sorted(ev["posts"], key=heat_of, reverse=True):
                 link = f"[打开]({p['url']})" if p.get("url") else "-"
                 L.append(f"| {pf_names.get(p['platform'], p['platform'])} "

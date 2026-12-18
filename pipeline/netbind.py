@@ -15,10 +15,24 @@ socket 都把源地址绑到手机网卡 IP（Windows 按源地址选路，实�
 Chrome 浏览器层（CDP 登录态）不走代理，仍在办公网——要给浏览器单独走手机，只能整机切
 （net_egress.ps1），或者另开一个带 --proxy-server 的独立 Chrome 实例。
 
+2026-12-15 修僵尸代理
+---------------------
+原先源地址在 serve() 启动时解析一次就冻结进 _handle(c, ip)。手机网卡一旦消失
+（拔线/热点关/换 IP），监听端口照旧活着、TCP 握手照旧成功，但每条连接在
+socket.create_connection(..., (旧IP, 0)) 上瞬间抛 OSError → 客户端只看到
+RemoteDisconnected。而守护脚本按「端口能连上」判定健康，永远不会重起它。
+12-15 10:20 那个进程就是这个状态：绑定 172.20.10.8，网卡早已不在，requests=0。
+
+现在源地址**每条连接重新解析**（2s 缓存，ipconfig 一次 30~80ms，并发连接不各跑一次）：
+  - 手机网卡不在 → 明确回 502，而不是让请求静默掉到办公网出口（那会把办公网 IP 打脏）；
+  - 网卡回来（哪怕 IP 变了）→ 自动继续，不需要重启进程；
+  - 绑定 IP 变化会同时同步到 logs/netbind_stats.json，供守护脚本判断是否僵尸。
+
 用法
 ----
   python pipeline\\netbind.py --check                 # 看三条出口各自是谁
   python pipeline\\netbind.py --serve --port 7891     # 起代理（前台；后台用 scripts\\net_split.ps1）
+  python pipeline\\netbind.py --selftest              # 真打一次穿代理的请求（判「能用」而非「在监听」）
   curl.exe -x http://127.0.0.1:7891 https://myip.ipip.net
 
 配置 config/network.yaml（缺省即可用，iPhone USB 网段 172.20.10.x）：
@@ -93,6 +107,33 @@ def phone_ip(cfg: dict | None = None) -> str | None:
         if any(ip.startswith(c) for c in cfg.get("phone_cidrs") or []):
             return ip
     return None
+
+
+# ─────────────────── 源地址动态解析（2026-12-15 修僵尸代理） ───────────────────
+# 为什么不在 serve() 里算一次：手机网卡会消失也会换 IP。冻结一个已失效的源地址后，
+# 监听端口照旧可连、每次转发瞬间抛 OSError，从外面看就是「代理在跑但一发请求就断」。
+# 缓存 2s：ipconfig 单次 30~80ms，同一波并发连接不该各跑一次；但热点重连要能被秒级看见。
+_SRC_TTL = 2.0
+_SRC_LOCK = threading.Lock()
+_SRC = {"ip": None, "at": 0.0}
+
+
+def current_source(cfg: dict | None = None, ttl: float = _SRC_TTL) -> str | None:
+    """当前该用的手机源地址；None = 手机网卡不在（调用方据此拒绝转发）。"""
+    now = time.monotonic()
+    with _SRC_LOCK:
+        if now - _SRC["at"] < ttl:
+            return _SRC["ip"]
+    ip = phone_ip(cfg or _cfg())
+    with _SRC_LOCK:
+        changed = ip != _SRC["ip"]
+        _SRC["ip"], _SRC["at"] = ip, now
+    if changed and _STATS_META.get("since"):
+        # 绑定 IP 变了要立刻落到 stats，守护脚本靠它区分「新起」和「僵住」
+        _STATS_META["phone_ip"] = ip or ""
+        print(f"[netbind] 手机源地址变更 → {ip or '（网卡已不在，转发将回 502）'}")
+        _stats_flush(force=True)
+    return ip
 
 
 def egress_ip(bind_ip: str | None = None, url: str | None = None, timeout: int = 8) -> str | None:
@@ -202,8 +243,13 @@ def _pipe(a: socket.socket, b: socket.socket, host: str = "") -> None:
                 pass
 
 
-def _handle(client: socket.socket, bind_ip: str) -> None:
-    """一条客户端连接：CONNECT 打隧道，普通 HTTP 转一次。"""
+def _handle(client: socket.socket, cfg: dict | None = None) -> None:
+    """一条客户端连接：CONNECT 打隧道，普通 HTTP 转一次。
+
+    bind_ip 不再由 serve() 冻结传入，这里每次现取（2s 缓存）。取不到就回 502：
+    绝不退回直连——那样请求会从办公网出口出去，把办公网 IP 打脏（12-15 的
+    xhs 216 / wb blocked 就是这么来的）。
+    """
     try:
         client.settimeout(60)
         buf = b""
@@ -222,8 +268,29 @@ def _handle(client: socket.socket, bind_ip: str) -> None:
 
         if method.upper() == "CONNECT":
             host, _, port = target.rpartition(":")
-            _stat_add(host, 0, req=1)
-            up = socket.create_connection((host, int(port or 443)), 20, (bind_ip, 0))
+        else:
+            m = re.match(r"https?://([^/]+)(/.*)?$", target)
+            if not m:
+                client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                client.close()
+                return
+            hostport, path = m.group(1), (m.group(2) or "/")
+            host, _, port = hostport.partition(":")
+            port = port or "80"
+        _stat_add(host, 0, req=1)
+
+        src = current_source(cfg)
+        if not src:
+            body = b"netbind: phone nic unavailable"
+            client.sendall(
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\n"
+                b"Content-Length: " + str(len(body)).encode() + b"\r\n"
+                b"X-Netbind-Error: no-phone-source\r\nConnection: close\r\n\r\n" + body)
+            client.close()
+            return
+
+        if method.upper() == "CONNECT":
+            up = socket.create_connection((host, int(port or 443)), 20, (src, 0))
             client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             if rest:
                 up.sendall(rest)
@@ -231,15 +298,7 @@ def _handle(client: socket.socket, bind_ip: str) -> None:
             return
 
         # 普通 HTTP：请求行是绝对 URI，转成 path 后原样转发
-        m = re.match(r"https?://([^/]+)(/.*)?$", target)
-        if not m:
-            client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
-            client.close()
-            return
-        hostport, path = m.group(1), (m.group(2) or "/")
-        host, _, port = hostport.partition(":")
-        _stat_add(host, 0, req=1)
-        up = socket.create_connection((host, int(port or 80)), 20, (bind_ip, 0))
+        up = socket.create_connection((host, int(port)), 20, (src, 0))
         hdrs = [ln for ln in lines[1:] if not ln.lower().startswith(b"proxy-connection")]
         out = [f"{method} {path} {version}".encode()] + hdrs + [b"Connection: close"]
         up.sendall(b"\r\n".join(out) + b"\r\n\r\n" + rest)
@@ -262,6 +321,8 @@ def serve(port: int, cfg: dict | None = None) -> None:
     cfg = cfg or _cfg()
     ip = phone_ip(cfg)
     if not ip:
+        # 故意不在没有手机出口时硬起：起来也只能回 502，而「代理没起」时采集侧会
+        # 自动退回直连（collect_social 的既有行为）。守护脚本据此判断该不该拉起。
         print("[netbind] 手机网卡没有 IPv4（热点/数据线断了？）→ 代理不启动")
         sys.exit(2)
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -275,7 +336,10 @@ def serve(port: int, cfg: dict | None = None) -> None:
         (ROOT / "logs" / "netbind.pid").write_text(str(os.getpid()), encoding="ascii")
     except OSError:
         pass
-    print(f"[netbind] 监听 127.0.0.1:{port} → 绑定源地址 {ip}（手机流量）；其余流量仍走默认路由")
+    with _SRC_LOCK:  # 启动瞬间就把缓存填上，避免第一批并发连接各跑一次 ipconfig
+        _SRC["ip"], _SRC["at"] = ip, time.monotonic()
+    print(f"[netbind] 监听 127.0.0.1:{port} → 绑定源地址 {ip}（手机流量）；"
+          f"网卡变动时每条连接自动重解析；其余流量仍走默认路由")
     # 域名统计：重启即重新计（这是一轮代理生命周期的用量，跨月额度看 traffic_meter）
     _STATS_META.update(since=time.strftime("%Y-%m-%d %H:%M:%S"), port=port, phone_ip=ip)
     _stats_flush(force=True)
@@ -284,10 +348,85 @@ def serve(port: int, cfg: dict | None = None) -> None:
     try:
         while True:
             c, _ = srv.accept()
-            threading.Thread(target=_handle, args=(c, ip), daemon=True).start()
+            threading.Thread(target=_handle, args=(c, cfg), daemon=True).start()
     finally:
         stop.set()
         _stats_flush(force=True)
+
+
+def selftest(port: int, url: str | None = None, timeout: int = 8) -> int:
+    """穿过代理真打一次 CONNECT + TLS 握手，返回退出码。
+
+    为什么不用「端口能连上」判健康：监听活着的僵尸代理同样能完成 TCP 握手，
+    直到转发那一步才失败（12-15 的 172.20.10.8 僵尸进程就是这么骗过守护的）。
+    CONNECT 拿到 200 说明代理自己的出站 socket 绑源地址成功了——这才是「可用」。
+
+    输出特意全用 ASCII：这个函数被 egress_guard.ps1 用 `&` 捕获，PS 5.1 按控制台
+    编码（GBK）解码子进程 stdout，中文会变成不可读的乱码并写进守护日志。
+    """
+    url = url or _cfg()["check_url"]
+    u = urllib.parse.urlsplit(url)
+    host = u.hostname or "myip.ipip.net"
+    tls_port = u.port or (443 if u.scheme == "https" else 80)
+    try:
+        c = socket.create_connection(("127.0.0.1", port), timeout)
+    except OSError as exc:
+        # 只留 errno / winerror：系统给的 str(exc) 是本地化中文，被 PS 按 GBK 解码后
+        # 会变成乱码写进守护日志（12-15 实测）
+        code = getattr(exc, "winerror", None) or getattr(exc, "errno", None) or "?"
+        print(f"[selftest] cannot connect 127.0.0.1:{port}: OSError {code}")
+        return 1
+    try:
+        c.settimeout(timeout)
+        if u.scheme == "https":
+            c.sendall(f"CONNECT {host}:{tls_port} HTTP/1.1\r\nHost: {host}:{tls_port}\r\n\r\n".encode())
+            head = b""
+            while b"\r\n\r\n" not in head:
+                d = c.recv(4096)
+                if not d:
+                    break
+                head += d
+            first = head.split(b"\r\n", 1)[0].decode("latin-1", "replace")
+            if " 200 " not in first:
+                print(f"[selftest] proxy refused to forward: {first or '(empty response)'}")
+                return 3
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            t = ctx.wrap_socket(c, server_hostname=host)
+            t.sendall(f"GET {u.path or '/'} HTTP/1.1\r\nHost: {host}\r\n"
+                      f"User-Agent: netbind-selftest\r\nConnection: close\r\n\r\n".encode())
+            body = b""
+            while True:
+                d = t.recv(65536)
+                if not d:
+                    break
+                body += d
+            t.close()
+        else:
+            c.sendall(f"GET {url} HTTP/1.1\r\nHost: {host}\r\n"
+                      f"User-Agent: netbind-selftest\r\nConnection: close\r\n\r\n".encode())
+            body = b""
+            while True:
+                d = c.recv(65536)
+                if not d:
+                    break
+                body += d
+        ok = b" 200 " in body.split(b"\r\n", 1)[0] or b"200" in body[:20]
+        txt = body.decode("utf-8", "replace").strip().replace("\n", " ")
+        print(f"[selftest] via proxy {host} -> {'OK' if ok else 'BAD RESPONSE'}")
+        print(f"[selftest] egress: {txt[:160]}")
+        return 0 if ok else 4
+    except Exception as exc:
+        code = getattr(exc, "winerror", None) or getattr(exc, "errno", None)
+        extra = f" {code}" if code else ""
+        print(f"[selftest] forwarding failed: {type(exc).__name__}{extra}")
+        return 5
+    finally:
+        try:
+            c.close()
+        except OSError:
+            pass
 
 
 def main() -> None:
@@ -295,12 +434,16 @@ def main() -> None:
     ap.add_argument("--serve", action="store_true")
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--check", action="store_true")
+    ap.add_argument("--selftest", action="store_true", help="穿代理真打一次请求（判可用性）")
     ap.add_argument("--stats", action="store_true", help="打印当前代理的域名用量（读日志文件）")
     ap.add_argument("--phone-ip", default="")
     a = ap.parse_args()
     cfg = _cfg()
     if a.phone_ip:
         cfg["phone_ip"] = a.phone_ip
+
+    if a.selftest:
+        sys.exit(selftest(a.port or int(cfg["port"])))
 
     if a.stats:
         try:

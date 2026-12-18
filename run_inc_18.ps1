@@ -1,6 +1,12 @@
 ﻿# 高频增量爬取 - 每日 18:00 执行
 # 批次号 18 → 窗口 [今日 00:00, 今日 18:00)，接在 00:00 全量批的 [前日 00:00, 今日 00:00) 之后
 # 批次期间自动占用手机热点出口，结束后自动归还办公网（scripts\egress_lib.ps1 租约）
+#
+# 手工补跑：run_inc_18.ps1 -Force
+# 计划任务异常终止（返回码 1073807364 之类）后，jobctl 里的状态会一直停在 started，
+# 4 小时内再开都被当重复批挡掉，必须带 -Force 才放行。
+param([switch]$Force)
+
 $ErrorActionPreference = "Continue"
 $env:PYTHONUNBUFFERED = "1"   # PS5.1 管道下 python stdout 块缓冲 ~4KB：不加这行，批次跑完前日志像空的（09-02 复盘补）
 $root = "E:\workspace\ai-sentiment"
@@ -21,6 +27,12 @@ $jobName = "crawl_inc_18"
 $ctl     = Join-Path $root "pipeline\jobctl.py"
 & $py $ctl --job $jobName --check 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
 $gate = $LASTEXITCODE
+if ($gate -ne 0 -and $Force) {
+    "[gate] 常规闸门返回 $gate，-Force 强制放行（多为上次异常终止后状态卡在 started）" |
+        Out-File -Append -FilePath $logFile -Encoding utf8
+    & $py $ctl --job $jobName --check --force --force-window 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
+    $gate = $LASTEXITCODE
+}
 "=== 闸门 gate=$gate $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" |
     Out-File -Append -FilePath $logFile -Encoding utf8
 if ($gate -ne 0) { exit 0 }

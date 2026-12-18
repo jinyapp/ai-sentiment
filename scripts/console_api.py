@@ -16,6 +16,7 @@ import json
 import os
 import sqlite3
 import time
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -112,13 +113,20 @@ def _chunks(since_days: int = 7) -> list[dict]:
 
 
 def _chunk_agg(rows: list[dict]) -> list[dict]:
-    """按 平台 × 出口 汇总：次数、手机 MB、失败数（rc≠0 或有风控标记）。"""
+    """按 平台 × 出口 汇总：次数、手机 MB、失败数（rc≠0 或有风控标记）、起止时间。"""
     agg: dict[tuple, dict] = {}
     for r in rows:
         k = (str(r.get("platform") or ""), str(r.get("egress") or ""))
         a = agg.setdefault(k, {"platform": k[0], "egress": k[1], "runs": 0,
-                               "phone_mb": 0.0, "fail": 0, "markers": {}})
+                               "phone_mb": 0.0, "fail": 0, "markers": {},
+                               "first_ts": "", "last_ts": ""})
         a["runs"] += 1
+        ts = str(r.get("ts") or "")
+        if ts:
+            if not a["first_ts"] or ts < a["first_ts"]:
+                a["first_ts"] = ts
+            if ts > a["last_ts"]:
+                a["last_ts"] = ts
         a["phone_mb"] += float(r.get("phone_mb") or 0)
         if (r.get("rc") not in (0, None)) or r.get("marker"):
             a["fail"] += 1
@@ -192,11 +200,279 @@ def _policy() -> list[str]:
     return out
 
 
+# ───────────────────────── 任务编排状态 ─────────────────────────
+
+_TASK_DIR = Path(r"C:\Windows\System32\Tasks")
+_TASK_SCHED_CACHE: dict[str, tuple[float, dict]] = {}
+_TASK_SCHED_TTL = 300
+
+
+def _dur_cn(iso: str) -> str:
+    """ISO8601 时长（PT2H / PT30M / P1D）→「2 小时」这类中文。"""
+    import re
+    m = re.fullmatch(r"P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?", iso or "")
+    if not m:
+        return iso or ""
+    d, h, mi, se = (int(x or 0) for x in m.groups())
+    parts = [f"{n} {u}" for n, u in ((d, "天"), (h, "小时"), (mi, "分钟"), (se, "秒")) if n]
+    return " ".join(parts) or iso
+
+
+def _task_schedule(task: str) -> dict:
+    """从任务计划 XML（C:\\Windows\\System32\\Tasks\\<任务名>）读真实触发器，格式化成中文。
+
+    不用 schtasks / PowerShell 子进程（沙箱安全策略拦子进程）；直接只读解析任务 XML，5 分钟缓存。
+    读不到返回 {}，前端降级只显示计划任务名，不把整张卡拖崩。
+    """
+    if not task:
+        return {}
+    now = time.time()
+    hit = _TASK_SCHED_CACHE.get(task)
+    if hit and now - hit[0] < _TASK_SCHED_TTL:
+        return hit[1]
+    info: dict = {}
+    path = _TASK_DIR / task.replace("\\", os.sep)
+    try:
+        import xml.etree.ElementTree as ET
+        from datetime import datetime as _dt
+
+        ns = "{http://schemas.microsoft.com/windows/2004/02/mit/task}"
+        root = ET.parse(path).getroot()
+
+        def txt(node, tag: str) -> str:
+            el = node.find(tag) if node is not None else None
+            return (el.text or "").strip() if el is not None else ""
+
+        trigs: list[str] = []
+        tparent = root.find(ns + "Triggers")
+        for tr in list(tparent) if tparent is not None else []:
+            tag = tr.tag.split("}")[-1]
+            if txt(tr, ns + "Enabled").lower() == "false":
+                continue
+            start = txt(tr, ns + "StartBoundary")
+            hhmm = ""
+            if start:
+                try:
+                    d = _dt.fromisoformat(start.replace("Z", "+00:00"))
+                    if d.tzinfo is not None:
+                        d = d.astimezone()
+                    hhmm = d.strftime("%H:%M")
+                except ValueError:
+                    hhmm = start
+            rep = tr.find(ns + "Repetition")
+            rep_t = ""
+            if rep is not None:
+                iv = txt(rep, ns + "Interval")
+                du = txt(rep, ns + "Duration")
+                if iv:
+                    rep_t = "每 " + _dur_cn(iv) + (
+                        "（持续 " + _dur_cn(du) + "）" if du and du != "P1D" else "")
+            if tag == "CalendarTrigger":
+                day = tr.find(ns + "ScheduleByDay")
+                week = tr.find(ns + "ScheduleByWeek")
+                if day is not None:
+                    n = txt(day, ns + "DaysInterval")
+                    base = (f"每 {n} 天" if n and n != "1" else "每天") + f" {hhmm}"
+                elif week is not None:
+                    n = txt(week, ns + "WeeksInterval")
+                    base = (f"每 {n} 周" if n and n != "1" else "每周") + f" {hhmm}"
+                else:
+                    base = f"{hhmm or '?'} 起"
+                if rep_t:
+                    base += f" 起，{rep_t}"
+                trigs.append(base)
+            elif tag == "TimeTrigger":
+                b = f"{hhmm or '?'} 起"
+                if rep_t:
+                    b += f"，{rep_t}"
+                trigs.append(b)
+            elif tag == "LogonTrigger":
+                trigs.append("登录时")
+            else:
+                trigs.append(tag)
+        if trigs:
+            info["trigger"] = "；".join(trigs)
+    except Exception:  # noqa: BLE001
+        info = {}
+    _TASK_SCHED_CACHE[task] = (now, info)
+    return info
+
+
+def _risk_advice(pf: str, marker: str, kind: str) -> str:
+    """把平台冷却/熔断翻译成可执行的操作建议（2026-12-16）。
+
+    登录统一入口：桌面「多平台扫码登录.cmd」= scripts/login_hub.py。
+    按实测 marker（xhs 登录已过期 / zhihu 461 / wb 216|blocked / dy timeout|461）给具体做法。
+    """
+    m = str(marker or "")
+    login = (f"双击桌面「多平台扫码登录.cmd」（或运行 .venv\\Scripts\\python.exe "
+             f"scripts\\login_hub.py --platform {pf}）扫码登录")
+    if kind == "breaker_expired":
+        return ("上轮运行内熔断的标记（冷却已过期、不阻断）：下一批采集开始会自动复位并重试，"
+                "若仍报风控才会重新写冷却；已重新登录的话无需再操作。")
+    if any(k in m for k in ("登录", "过期", "cookie", "login", "session")):
+        if pf == "xhs" and kind == "cooldown":
+            return ("浏览器里扫码 ≠ 采集恢复：需完成收尾（导出 cookie 到 config/xhs_cookies.txt → "
+                    "服务端校验通过 → 自动清冷却）。双击桌面「多平台扫码登录.cmd」选 xhs，或对已登录的"
+                    "浏览器补收尾：.venv\\Scripts\\python.exe scripts\\xhs_login.py --no-open --force；"
+                    "未收尾前冷却文件不会变，页面会继续显示旧状态。")
+        return (f"登录态已过期：双击桌面「多平台扫码登录.cmd」选 {pf}（或运行 .venv\\Scripts\\python.exe "
+                f"scripts\\login_hub.py --platform {pf}）扫码；登录后需收尾清除冷却，未清除前仍会被跳过。")
+    if pf == "zhihu" and "461" in m:
+        return (f"知乎 461 验证/风控（冷却期内会被跳过）：先{login}；仍报 461 需人工过验证页（滑块），"
+                f"等冷却到期后再试。")
+    if pf == "wb" and ("216" in m or "blocked" in m.lower()):
+        return "微博账号级风控（216）：到期前重试只会继续被封，不要手动刷；等冷却自动到期（通常次日 00:00 后）。"
+    if pf == "dy":
+        return "抖音风控冷却：到期自动恢复，无需操作；持续反复时用桌面「多平台扫码登录.cmd」重登抖音。"
+    if kind == "breaker":
+        return "上轮运行内熔断（与冷却同时存在，以冷却到期为准）；到期后下批自动重试，熔断标记会在下批开始时自动复位。"
+    return "平台冷却中：到期自动恢复；反复出现时检查登录态（桌面「多平台扫码登录.cmd」）。"
+
+
+def jobs_payload() -> dict:
+    """任务编排只读视图（2026-12-16）：config/jobs.yaml 的静态定义 + 今日实际状态。
+
+    复用 pipeline/jobctl 的口径（load_jobs/latest_run/cooldown），不重造状态机；
+    只读取，不触发任何任务。前端「采集运行」页顶部折叠卡消费本接口。
+    """
+    import sys as _sys
+    pipeline = str(ROOT / "pipeline")
+    if pipeline not in _sys.path:
+        _sys.path.insert(0, pipeline)
+        _sys.path.insert(0, str(ROOT))
+    import jobctl  # noqa: PLC0415
+
+    day = _today()
+    out: dict = {"day": day, "jobs": [], "cooldowns": [], "breakers": [],
+                 "alerts": [],
+                 "refreshed_at": datetime.now().strftime("%H:%M:%S"),
+                 "auto_refresh_sec": 30,
+                 "status_note": "本表只读 logs/risk_cooldown.json（跨轮阻断）与 logs/risk_breaker.json"
+                                "（上轮运行内熔断标记，下批开始自动复位）。在浏览器里扫码登录不会自动清冷却："
+                                "必须完成收尾（导出 cookie + 服务端校验通过）才会消失；页面展开期间每 30 秒自动刷新。",
+                 "login_hint": "扫码登录入口：桌面「多平台扫码登录.cmd」（等价 scripts\\login_hub.py --platform <平台>）",
+                 "note": "窗口/时段/deadline 来自 config/jobs.yaml；实际状态来自 job_runs（当日），"
+                         "历史批次由 run_log 回补。‘未运行’可能只是还没到点。"
+                         "级别：必需 = 当天未完成会告警；可选 = 未完成不告警、也不影响其他任务"
+                         "（意思是「非必需」，不是「每隔几小时跑」，频率看计划任务）。"
+                         "触发列实时读 Windows 计划任务 XML（5 分钟缓存）；闸门来自 config/jobs.yaml。"}
+    try:
+        jobs = jobctl.load_jobs()
+    except Exception as exc:  # noqa: BLE001
+        out["alerts"].append(f"任务定义读取失败：{type(exc).__name__}: {exc}")
+        return out
+    try:
+        conn = _db()
+    except sqlite3.Error as exc:
+        out["alerts"].append(f"数据库打不开：{exc}")
+        return out
+    try:
+        jobctl.init_db(conn)
+        now_hm = jobctl._now_hm()
+        for name, cfg in jobs.items():
+            lr = jobctl.latest_run(conn, name, day, cfg)
+            w = cfg.get("window") or []
+            task = cfg.get("task") or ""
+            sch = _task_schedule(task) if task else {}
+            evidence = ""
+            ev = cfg.get("evidence_file") or ""
+            if ev:
+                try:
+                    from datetime import datetime as _dt
+                    mt = _dt.fromtimestamp((ROOT / ev).stat().st_mtime)
+                    if mt.strftime("%Y-%m-%d") == day:
+                        evidence = f"今日已运行 {mt.strftime('%H:%M')}（产物文件时间）"
+                except OSError:
+                    pass
+            out["jobs"].append({
+                "name": name,
+                "label": cfg.get("label") or name,
+                "desc": cfg.get("desc") or "",
+                "task": task,
+                "trigger": sch.get("trigger") or (f"计划任务 {task}" if task else ""),
+                "gate": cfg.get("gate") or "",
+                "evidence": evidence,
+                "window": w,
+                "deadline": cfg.get("deadline"),
+                "required": bool(cfg.get("required")),
+                "after": cfg.get("after") or [],
+                "platforms": cfg.get("platforms") or [],
+                "status": (lr or {}).get("status") or "未运行",
+                "attempt": (lr or {}).get("attempt"),
+                "reason": (lr or {}).get("reason"),
+                "rc": (lr or {}).get("rc"),
+                "started_at": (lr or {}).get("started_at"),
+                "ended_at": (lr or {}).get("ended_at"),
+                # 时段判定：帮助区分「未运行但还没到点」和「未运行且已过点」
+                "in_window": bool(w) and jobctl._parse_hm(w[0]) <= now_hm <= jobctl._parse_hm(w[-1]),
+            })
+        disabled: set[str] = set()
+        try:
+            import yaml as _yaml
+
+            pcfg = _yaml.safe_load((ROOT / "config" / "platforms.yaml").read_text(
+                encoding="utf-8")) or {}
+            disabled = {str(x) for x in (pcfg.get("disabled") or [])}
+        except Exception:  # noqa: BLE001
+            pass
+        out["disabled_platforms"] = sorted(disabled)
+
+        def _pf_advice(pf: str, m: str, kind: str) -> str:
+            if pf in disabled:
+                return (f"已在 config/platforms.yaml 停采：此条仅为历史风控标记，不参与采集、"
+                        f"不会自动重试，也不影响其他平台；恢复采集（从 disabled 删掉 {pf}）"
+                        f"后再按登录/冷却流程处理。")
+            return _risk_advice(pf, m, kind)
+
+        cool = jobctl.cooldown_platforms()
+        raw_cool = _read_json(LOGS / "risk_cooldown.json", {})
+        if not isinstance(raw_cool, dict):
+            raw_cool = {}
+        now_ts = time.time()
+        for pf, (until, marker) in cool.items():
+            rc = raw_cool.get(pf) or {}
+            out["cooldowns"].append({"platform": pf, "until": until.strftime("%m-%d %H:%M"),
+                                     "set_at": rc.get("set_at") or "",
+                                     "marker": marker, "blocking": True,
+                                     "disabled": pf in disabled,
+                                     "advice": _pf_advice(pf, marker, "cooldown")})
+        active_pf = {c["platform"] for c in out["cooldowns"]}
+        for pf, m in jobctl.tripped_platforms().items():
+            blocking = pf in active_pf
+            raw = raw_cool.get(pf) or {}
+            expired_at = ""
+            if not blocking and raw.get("until"):
+                try:
+                    if float(raw["until"]) <= now_ts:
+                        expired_at = datetime.fromtimestamp(float(raw["until"])).strftime("%m-%d %H:%M")
+                except (TypeError, ValueError, OSError):
+                    pass
+            out["breakers"].append({
+                "platform": pf, "marker": m, "blocking": blocking,
+                "expired_at": expired_at,
+                "disabled": pf in disabled,
+                "advice": _pf_advice(pf, m, "breaker" if blocking else "breaker_expired")})
+    except Exception as exc:  # noqa: BLE001
+        out["alerts"].append(f"任务状态读取失败：{type(exc).__name__}: {exc}")
+    finally:
+        conn.close()
+    return out
+
+
 # ───────────────────────── 采集运行 ─────────────────────────
 
 def crawl_payload(day: str | None = None) -> dict:
-    day = day or _today()
-    out = {"day": day, "jobs": [], "posts": [], "comments": [], "alerts": []}
+    server_today = _today()
+    requested_day = day or server_today
+    # 客户端浏览器时钟可能快于服务器（或误选未来日期）。未来日期没有任何运行记录，
+    # 直接查询会显示成全 0，容易被误判为任务停摆；回退到服务器今天并明确提示。
+    day = requested_day if requested_day <= server_today else server_today
+    out = {"day": day, "server_today": server_today, "requested_day": requested_day,
+           "jobs": [], "posts": [], "comments": [], "alerts": []}
+    if requested_day > server_today:
+        out["alerts"].append(
+            f"查询日期 {requested_day} 晚于服务器今天 {server_today}，已自动改为查询 {server_today}")
     try:
         conn = _db()
     except sqlite3.Error as exc:
@@ -220,13 +496,20 @@ def crawl_payload(day: str | None = None) -> dict:
         # 所以按 crawled_at 过滤，等于「这一天干活抓的评论」。
         out["comments"] = [dict(r) for r in conn.execute(
             "SELECT platform, COUNT(*) posts, SUM(expected) expected, SUM(fetched) fetched, "
-            "SUM(CASE WHEN stop_reason='breaker' THEN 1 ELSE 0 END) breaker "
+            "SUM(CASE WHEN stop_reason='breaker' THEN 1 ELSE 0 END) breaker, "
+            "MIN(crawled_at) first_ts, MAX(crawled_at) last_ts "
             "FROM comment_crawl_log WHERE date(crawled_at)=? GROUP BY platform ORDER BY posts DESC",
             (day,))]
         out["comment_reasons"] = [dict(r) for r in conn.execute(
-            "SELECT platform, IFNULL(stop_reason,'') reason, COUNT(*) n "
+            "SELECT platform, IFNULL(stop_reason,'') reason, COUNT(*) n, "
+            "MIN(crawled_at) first_ts, MAX(crawled_at) last_ts "
             "FROM comment_crawl_log WHERE date(crawled_at)=? GROUP BY platform, reason "
             "ORDER BY n DESC", (day,))]
+        # KPI 以实际入库评论为准：全量批的评论补齐/热帖刷新并非都写 comment_crawl_log，
+        # 只看日志表会把“确实采到了评论”误显示成 0。
+        out["comment_totals"] = [dict(r) for r in conn.execute(
+            "SELECT platform, COUNT(*) fetched, MIN(collected_at) first_ts, MAX(collected_at) last_ts "
+            "FROM comments WHERE date(collected_at)=? GROUP BY platform ORDER BY fetched DESC", (day,))]
     finally:
         conn.close()
 
@@ -374,6 +657,106 @@ def words_payload() -> dict:
                 "所以「0 条」才是真问题，条数少多为「这段时间确实没新闻」或平台召回差）。"
                 "判断后改 config/word_sources.yaml，再跑 scripts/sync_word_sources.py apply。",
     }
+
+# ───────────────────────── 内容打标看板（热点话题/场景/类别） ─────────────────────────
+
+_TAG_TYPES = (("hot_topic", "热点话题"), ("scene", "场景"), ("category", "类别"))
+
+
+def _tag_window(conn, start: str, end: str) -> dict:
+    """一个 published_at 窗口内的打标统计（start/end 为 'YYYY-MM-DD[ HH:MM:SS]'）。
+
+    统一口径：
+    - published_at 全表兼容 ISO 带 T（replace(x,'T',' ')）；
+    - 分母用窗口内**属地帖**（is_local=1），与「太原舆情」口径一致；
+    - 帖数按 distinct post_id，避免一条帖多标签被重复计数。
+    """
+    wd = "replace(p.published_at,'T',' ')"
+    lo, hi = f"'{start}'", f"'{end}'"
+    # 属地帖分母（按自然日传 'YYYY-MM-DD'，end 用次日 00:00 开区间）
+    base_where = f"{wd} >= {lo} AND {wd} < {hi}"
+    total = conn.execute(
+        f"SELECT COUNT(*) c FROM posts p WHERE {base_where}").fetchone()["c"]
+    local = conn.execute(
+        f"SELECT COUNT(*) c FROM posts p WHERE {base_where} AND p.is_local=1").fetchone()["c"]
+    types = {}
+    for key, label in _TAG_TYPES:
+        # 打标帖数（属地口径）与标签种类数、命中次数
+        r = conn.execute(
+            f"SELECT COUNT(DISTINCT t.post_id) posts, COUNT(*) hits, "
+            f"COUNT(DISTINCT t.tag_value) kinds "
+            f"FROM post_tags t JOIN posts p ON p.id=t.post_id "
+            f"WHERE t.tag_type=? AND {base_where}", (key,)).fetchone()
+        top = conn.execute(
+            f"SELECT t.tag_value v, MAX(t.tag_category) cat, "
+            f"COUNT(DISTINCT t.post_id) n "
+            f"FROM post_tags t JOIN posts p ON p.id=t.post_id "
+            f"WHERE t.tag_type=? AND {base_where} "
+            f"GROUP BY t.tag_value ORDER BY n DESC, t.tag_value LIMIT 15", (key,)).fetchall()
+        types[key] = {
+            "label": label,
+            "posts": r["posts"], "hits": r["hits"], "kinds": r["kinds"],
+            "coverage": round(r["posts"] / local, 4) if local else 0,
+            "top": [{"value": x["v"], "cat": x["cat"] or "", "n": x["n"]} for x in top],
+        }
+    return {"total": total, "local": local, "types": types}
+
+
+def tags_payload(day: str | None = None, days: int = 7) -> dict:
+    """内容打标看板：热点话题/场景/类别三类打标的分布、覆盖与趋势。
+
+    - 当日快照 by day（默认今天），含每个标签 Top15 + 与前一日环比；
+    - 近 days 天每日趋势（按天×tag_type 的打标帖数）；
+    - 覆盖率分母 = 窗口内属地帖（is_local=1）。
+    day 传 'YYYY-MM-DD'；无效/缺数据不抛错，前端显示空态。
+    """
+    try:
+        conn = _db()
+    except sqlite3.Error:
+        return {"error": "数据库不可用"}
+    try:
+        day = day or _today()
+        nxt = time.strftime("%Y-%m-%d", time.localtime(
+            time.mktime(time.strptime(day, "%Y-%m-%d")) + 86400))
+        prev = time.strftime("%Y-%m-%d", time.localtime(
+            time.mktime(time.strptime(day, "%Y-%m-%d")) - 86400))
+        cur = _tag_window(conn, day, nxt)
+        pre = _tag_window(conn, prev, day)
+        # 环比：直接查前一日每个 Top 标签的真实帖数（不能用 pre 的 Top15 映射——
+        # 标签掉出前一日 Top15 会被误记成 0，如「城中村」真实 5 帖）。
+        wd = "replace(p.published_at,'T',' ')"
+        for key, _ in _TAG_TYPES:
+            for x in cur["types"][key]["top"]:
+                pr = conn.execute(
+                    f"SELECT COUNT(DISTINCT t.post_id) n FROM post_tags t "
+                    f"JOIN posts p ON p.id=t.post_id "
+                    f"WHERE t.tag_type=? AND t.tag_value=? "
+                    f"AND {wd} >= ? AND {wd} < ?",
+                    (key, x["value"], prev, day)).fetchone()
+                x["prev"] = pr["n"]
+                x["delta"] = x["n"] - x["prev"]
+        # 近 N 天趋势
+        trend = conn.execute(
+            "SELECT substr(replace(p.published_at,'T',' '),1,10) d, t.tag_type k, "
+            "COUNT(DISTINCT t.post_id) n FROM post_tags t "
+            "JOIN posts p ON p.id=t.post_id "
+            "WHERE replace(p.published_at,'T',' ') >= date('now', ?) "
+            "GROUP BY d, k ORDER BY d", (f"-{max(1, min(days, 90))} day",)).fetchall()
+        td = {}
+        for r in trend:
+            td.setdefault(r["d"], {})[r["k"]] = r["n"]
+        series = [{"day": d, **{k: td[d].get(k, 0) for k, _ in _TAG_TYPES}}
+                  for d in sorted(td)]
+        return {
+            "day": day, "local": cur["local"], "total": cur["total"],
+            "types": cur["types"], "prev_day": prev,
+            "prev_local": pre["local"], "trend": series,
+            "hint": "口径：按帖子的发布时间统计；打标帖数去重（一帖多标签只算 1 帖）；"
+                    "覆盖率分母为该窗口内的属地帖。环比对比前一日同名标签的打标帖数。",
+        }
+    finally:
+        conn.close()
+
 
 # ───────────────────────── 公告台账（气象预警） ─────────────────────────
 

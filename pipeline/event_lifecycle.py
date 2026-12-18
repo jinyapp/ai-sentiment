@@ -61,6 +61,41 @@ ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = ROOT / "data" / "sentiment.db"
 
 COOL_DAYS = 3        # 超过 N 天无新帖判 closed（不进报告）
+# 重大事件不该「3 天不响就消失」：按风险分级延长观察期（2026-12-11 11·8 火灾实例，
+# 14 死事件在 12-08 大屏上整条不见了）。只在判 closed 时用，active/cooling 口径不变。
+COOL_DAYS_BY_RISK = {"高": 14, "中": 5, "低": 3}
+RISK_RANK = {"低": 1, "中": 2, "高": 3}
+RISK_HIGH = 0.7        # 0.0-1.0 分数换算成等级的阈值（analysis.risk 的口径）
+RISK_MID = 0.4
+
+
+def norm_risk(value) -> str:
+    """把任意 risk 输入归一到「高/中/低」（2026-12-11）。
+
+    背景：analyses.risk 是 0.0-1.0 的分数，events.risk 是三值枚举。原代码
+    `str(item.get("risk") or base["risk"])[:10]` 在模型没给枚举值时会直接把分数
+    当等级写进去，库里有 0.1/0.2/0.75 这种脏值。脏值的杀伤不在显示——它在
+    `_cool_days()` 里查不到，静默退回 COOL_DAYS(3 天)，观察期被砍掉大半；
+    在 `_absorb` 的「风险取更高」里也永远排最低。所以这里必须归一。
+
+    未知输入一律归「低」，宁可少给观察期也不凭空拔高。
+    """
+    s = str(value or "").strip()
+    if s in RISK_RANK:
+        return s
+    try:
+        f = float(s)
+    except (TypeError, ValueError):
+        return "低"
+    if f >= RISK_HIGH:
+        return "高"
+    if f >= RISK_MID:
+        return "中"
+    return "低"
+
+
+def _cool_days(risk: str | None) -> int:
+    return COOL_DAYS_BY_RISK.get(str(risk or "").strip(), COOL_DAYS)
 LOOKBACK_DAYS = 7    # 只与近 N 天有过动静的事件比对（更老的靠 LLM 也难判，且易错合并）
 NAME_STRONG = 0.92   # 名称几乎相同 → 直接认定同一事件
 NAME_WEAK = 0.60     # 名称部分相似 → 必须再过一道证据（同 owner，或字符二元组高度重合）
@@ -106,6 +141,56 @@ def _heat(p) -> int:
         return int(p["liked_count"] or 0) + int(p["comment_count"] or 0) + int(p["share_count"] or 0)
     except (KeyError, TypeError, IndexError):
         return 0
+
+
+DEDUP_HEAT = True      # 同指纹只计一次热度（2026-12-11）
+
+
+def _fp(p) -> str:
+    try:
+        return str(p["content_hash"] or "")
+    except (KeyError, IndexError, TypeError):
+        return ""
+
+
+def dedup_heat(rows) -> int:
+    """事件热度：同一段正文被多号搬运只算一次，取组内最高值（2026-12-11）。
+
+    实测近 30 天转载重复占 7.64%，但集中在热点上——金屋火灾 222 帖里有 96 条是同文，
+    马拉松事件 35 帖只剩 6 条独立内容。旧口径按帖累加，等于把搬运量当关注度。
+
+    取「组内最高」而不是「组内第一条」：一条被大量转发的通报，其原始帖互动数最高，
+    这才是真实关注度；取第一条会受采集顺序影响，不可复现。
+    """
+    if not DEDUP_HEAT:
+        return sum(_heat(r) for r in rows)
+    best: dict[str, int] = {}
+    plain = 0
+    for r in rows:
+        h = _heat(r)
+        fp = _fp(r)
+        if not fp:
+            plain += h
+            continue
+        if h > best.get(fp, -1):
+            best[fp] = h
+    return plain + sum(best.values())
+
+
+def uniq_count(rows) -> int:
+    """去重后的帖数（同指纹算一条）。用于报道加权，不替换展示用的真实帖数。"""
+    if not DEDUP_HEAT:
+        return len(rows)
+    seen: set[str] = set()
+    n = 0
+    for r in rows:
+        fp = _fp(r)
+        if fp:
+            if fp in seen:
+                continue
+            seen.add(fp)
+        n += 1
+    return n
 
 
 def _day_of(ts: str | None, fallback: str) -> str:
@@ -545,7 +630,8 @@ def _recompute(conn: sqlite3.Connection, eid: int, run_day: str,
                ev: dict | None = None) -> None:
     """按 event_posts 重算某事件的聚合字段与状态，并重建它的 event_days 快照。"""
     rows = conn.execute(
-        """SELECT ep.day d, p.published_at, p.liked_count, p.comment_count, p.share_count
+        """SELECT ep.day d, p.published_at, p.liked_count, p.comment_count, p.share_count,
+                  p.content_hash
              FROM event_posts ep JOIN posts p ON p.id = ep.post_id
             WHERE ep.event_id = ?""", (eid,)).fetchall()
     if not rows:
@@ -558,22 +644,24 @@ def _recompute(conn: sqlite3.Connection, eid: int, run_day: str,
         conn.execute("DELETE FROM event_days WHERE event_id=?", (eid,))
         conn.commit()
         return
-    by_day: dict[str, dict] = {}
+    by_day: dict[str, list] = {}
     for r in rows:
         d = r["d"] or _day_of(r["published_at"], run_day)
-        slot = by_day.setdefault(d, {"n": 0, "heat": 0})
-        slot["n"] += 1
-        slot["heat"] += _heat(r)
+        by_day.setdefault(d, []).append(r)
     days = sorted(by_day)
     first_day, last_day = days[0], days[-1]
-    posts_total = sum(v["n"] for v in by_day.values())
-    heat_total = sum(v["heat"] for v in by_day.values())
-    heat_peak = max(v["heat"] for v in by_day.values())
+    posts_total = sum(len(v) for v in by_day.values())   # 事实帖数，含转载，不去重
+    heat_total = sum(dedup_heat(v) for v in by_day.values())   # 热度按指纹去重
+    heat_peak = max(dedup_heat(v) for v in by_day.values())
     pub = sorted(str(r["published_at"] or "") for r in rows if r["published_at"])
     first_seen = pub[0] if pub else f"{first_day} 00:00:00"
     last_seen = pub[-1] if pub else f"{last_day} 00:00:00"
     gap = (date.fromisoformat(run_day) - date.fromisoformat(last_day)).days
-    status = "active" if last_day >= run_day else ("cooling" if gap <= COOL_DAYS else "closed")
+    _r = (ev or {}).get("risk")
+    if _r is None:
+        _row = conn.execute("SELECT risk FROM events WHERE id=?", (eid,)).fetchone()
+        _r = _row["risk"] if _row else None
+    status = "active" if last_day >= run_day else ("cooling" if gap <= _cool_days(_r) else "closed")
 
     # 新证据补强（2026-11-10 加 ≥2 帖护栏）：单帖事件不覆盖既有事件的表述——
     # 实测「忧患意识真的能救命」这类 1 帖事件被台账匹配到大事件后，把 name_latest
@@ -619,8 +707,9 @@ def _recompute(conn: sqlite3.Connection, eid: int, run_day: str,
     conn.execute("DELETE FROM event_days WHERE event_id=?", (eid,))
     cum_p = cum_h = 0
     for d in days:
-        cum_p += by_day[d]["n"]
-        cum_h += by_day[d]["heat"]
+        _rows = by_day[d]
+        cum_p += len(_rows)
+        cum_h += dedup_heat(_rows)
         conn.execute(
             """INSERT INTO event_days(event_id, day, new_posts, cum_posts, day_heat, cum_heat, status)
                VALUES (?,?,?,?,?,?,?)
@@ -628,7 +717,7 @@ def _recompute(conn: sqlite3.Connection, eid: int, run_day: str,
                  new_posts=excluded.new_posts, cum_posts=excluded.cum_posts,
                  day_heat=excluded.day_heat, cum_heat=excluded.cum_heat,
                  status=excluded.status""",
-            (eid, d, by_day[d]["n"], cum_p, by_day[d]["heat"], cum_h, "active"))
+            (eid, d, len(_rows), cum_p, dedup_heat(_rows), cum_h, "active"))
     conn.commit()
     # 地点（2026-12-09）：模型归组时给的 place 优先；没有就用规则从名称/摘要/关键词抽，
     # 只填空值——已有人工值（override）与模型值都不覆盖。
@@ -648,6 +737,13 @@ def _recompute(conn: sqlite3.Connection, eid: int, run_day: str,
         if _guess:
             conn.execute("UPDATE events SET place=? WHERE id=?", (_guess, eid))
             conn.commit()
+    # 事件级属地（2026-12-16）：每次重算都判定一次，place/名称稳定后结果就稳定。
+    # 只在「能判出来」时写（1 或 0），判不出保持原值——不把 NULL 盖成 NULL，
+    # 也不把已有人工判定冲掉（override 在下面的 _apply_ov 里最后盖回）。
+    _scope = _judge_scope(conn, eid)
+    if _scope is not None:
+        conn.execute("UPDATE events SET scope=? WHERE id=?", (_scope, eid))
+        conn.commit()
     # 人工改判覆盖（2026-12-09）：上面按模型结果改写过的字段，若治理台有人工值，
     # 在这里盖回去。放在最后，重跑多少次都不会把人工判断冲掉。
     try:
@@ -655,6 +751,48 @@ def _recompute(conn: sqlite3.Connection, eid: int, run_day: str,
     except ImportError:
         from .event_alias import apply_overrides as _apply_ov
     _apply_ov(conn, eid)
+
+
+def _judge_scope(conn: sqlite3.Connection, eid: int) -> int | None:
+    """判单个事件的属地（1 太原 / 0 外地 / None 判不出）。
+
+    两级：先看事件自身的地点证据（名称/place），判不出才看成员帖——
+    「一条太原帖都没有」才判外地，只要有就放行。口径与 events._apply_scope_gate
+    同源（都调 event_place），避免两处各写一套规则。
+    """
+    try:
+        from event_place import event_scope, event_scope_by_posts, LOCAL, NONLOCAL
+        from fiction_event_gate import is_fiction_event
+    except ImportError:
+        from .event_place import event_scope, event_scope_by_posts, LOCAL, NONLOCAL
+        from .fiction_event_gate import is_fiction_event
+    row = conn.execute(
+        "SELECT name, IFNULL(name_latest,'') nl, IFNULL(place,'') p, "
+        "IFNULL(summary,'') s, IFNULL(keywords,'') k "
+        "FROM events WHERE id=?", (eid,)).fetchone()
+    if not row:
+        return None
+    v = event_scope(row["name"], row["p"], row["s"], row["k"], row["nl"])
+    # 2026-12-17 剧情伪事件闸：event_scope 判属地（本该放行）时复核整个事件
+    # 是不是影视短剧冒充真实事件（822 型）。不碰「外地」判定。
+    if v == LOCAL:
+        fp = [dict(r) for r in conn.execute(
+            "SELECT IFNULL(p.content,'') content, IFNULL(p.nickname,'') nickname "
+            "FROM event_posts ep JOIN posts p ON p.id=ep.post_id WHERE ep.event_id=?",
+            (eid,)).fetchall()]
+        meta = " ".join(str(row[k] or "") for k in ("name", "nl", "s", "k"))
+        bad, why = is_fiction_event(meta, fp)
+        if bad:
+            return NONLOCAL
+    if v is not None:
+        return v
+    st = conn.execute(
+        """SELECT COALESCE(p.is_local,-9) f, COUNT(*) n
+             FROM event_posts ep JOIN posts p ON p.id = ep.post_id
+            WHERE ep.event_id=? GROUP BY 1""", (eid,)).fetchall()
+    loc = sum(r["n"] for r in st if r["f"] == 1)
+    non = sum(r["n"] for r in st if r["f"] == 0)
+    return event_scope_by_posts(loc, non)
 
 
 def _norm_event_name(name) -> str:
@@ -692,7 +830,7 @@ def _insert_event(conn: sqlite3.Connection, day: str, ev: dict,
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     pub = sorted(str(r["published_at"] or "") for r in members if r["published_at"])
     days = sorted({_day_of(r["published_at"], day) for r in members})
-    heat = sum(_heat(r) for r in members)
+    heat = dedup_heat(members)
     platforms = "·".join(sorted({str(r["platform"] or "") for r in members if r["platform"]}))
     _nm = _unique_name(conn, _norm_event_name(ev.get("name") or "未命名事件"), day)
     # 身份字段（2026-12-09 第一步）：只写不判。老事件 ev_key 为空，不会参与任何
@@ -710,7 +848,7 @@ def _insert_event(conn: sqlite3.Connection, day: str, ev: dict,
                               merge_policy, created_at, updated_at)
            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (_nm[:30], _nm[:30],
-         str(ev.get("sentiment") or ""), str(ev.get("risk") or ""),
+         str(ev.get("sentiment") or ""), norm_risk(ev.get("risk")),
          str(ev.get("summary") or ""), str(ev.get("suggestion") or ""),
          json.dumps(_keywords(ev), ensure_ascii=False), platforms,
          pub[0] if pub else f"{day} 00:00:00", pub[-1] if pub else f"{day} 00:00:00",
@@ -746,8 +884,8 @@ def _absorb(target: dict, ev: dict) -> None:
         target["summary"] = ev.get("summary")
     target["total_comments"] = max(
         int(target.get("total_comments") or 0), int(ev.get("total_comments") or 0))
-    if str(ev.get("risk") or "") in ("高",) and target.get("risk") != "高":
-        target["risk"] = ev.get("risk")
+    if RISK_RANK.get(norm_risk(ev.get("risk")), 0) > RISK_RANK.get(norm_risk(target.get("risk")), 0):
+        target["risk"] = norm_risk(ev.get("risk"))
     if not str(target.get("owner") or "").strip() and str(ev.get("owner") or "").strip():
         target["owner"] = ev.get("owner")
     # 身份要素随批内合并带走（2026-12-09）：keeper 若没给类型/要素，用被并的那条
@@ -1139,10 +1277,11 @@ def refresh_all_status(conn: sqlite3.Connection, day: str) -> None:
     conn.execute(
         """UPDATE events SET status = CASE
                   WHEN last_day >= ? THEN 'active'
-                  WHEN CAST(julianday(?) - julianday(last_day) AS INTEGER) <= ? THEN 'cooling'
+                  WHEN CAST(julianday(?) - julianday(last_day) AS INTEGER)
+                       <= CASE risk WHEN '高' THEN 14 WHEN '中' THEN 5 ELSE 3 END THEN 'cooling'
                   ELSE 'closed' END,
               updated_at = ?""",
-        (day[:10], day[:10], COOL_DAYS, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+        (day[:10], day[:10], datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
     conn.commit()
 
 
@@ -1216,11 +1355,18 @@ def reconcile(conn: sqlite3.Connection, day: str | None = None) -> int:
     return merged
 
 
-def as_of(conn: sqlite3.Connection, day: str) -> dict[int, dict]:
-    """某日视角的全部事件状态（回溯生成历史报告也一致，不看 events 表的当前值）。"""
+def as_of(conn: sqlite3.Connection, day: str, include_nonlocal: bool = False) -> dict[int, dict]:
+    """某日视角的全部事件状态（回溯生成历史报告也一致，不看 events 表的当前值）。
+
+    include_nonlocal=False（默认）时剔除非太原属地事件（events.scope=0）——台账、
+    热点榜、负面区都走这个出口，一处过滤全部生效（2026-12-16）。要全量（如治理台
+    复核「哪些被剔了」）传 True。
+    """
     day = day[:10]
     stats = _day_stats(conn)
     evs = {int(r["id"]): dict(r) for r in conn.execute("SELECT * FROM events")}
+    if not include_nonlocal:
+        evs = {k: v for k, v in evs.items() if v.get("scope") != 0}
     out: dict[int, dict] = {}
     for eid, by_day in stats.items():
         if eid not in evs:
@@ -1236,10 +1382,24 @@ def as_of(conn: sqlite3.Connection, day: str) -> dict[int, dict]:
         cum_posts = sum(by_day[d]["n"] for d in upto)
         cum_heat = sum(by_day[d]["heat"] for d in upto)
         gap = (date.fromisoformat(day) - date.fromisoformat(last_active)).days
-        status = "active" if new_on_day else ("cooling" if gap <= COOL_DAYS else "closed")
+        status = ("active" if new_on_day
+                  else ("cooling" if gap <= _cool_days(evs[eid].get("risk")) else "closed"))
         m = evs[eid]
+        # 事发视角的天数（2026-12-11）：day_index 是采集视角、与 event_days 对齐不能改，
+        # 这里另给一个"事发到现在第几天"，金屋那种 8 个月前的事一眼能看出来。
+        _occ = (m.get("occurred_at") or "")[:10]
+        _elapsed = None
+        if _occ:
+            try:
+                _d = (date.fromisoformat(day) - date.fromisoformat(_occ)).days
+                _elapsed = _d + 1 if _d >= 0 else None
+            except ValueError:
+                _elapsed = None
         out[eid] = {
             "eid": eid,
+            "occurred_at": m.get("occurred_at") or "",
+            "occurred_precision": m.get("occurred_precision") or "unknown",
+            "elapsed_days": _elapsed,
             "name": m["name"],
             "name_latest": m.get("name_latest") or m["name"],
             "sentiment": m.get("sentiment") or "",
@@ -1254,6 +1414,10 @@ def as_of(conn: sqlite3.Connection, day: str) -> dict[int, dict]:
             "cum_heat": cum_heat,
             "status": status,
             "is_new": 1 if days[0] == day else 0,
+            # 综述类标记（2026-12-11）：台账据此跳过「多起/多地」汇总条目
+            "digest": int(m.get("digest") or 0),
+            # 事件级属地（2026-12-16）：1 太原 / 0 外地 / None 未判
+            "scope": m.get("scope"),
         }
     return out
 
@@ -1386,9 +1550,17 @@ def ledger(conn: sqlite3.Connection, day: str, lookback: int = 7,
     day = day[:10]
     since = (date.fromisoformat(day) - timedelta(days=lookback)).isoformat()
     life = as_of(conn, day)
+    # 窗口口径（2026-12-11 修）：原来卡的是「首现日 >= since」，跨月还在发酵的大事件
+    # 会整条掉出台账——11·8 豪生火灾（首现 11-08）在 11-22 之后查不到，11-26 起的
+    # 金屋大厦火灾（221 帖）在 12-08 当天台上也查不到，正是最该跟的两条。改为按
+    # 「最近一次有帖的日子」判定：status 已是 active/cooling 本就意味近 3 天有动静，
+    # 这里只防 last_active 异常。窗口只用于判定「在册」，不再决定事件能否入表。
     picked = [v for v in life.values()
-              if v["first_day"] >= since
+              if v["last_active"] >= since
               and v["status"] in ("active", "cooling")
+              # 综述类（多起/多地汇总）不进台账（2026-12-11）：它们是若干场事故的
+              # 合集，和单场事件并排会被读成「又出了一起」。
+              and not int(v.get("digest") or 0)
               and (v["status"] == "cooling"
                    or int(v["day_index"]) >= 2
                    or int(v["cum_posts"]) >= 10)]
@@ -1435,13 +1607,16 @@ def ledger(conn: sqlite3.Connection, day: str, lookback: int = 7,
                  FROM event_posts ep JOIN posts p ON p.id = ep.post_id
                 WHERE ep.event_id = ? ORDER BY h DESC LIMIT 1""", (eid,)).fetchone()
         first_seen = conn.execute(
-            "SELECT first_seen FROM events WHERE id=?", (eid,)).fetchone()
+            "SELECT first_seen, place FROM events WHERE id=?", (eid,)).fetchone()
         rows = conn.execute(
             """SELECT day, new_posts FROM event_days WHERE event_id=? AND day<=?
                 ORDER BY day DESC LIMIT 5""", (eid, day)).fetchall()
         v = dict(v)
         v["rep"] = dict(rep) if rep else None
         v["first_seen"] = (first_seen[0] if first_seen else None)
+        # 地点（2026-12-11）：同名不同址的火灾/纠纷并排时，只靠名字读者分不清
+        # （「太原柳巷火灾」是迎泽区柳巷街道豪生公寓，不是柳巷商圈）。
+        v["place"] = (first_seen[1] if first_seen else None)
         v["recent"] = [{"day": r["day"], "n": r["new_posts"]} for r in rows]
         v["peak_day"] = max(
             ((r["day"], r["day_heat"]) for r in conn.execute(

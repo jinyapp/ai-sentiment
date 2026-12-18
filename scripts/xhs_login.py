@@ -35,7 +35,9 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.stdout.reconfigure(errors="replace")
+# 2026-12-14：管道场景下默认编码是 cp936，父进程（login_hub）按 utf-8 读会乱码。
+# 显式钉 utf-8，和 login_hub/platform_login_state 保持一致。
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 LOGIN_URL = "https://www.xiaohongshu.com/explore"
 MC_PY = ROOT / "vendor" / "MediaCrawler" / ".venv" / "Scripts" / "python.exe"
@@ -59,6 +61,11 @@ def _env() -> dict:
     tmp = ROOT / ".tmp"
     tmp.mkdir(exist_ok=True)
     env["TEMP"] = env["TMP"] = str(tmp)   # playwright mkdtemp 在受限环境会 EPERM
+    # 子脚本（xhs_login_state / xhs_cookie_from_cdp / xhs_check_cookie）的输出都经管道
+    # 回到本进程，若不钉 utf-8 它们会按 cp936 写、本进程按 utf-8 读 → 中文全变问号。
+    # 只设 PYTHONIOENCODING（只管 stdio），不设 PYTHONUTF8：后者会改 open() 默认编码，
+    # 波及 MediaCrawler 读写数据文件的行为，属于不必要的风险。
+    env["PYTHONIOENCODING"] = "utf-8"
     return env
 
 

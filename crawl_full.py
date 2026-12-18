@@ -65,13 +65,14 @@ import traffic_meter  # noqa: E402  (分段流量计量，logs/traffic_stages.js
 from collect_social import (MC_PY, crawl, crawl_by_ids, ingest_platform,  # noqa: E402
                             last_risk_marker)
 from comment_backfill import run as run_comment_backfill  # noqa: E402  (B.1 评论补齐批)
-from crawl_common import (acquire_lock, all_post_ids,               # noqa: E402
+from crawl_common import (_ci, acquire_lock, all_post_ids,               # noqa: E402
                           FULL_SOFT_MAX_HOURS,
-                          full_soft_stop_hit, hot_items_by_platform, is_shudi_text,
+                          full_soft_stop_hit, hits_any, hot_items_by_platform, is_shudi_text,
                           negative_refresh_ids,
                           new_post_ids, platforms_from_topics, prune_posts,
                           push_batch_brief, release_lock, shudi_words,
                           shudi_words_daily, window_for)
+from event_watch import as_themes, hits as ev_hits  # noqa: E402  (config/event_watch.yaml 事件追踪词)
 from db import get_conn, log_run  # noqa: E402
 from weibo_city_hot import crawl_t3_hot_topics  # noqa: E402  (T3 本地热榜：微博同城热搜话题词)
 from douyin_city_hot import crawl_t3_dy_topics  # noqa: E402  (T3 本地热榜：抖音侧，微博话题词桥接)
@@ -117,14 +118,34 @@ def main() -> int:
 def _run(args, start: datetime, end: datetime) -> int:
     shudi = shudi_words_daily()   # 搜索关键词：隔天半量轮换（风控降频第三轮）
     shudi_full = shudi_words()    # 属地判定：全量（不因当日只搜一半而漏判/误删）
+    # 事件追踪词（config/event_watch.yaml）：不参与隔天轮换，每批都搜。
+    # 全量批按属地词表搜，事件专名（豪生公寓）不属于地名，落不进 shudi，得单独加。
+    ev_themes = as_themes()
+    ev_words: list[str] = []
+    ev_match: list[str] = []
+    for _t in ev_themes:
+        ev_words.extend(_t.get("keywords") or [])
+        ev_match.extend(_t.get("match_terms") or _t.get("keywords") or [])
+    if ev_words:
+        print(f"[full] 事件追踪 {[t['name'] for t in ev_themes]} → 加搜 {len(ev_words)} 词")
     platforms = ([p.strip() for p in args.platforms.split(",") if p.strip()]
                  if args.platforms else platforms_from_topics())
     # 停采开关（2026-10-22，config/platforms.yaml）：--platforms 显式指定也服从，
     # 避免手跑时又把已停采平台带回来。
+    # 2026-12-15：filter_enabled 现在同时剔除「停采」与「隔天轮空」两类平台，
+    # 两者的日志要分开说，否则排查时看不出到底是停采了还是今天排班轮空。
+    _off_cfg = platform_switch.disabled()
+    _off_alt = platform_switch.alternate_off()
     _kept = platform_switch.filter_enabled(platforms)
-    _dropped = sorted(set(platforms) - set(_kept))
+    _dropped = [p for p in platforms if p not in _kept]
     if _dropped:
-        print(f"[full] 停采平台 {_dropped}（config/platforms.yaml disabled），本批跳过")
+        _by_cfg = [p for p in _dropped if p.lower() in _off_cfg]
+        _by_alt = [p for p in _dropped if p.lower() in _off_alt]
+        if _by_cfg:
+            print(f"[full] 停采平台 {_by_cfg}（config/platforms.yaml disabled），本批跳过")
+        if _by_alt:
+            print(f"[full] 隔天轮空 {_by_alt}（config/platforms.yaml platforms_alternate），"
+                  f"本批跳过、明日再采")
     platforms = _kept
     # 单帖评论上限（2026-11-09 P2-4）：统一读 config/risk.yaml，不再读 topics.yaml。
     # 重点帖（风险≥premium_risk_min 或 互动≥premium_heat_min）由评论补齐批自动放宽到
@@ -187,8 +208,9 @@ def _run(args, start: datetime, end: datetime) -> int:
                   f"跳过剩余采集（自 {pf} 起），直接进剪枝/分析/简报收尾")
             break
         st: dict = {}
-        with traffic_meter.stage(f"搜索-{pf}({len(shudi)}词)", BATCH):
-            rc = crawl(pf, shudi, max_comments=search_max_c, stats_out=st)
+        words = shudi + ev_words if ev_words else shudi
+        with traffic_meter.stage(f"搜索-{pf}({len(words)}词)", BATCH):
+            rc = crawl(pf, words, max_comments=search_max_c, stats_out=st)
         np_, nc_ = ingest_platform(conn, pf, window=(start, end))
         st.update({"rc": rc, "new_posts": np_, "new_comments": nc_})
         crawl_stats[pf] = st
@@ -202,8 +224,17 @@ def _run(args, start: datetime, end: datetime) -> int:
     # 仅命中需伴随档词（解放路/滨河路/双塔…）且无城市名同帖共现的新增帖在此出窗，
     # 与报告/简报层一致（此前用粗口径 hits_any，本溪「滨河路」帖即漏至此层）。
     new_ids = new_post_ids(conn, snap)
-    prune = prune_posts(conn, new_ids, start, end,
-                        keep_filter=lambda row: is_shudi_text(row.get("content") or ""))
+    _ev_terms = list(ev_match) if ev_match else []
+
+    def _keep(row, _e=_ev_terms):
+        body = row.get("content") or ""
+        # 事件追踪词命中即保留：专名（豪生公寓）本身已界定本地某场具体事件，
+        # 正文常不带「太原」，按属地判定会被剪掉。组合词要求同帖全中。
+        if _e and ev_hits(body, _e):
+            return True
+        return is_shudi_text(body)
+
+    prune = prune_posts(conn, new_ids, start, end, keep_filter=_keep)
 
     # ---- 3.5 评论补齐批（B.1 解耦，2026-09-02）----
     # 搜索批 max_comments=0 只采帖；本步对「本批新增 ∧ 剪枝后存活 ∧ 搜索快照显示有评论」

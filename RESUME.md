@@ -1,7 +1,7 @@
 # RESUME —— 太原舆情监测系统 · 续作指南
 
 > 用途：新会话接手时先读本文件，快速掌握「现在是什么状态、异常怎么查、命令怎么写」。
-> 链路细节以 [`docs/全链路逻辑梳理.md`](docs/全链路逻辑梳理.md) 为准；故障复盘查 [`docs/运维笔记.md`](docs/运维笔记.md)；历史巡检记录归档在 [`docs/archive/RESUME-历史记录-截至2026-10-23.md`](docs/archive/RESUME-历史记录-截至2026-10-23.md)。
+> 链路细节以 [`docs/全链路逻辑梳理.md`](docs/全链路逻辑梳理.md) 为准；故障复盘查 [`docs/运维笔记.md`](docs/运维笔记.md)；**改配置前先查 [`docs/配置说明.md`](docs/配置说明.md)**（每份 yaml 谁在读、改了何时生效、哪些是生成物不能手改）；历史巡检记录归档在 [`docs/archive/RESUME-历史记录-截至2026-10-23.md`](docs/archive/RESUME-历史记录-截至2026-10-23.md)。
 
 ---
 
@@ -11,9 +11,10 @@
 
 | 模块 | 状态 | 要点 |
 |---|---|---|
-| 全量批 `crawl_full.py` | ✅ 每日 00:00 | 属地词半量（约 53 词）+ T3 同城热搜 + 评论补齐 + 7 天热帖刷新；窗口 `[前日 00:00, 今日 00:00)`；近期实测 1~2.5h（最快 7min，最慢 2h14m），软停 6.5h / 硬顶 8h |
+| 全量批 `crawl_full.py` | ✅ 每日 00:00 | 属地词半量（约 53 词）+ T3 同城热搜 + 评论补齐 + 7 天热帖刷新；窗口 `[前日 00:00, 今日 00:00)`；**当前采 5 平台：wb/xhs/dy/tt/ks**（tieba/bili/zhihu 已于 12-15 停采），剩余平台实测约 **3.4h**，硬顶 8h |
 | 增量批 `crawl_incremental.py --batch 18` | ✅ 每日 18:00 | T1/T2/T4 共 44 词 + 属地/热度剪枝；窗口 `[今日 00:00, 18:00)` |
-| 舆情晚报 `report.py` | ✅ 每日 20:30 | 纯报告不采集；四节（概览 / 负面事件 + 关注事件 / 热点 TOP20 / 研判） |
+| 舆情晚报 `report.py` | ✅ 每日 20:30 | 纯报告不采集；四节（概览 / 负面事件 + 关注事件 / 热点 TOP20 / 研判）；属地兜底闸按 eid 查 `scope=0` 剔非属地事件 |
+| 事件归组 `events.py` | ✅ 日报前置 | 入池前 `fiction_filter` 剔影视短剧帖；写台账前 `_apply_scope_gate` 统一判属地；`fiction_event_gate` 事件级剧情复核 |
 | 日报终版 `run_final_report.ps1` | ✅ 每日 07:00 | `events.py` 先按完整自然日归组，再 `report.py --window day`；同时刷新 `web/data/reports.js`、`drill.js` |
 | 周复盘 `weekly_review.py` | ✅ 周一 09:00 | 指标 + 词库建议，落盘后自动推送 |
 | 积压分析 `analyze.py --mode backlog` | ✅ 每 30 分钟 | 全库未分析帖，`--max-run 400 --workers 6` |
@@ -21,9 +22,9 @@
 | 同城热搜 `weibo_city_hot.py` | ✅ 每 2 小时 | 微博太原同城榜 + 抖音全国榜过滤 |
 | TrendRadar 热榜 | ✅ 容器常驻 | 每 2h 奇数点采集，07:00 晨报 / 21:00 晚报推送 |
 | CDP Chrome 保活 | ✅ 登录时 + 每 15 分钟 | 专用 profile 常开 9222 |
-| 出口自动切换 | ✅ 批次内 | 批次切手机热点、结束归还；`egress-guard` 每 5 分钟兜底 |
+| 出口自动切换 | ✅ 批次内 | 批次切手机热点、结束归还；`egress-guard` 每 5 分钟兜底，并自愈 `127.0.0.1:7891` 分流代理（2026-12-15 新增） |
 | 任务唤醒 | ✅ 已开 | 5 个关键任务 `WakeToRun=True`；跑批期间 `SetThreadExecutionState` 阻止待机（`scripts\power_keepawake.ps1`） |
-| 采集平台 | ✅ 微博 / 抖音 / 头条 / 小红书（`disabled: []`） | 小红书 12-04 掉到 10 条，登录态不稳，见待办 |
+| 采集平台 | ✅ wb / xhs / dy / tt / ks + site（官媒） | tieba/bili/zhihu 12-15 停采；tt 只取热榜+本地 feed（`hot_only:["tt"]`，搜索已修好但不划算）；开关见 `config/platforms.yaml` |
 | 官媒直采 `site_collect.py` | ✅ 每日 08:00（`ai-sentiment-site`） | 7 家站点已注册：太原新闻网、太原广电网、央广网·山西、新华网·山西、人民网·山西、中新网·山西、山西新闻网；`platform='site'`、`source_class='官媒'`；12-03 起才真正出数；12-08 起带并发锁 `logs\.site.lock` |
 | 开机自检补偿 `startup_catchup.ps1` | ✅ 开机登录后 120s（启动项） | 12-08 加。逐日探测「有帖没归组 / 没出报」，缺就补 events + 日报 + 网页数据（不发邮件）。**关机导致的断档靠这个兜，不靠 WakeToRun** |
 | 临时目录清理 `clean_tmp.ps1` | ✅ 全量批收尾 + 每次开机 | 12-08 加。只删 .tmp 里 6 小时前的文件，`jieba.cache` 保留 |
@@ -311,7 +312,7 @@ wsl.exe -d Ubuntu-22.04 -u root -- systemctl start vllm
 
 ### 一之五补三（2026-12-08 晚）出口 IP 守卫：按出口统计失败率 + 超阈值熔断
 - 背景：三平台被出口 IP 级风控（抖音 461/216、微博 blocked）反复打断，而现有 `risk_control.Breaker` 只看日志标记与连续失败，**封的是平台**；实际坏掉的是某一条出口（代理端口/某张卡）。同一平台换条线本可继续跑，熔断却把整个平台停掉。
-- `pipeline/ip_guard.py`（新）：读 `config/egress.yaml` 的 `slots`，`pick(platform)` 按顺序返回第一条未封禁出口；`report()/note_failed_marker()` 按「一次采集子进程 = 一个样本」记成败，近 `window_min` 分钟样本数 ≥ `min_samples` 且失败率 ≥ `fail_rate` 就把该 slot 封 `cooldown_min` 分钟，状态写 `logs/ip_guard.json`。同一平台全部 slot 在封禁期抛 `EgressBlocked`。
+- `pipeline/ip_guard.py`（新）：读 `config/egress.yaml` 的 `slots`，`pick(platform)` 按顺序返回第一条未封禁出口；`report()/note_failed_marker()` 按「一次采集子进程 = 一个样本」记成败，近 `window_min` 分钟样本数 ≥ `min_samples` 且失败率 ≥ `fail_rate` 就把该 slot 封 `cooldown_min` 分钟，状态写 `logs/ip_guard.json`。同一平台全部 slot 在封禁期抛 `EgressBlocked`。手机网卡不在位时，本机手机代理 slot（`127.0.0.1`）也视为不可用——`phone_nic_available()`/`_is_phone_slot()`，失败开放：xhs 无办公 slot 故跳过本片、wb/dy 照常走办公网，不退回直连打脏 IP（2026-12-18 #121）。
 - `collect_social.py`：`_proxy_env()` 改为先问 `ip_guard.pick()`（无 slot 时回落 `proxy.yaml` 旧口径，`enabled: false` 时行为不变）；搜索批与详情批捕获 `EgressBlocked` 后**跳过本轮而不是退回直连**——退回直连等于拿主出口去顶坏掉的代理，正是之前把办公网 IP 一起搭进去的路子。片末按 `returncode != 0` 或日志风控标记记一次失败样本，纯空结果（退出码 0、无标记）不算失败，避免把「今天真没内容」记成 IP 坏。
 - `health_check.py`：新增 `_egress_msgs()`，把「哪条线被封、失败率多少、封到几点、怎么手动解」写进 30 分钟巡检告警，与既有「风控熔断」条目并列但不重复（一个说平台被停，一个说线路被停）。
 - 配置：`config/egress.yaml` 入 `.gitignore`（含代理账号口令），入库的是 `config/egress.example.yaml`。**手机流量那条线不在这里配**——它是整机路由切换（`scripts\net_egress.ps1` + `egress_lib.ps1`，批次占用/结束归还），本文件只管「同一台机器按平台走不同 HTTP 代理」的场景（机房专线拆多个代理端口）。
@@ -419,3 +420,154 @@ wsl.exe -d Ubuntu-22.04 -u root -- systemctl start vllm
 - 控制台并入 `scripts\gov_server.py`（8787 一个端口，避免为只读页再起服务）：静态服务 `web/`（`/` = 日报大屏 index.html，另 `/gov.html /crawl.html /traffic.html /words.html /console.css /console.js`）；`scripts\console_api.py` 提供 `traffic_payload / crawl_payload / words_payload`，对应 `GET /api/traffic /api/crawl?day= /api/words`。
 - 流量页：月额度（含按天趋势，`phone_usage` 新增 `days`）、代理存活、槽位封禁、分片台账（平台×出口，手机 MB/失败/风控标记）、代理按域名、今日阶段、最近分片。采集页：`job_runs` 批次、平台产量 vs 前日、失败分片、评论期望/实得/止损原因（按 `crawled_at` 过滤，hot_only 平台不报「静默失败」）。词表页：只读结构 + 属地词 30 天产帖排行/零产出/后 25% 观察项（明确不自动改词）。
 - 启动：`scripts\start_ai_sentiment.ps1` + 根目录 `启动舆情控制台.cmd`——模型（都不通则 `switch-local-stack.ps1 -To llama` 并等 3 分钟）→ CDP Chrome（`ensure_chrome_cdp.ps1`，幂等）→ 分流代理（`net_split.ps1 ensure`，手机不在就直连）→ 控制台 8787 → 开浏览器。参数 `-NoModel` / `-NoBrowser`。
+
+### 一之十二（2026-12-15）采集页日期/评论口径与编码修复
+- 采集页查询未来日期时自动回退服务器今天并提示，避免把“尚未发生”显示成批次全 0；评论 KPI 按 `comments.collected_at` 实际入库统计，不再依赖不完整的 `comment_crawl_log`。
+- 修复专项报告桥 `✓` 的 GBK 异常、xhs 登录态子进程 GBK 解码异常；日报终版保留渲染但会把局部失败累计到最终退出码。
+- 已补跑女篮事件专项报告（e762，149 帖）。详见 `docs/运维笔记.md` #93。控制台后端改动需重启 8787 服务加载。
+
+### 一之十三（2026-12-15）评论深采依赖驱动 + 09:30 当日兜底
+- 全量批改为尾部抖音补读结束后才标记 done，并立即触发评论深采；03:10 首次触发最长等到 08:10。现有积压任务在 09:30~09:59 做一次幂等补跑，避免管理员权限不足时改不动计划任务。full/full2 仅允许 10 点前起步，13:30 wall deadline 截断。详见 `docs/运维笔记.md` #95。
+
+### 一之十四（2026-12-15）上一轮的触发链路被证伪，四处二次修正
+- **`Start-Process` 拉起的子进程活不过父脚本**：`run_full_crawl.ps1` / `run_backlog.ps1` 里的评论深采触发与 09:30 兜底**当天全部没起来**（只有一行日志、零 comment_tiers 产物）。已统一改用 `wscript.exe + scripts\run_hidden.vbs`——即现有 `ai-sentiment-comment-full` 任务的动作形式，12-15 03:10 实跑 `LastTaskResult=0` 有实证。**以后在本项目里派生需长期存活的子进程，一律走这条路径，不要用 `Start-Process`。**
+- `comment_full.wait_after_sec` 18000→**25200（7h）**：12-15 全量批 06:52 才结束，评论批 06:09:59 差 42 分钟放弃，当天 10 个热点帖零评论。
+- `crawl_inc_eve.window` 19:30→**19:00**：该批从未注册成计划任务，唯一调用方是评论批结束后的内联触发，而评论批常在 19:00~19:30 结束，12-12/12-13 两次全被 `out_of_window` 丢弃。
+- 手机出口代理 **`127.0.0.1:7891` 加自愈**：`egress_guard.ps1`（每 5 分钟）在「端口未监听 ∧ 手机网卡在位」时补起；此前代理只在批次开头拉起一次，热点一断就再无重试，导致全平台挤在办公网 IP 上（当月手机流量仅 12-10 一天有量）。`net_split.ps1` 同时修掉 `http_proxy`/`HTTP_PROXY` 大小写重名导致的 `Start-Process` 字典异常。
+- 详见 `docs/运维笔记.md` #96。~~**待办**：八平台全量批已 6h52m、擦边越过 6.5h 软停线，加平台前必须先解决容量。~~
+  → **已于同日中午处理完，见「一之十五」**。
+
+### 一之十五（2026-12-15 中午）全量批容量：bili/tieba 隔天轮换 + 热帖刷新无收益收窄
+
+- **成因查清**：耗时不是卡死，而是可复算的 `词数 × 每词条数 × 单帖间隔`。12-15 全量批 6.85h 里，
+  `搜索-tieba`（6971s / 63词×20条×12s）+ `搜索-bili`（6418s / 63词×20条×5s）合计 **3.72h = 54%**，
+  当天这两家的属地产出是 2 帖（疏通下水道广告、修仙小说网盘）+ 3 帖（旅行 vlog、雕刻 logo、吴彦祖）全噪音。
+- **关键坑：`notes_per_keyword` 对这两家无效**——`bilibili/core.py:209-211` 把 `bili_limit_count` 写死 20，
+  且 `MAX_NOTES_COUNT < 20` 会被**反向抬回 20**（配 8 等于没配）；`tieba/core.py:157-159` 写死 10。
+  只有 tieba 配 10 是有效下限。改配置前先看这两个文件，别以为调小就能快。
+- **改动**：
+  1. `config/platforms.yaml` 新增 `platforms_alternate: ["bili","tieba"]` —— 按日期奇偶隔天轮换，单日只跑一家
+     （与 `shudi_words_daily` 同一套 `toordinal()%2` 口径）。
+  2. `platform_switch.py` 新增 `alternate()` / `alternate_off()`，`filter_enabled()` 叠加轮空判定；
+     **`is_enabled()` 刻意不含轮空**（否则轮空那天健康检查会误报 0 产出）。
+  3. `crawl_incremental.py` 原来直接用 `disabled()` 绕过了轮换，已改为 `disabled() | alternate_off()`。
+  4. `health_check._platform_zero_yield()` 显式跳过今日轮空平台。
+  5. `notes_per_keyword: tieba: 10`；bili 故意不配（配了无效且误导）。
+  6. `crawl_common._hot_refresh_cap()` 新增「无收益自动收窄」：连续 3 次 `hot_refresh` 台账
+     `new_comments=0` → 该平台热帖名额 30→8，刷出评论立即恢复。wb 近 9 天有 5 天为 0（每次仍烧 65 分钟）。
+     `negative_refresh_ids` 走原额，负面预警通道不受影响。
+- **预期**：6.85h → 约 **5.07h**，离 6.5h 软停线留 1.43h。
+- 详见 `docs/运维笔记.md` #97。
+
+### 一之十六（2026-12-15 10:40）停采 tieba/bili/zhihu，剩余五平台约 3.4h
+
+- `config/platforms.yaml` → `disabled: ["tieba", "bili", "zhihu"]`。这三家在 12-15 实批合计 **3.74h（54.6%）**，
+  属地产出 5 帖全噪音；zhihu 虽 89s，但近 8 天存量 5 帖、属地 1 帖。
+- **剩余平台只有 wb/xhs/dy/tt/ks 五个**，实测耗时：
+  - **稳态预期 ≈ 3.4h**（四平台时代中位 + ks 实测）
+  - 乐观 3.10h（12-15 实批剔除，但 wb 当天 blocked 计 0）
+  - 悲观上界 6.43h（各项取历史最大）
+  - 离 6.5h 软停线余量约 3h
+- 剩余最贵三项：热帖刷新-dy 1.06h、搜索-wb 0.85h、评论补齐 0.70h。
+  ks 只有 1 次样本（914s），可靠性弱；若后续偏高可一并停采或纳入轮换。
+- `platforms_alternate` 保留但不空转（`disabled` 优先级更高，取并集）。
+  将来想改回「低频不停」，把 bili/tieba 从 `disabled` 删掉即可自动按奇偶轮换。
+- 详见 `docs/运维笔记.md` #98。
+
+### 一之十七（2026-12-15 10:53）修掉僵尸代理：在听但一条也转不出去
+
+- **故障**：7891 在听（PID 75484），但 `logs/netbind_stats.json` 是
+  `phone_ip: 172.20.10.8 / requests: 0`，而本机早已没有手机网卡（只剩 `172.31.0.1` WSL 和
+  `172.15.37.72` 办公网）。穿代理实测 `RemoteDisconnected`（0.0 秒）。
+  批次会以为出口正常，实际所有走 7891 的请求都在出站第一步断掉——很容易被误读成平台风控。
+- **两个根因**：① `netbind.serve()` 启动时解析一次 `phone_ip` 就**冻结**进 `_handle(c, ip)`；
+  ② `egress_guard.ps1` 的 `Test-BindPort` 只看 `$c.Connected`，握手成功即判健康，永不重起。
+  `net_split.ps1 ensure` 同样只看端口，僵尸占着端口还会让新进程 bind 失败。
+- **改动**：
+  1. `pipeline/netbind.py`：源地址**每条连接现取**（`current_source()`，2s 缓存）；
+     取不到时**回 502 + `X-Netbind-Error: no-phone-source`，绝不退回直连**（直连会打脏办公网 IP）；
+     绑定 IP 变化同步写进 stats。新增 `--selftest`（穿代理真打 CONNECT，拿到 200 才算可用）。
+  2. `scripts/egress_guard.ps1`：新增 `Test-ProxyHealth()` —— 比对 `stats.phone_ip` 是否还在
+     `Get-NetIPAddress` 里 + 跑 `--selftest`。不健康先 `net_split.ps1 stop` 收僵尸，再按网卡是否在位
+     决定补起或不动。
+  3. `collect_social._local_proxy_alive()`：加同样的绑定 IP 比对（零网络开销）；判不健康且端口还开着时
+     先 `_kill_stale_proxy()` 再 Popen，避免 bind 失败。
+- **验证**：`有效源地址 200` / `普通HTTP转发 200` / `网卡消失→502` / `网卡恢复→自动继续` **4/4**；
+  `_local_proxy_alive` 四场景 **4/4**；实跑守护打出「僵尸：绑定源地址 172.20.10.8 已不在本机 →
+  手机网卡不在位 → 不补起代理」，7891 已清空。
+- **仍未验证**：热点插上后的端到端（本次会话全程无手机网卡）。恢复后看
+  `logs/netbind_stats.json` 的 `requests` 是否开始增长。
+- 详见 `docs/运维笔记.md` #99。
+
+### 一之十八（2026-12-15 11:20）头条搜索根因收口：桌面 UA 被弹滑块，改移动端 UA
+
+- **一句话结论**：接口没坏，是**请求指纹被判自动化**。桌面 UA 下，
+  不带 cookie 回「抱歉，未找到相关结果」，带 `ttwid` 直接回**滑块页**
+  （`challenge_code: 1366`，`type: verify / subtype: slide`）。
+- **排除法做全了**：UA 126→158、补全套 `sec-ch-ua`/`sec-fetch-*`、cookie 四态
+  （无/仅 ttwid/去登录态/全套 18 个）、换手机出口 IP —— **全部照弹**。
+  最硬的证据：**CDP 打开真实 Chrome 158 访问同一 URL 也是空页**（`bodyLen=87`），
+  页内 `fetch` 直接 `challenge:true`。→ 与 IP、cookie、UA 版本号都无关。
+- **正解**：移动端 UA（`iPhone OS 17_0`），**不需要任何 cookie**。连打 12 次 + 追加 8 次
+  （累计 30+ 请求）**0 次滑块**；`offset 0/15/30/45` 返回互不相同 ID，翻页有效；
+  单页 10 卡有 5~7 张有效内容卡。
+- **另两处必修**：① 时间字段是 `publish_time`（秒级字符串），旧代码读 `create_time` → `ts` 恒 None
+  全被丢；② 平台**已取消时间窗**（`source_time_type` 传什么结果都一样）→ 必须应用层自卡，
+  新增 `TT_MAX_AGE_HOURS = 27.0` + `_fresh_enough()`。
+- **`hot_only: ["tt"]` 保留，但理由变了**：实测 10 词 × 2 页 = **36.9 MB**，
+  100 卡 → 31 有效 → **27h 内仅 2 条**；按 44 词推算 ≈160MB/天换个位数产出，
+  而热榜 0 额外成本就有 98 条/天。想恢复：删掉列表里的 `"tt"` 即可，代码已能跑通。
+- **顺带纠正一个误解**：tt **从来没停摆**，每天仍入 138~160 条（热榜 + 太原本地 feed），
+  只有关键词搜索通道是 0，而它 12-08 起就被主动关了。
+- 详见 `docs/运维笔记.md` #100 / #101。
+
+### 一之十九（2026-12-15 11:28）xhs 无需重扫码；`Login state False` 是噪声
+
+- **手机出口已恢复**：11:00:10 守护打出 `手机网卡 172.20.10.8 在位 → 补起代理` →
+  `代理已恢复且转发正常`；`--selftest` 拿到 CONNECT 200。两条出口确实分开：
+  直连 `111.53.225.234`（办公网移动）vs 走 7891 `218.26.158.184`（手机联通）。
+- **xhs 登录态有效**：CDP 里 `logged_in: true`（`小红薯63BFD384`）；
+  `xhs_cookie_from_cdp.py` 同步后 16 个键、`a1` 在、有效至 2027-12-11。
+- **`scripts/xhs_check_cookie.py` 实跑 PASS**（搜索「太原」正常、评论逐条拉到）。
+- **修正一条旧认知**：`Login state result: False` **不是**失效信号。`xhs/core.py:222`
+  的 `pong()` 失败只表示 `query_self` 没通，随后会走 `login_by_cookies` 注入文件 cookie 继续，
+  业务不受影响（12-12、12-14、12-15 都是 False 但每次都正常搜到并抓了评论）。
+  真判据 = 有没有搜出内容 + 有没有评论入库；硬信号是「连续 0 帖 + `xhs search page error` + 三连熔断」。
+- **已清 `logs/risk_cooldown.json` 的 xhs 项**（12-15 00:17 的 `216`）。
+  那次 216 的成因是当时手机出口断了、请求落到办公网 IP（与 #99 同一因果链）。
+- 详见 `docs/运维笔记.md` #102。
+
+### 一之二十（2026-12-16）治理台、采集运行与专项画像九问收口
+- 治理台：加详情加载遮罩／连点防抖、摘要建议多行显示、成员贴原帖链接；待审 0 已重扫验证（70 对规则候选经模型全判不同），页面补扫描时间与口径说明。
+- 采集运行：任务／状态／rc／说明／止损原因中文化；评论“帖面期望、这些帖库存、当日全渠道新增”三列分开口径。12-15 当日全渠道新增 970 条。
+- 公告台账：12-15 无本地寒潮预警原文，故不建事件；修重建时旧 key 冲突。专项画像：当前 9 个事件卡，非全量自动生成；“1 条”是当前 522 条内容子列表中的隐患帖数，“145 条”是该子话题全事件内容数，不是判定条数。
+- 详见 `docs/运维笔记.md` #104 / #107。8787 已重启，成员贴 URL 接口生效；桌面启动器闪退、子话题柱图部分无响应也已修复。
+
+### 一之廿一（2026-12-17）事件 822「太原小区火灾疑云」= 影视短剧，四层防线失守收口
+- 根因：两条「火场追凶」短剧解说（豪宅火灾/妻子烧成干尸）靠关键词「太原 小区 火灾」被抓回，
+  is_local=0 不送分析 → 归组 LLM 把它和看房 vlog/物业纠纷揉成一件事并起名带「太原」→
+  属地闸第①档只看事件名直接放行。属地闸只认地名、不认「内容是不是真事」。
+- 修系统（治本）：新增 `pipeline/fiction_filter.py`（影视账号后缀/连载话题标签为强信号、
+  剧情钩子词≥3 为弱信号，7/7 验证不误杀真新闻）；`events.py::load_posts` 入池前剔除；
+  `report.py::_load_events` 加 eid→scope 兜底闸；`geo.py`、`rebuild_events_json.py` 补 scope 过滤。
+- 剔存量（治标）：822 `scope=0`；events.json / reports.js/json / agg.js / md 全快照清除（grep=0）。
+- 烟测：gov 44/44、lifecycle 17/17 全过；`_smoke.js` 一项 221/312 硬编码断言改动前即失败，非回归。
+- 见 `docs/运维笔记.md` #119。
+
+> **2026-12-17 20:15 补：事件级剧情伪事件闸（#120）**。边界测试发现 #119 的单帖闸只认强标记，
+> 换马甲剧情帖（去掉剧/追凶标记、改成爆料口吻）3/3 放行；且属地闸第①档看事件名带「太原」
+> 直接放行，剧情帖没机会被拦。新增 `pipeline/fiction_event_gate.py` 事件级闸：判据A 事件
+> 元数据剧情钩子≥2（822 型）、判据B 成员帖短剧占比≥50%且非正当影视题材（e201 型），
+> 题材词保护伞防误杀拍短剧/漫剧/微短剧等正当事件。接入归组/运行时/存量回填三处，只在
+> event_scope 判属地时复核。全库 716 事件 dry-run 只命中 822/201、零误杀，构造事件端到端
+> 被拦，烟测全过。三道防线叠加（单帖闸+事件闸+scope 兜底）。见 `docs/运维笔记.md` #120。
+
+> **2026-12-18 09:00 补：手机出口不在位时的采集降级（#121）**。12-17 缺 18 点批次简报，
+> 根因链里查出更要命的隐患：手机网卡掉了之后 `collect_social._proxy_env` 对 xhs（唯一 slot
+> 是手机代理）`_ensure_local_proxy` 失败会 pop 掉 slot、落回 proxy.yaml(关闭)→直连办公网，
+> 正是「绝不退回直连」红线要防的打脏 IP 路径。修在 `pipeline/ip_guard.py::pick`：新增
+> `phone_nic_available()`（调 `netbind.phone_ip()`，异常失败开放）与 `_is_phone_slot()`，
+> 手机网卡不在时把本机手机代理 slot 视为不可用——xhs 抛 `EgressBlocked`（两处调用方均已捕获）
+> 本片跳过，wb/dy 主出口是办公网直连照常跑。只改采集层一处，full/inc18 自动共用；改编排层
+> 收益低（实测 `net_split.ps1 ensure` 并不卡死）。4 场景断言全过、health 基线不变。18 点简报
+> 未补（窗口已过补不回数据）。见 `docs/运维笔记.md` #121。

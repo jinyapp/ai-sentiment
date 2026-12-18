@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>流量与出口 · 太原舆情控制台</title>
+<title>流量与出口 · AI全网太原舆情监测感知系统</title>
 <link rel="stylesheet" href="/console.css">
 </head>
 <body data-page="traffic">
@@ -55,10 +55,12 @@
 <script>
 function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]})}
 function mb(n){return (n==null?"—":Number(n).toFixed(n<10?2:1))}
-function tbl(head, rows, empty){
+function tbl(head, rows, empty, numCols){
   if(!rows.length) return '<div class="empty">'+esc(empty||"暂无数据")+'</div>';
-  return '<table><thead><tr>'+head.map(function(h){return '<th>'+h+'</th>'}).join('')+
-    '</tr></thead><tbody>'+rows.join('')+'</tbody></table>';
+  numCols = numCols || [];
+  return '<table><thead><tr>'+head.map(function(h,i){
+    return '<th'+(numCols.indexOf(i)>=0?' class="num"':'')+'>'+h+'</th>'
+  }).join('')+'</tr></thead><tbody>'+rows.join('')+'</tbody></table>';
 }
 
 fetch('/api/traffic').then(function(r){return r.json()}).then(function(d){
@@ -89,6 +91,8 @@ fetch('/api/traffic').then(function(r){return r.json()}).then(function(d){
   document.getElementById('days').innerHTML = keys.length ? '<table><thead><tr><th>日期</th><th>GB</th><th style="width:55%"></th></tr></thead><tbody>'+
     keys.map(function(k){var v=days[k];return '<tr><td>'+k+'</td><td class="num">'+mb(v*1024)+' MB</td><td><div class="bar"><i style="width:'+(v/max*100).toFixed(0)+'%"></i></div></td></tr>'}).join('')+
     '</tbody></table>' : '<div class="empty">本月还没有按天记录（跑一批采集后就有了）</div>';
+  var dh=document.querySelector('#days thead tr');
+  if(dh&&dh.children[1]) dh.children[1].className='num';
 
   document.getElementById('slots').innerHTML='<thead><tr><th>槽位</th><th>平台</th><th class="num">窗口样本</th><th class="num">失败率</th><th>状态</th></tr></thead><tbody>'+
     (d.slots||[]).map(function(s){
@@ -105,26 +109,26 @@ fetch('/api/traffic').then(function(r){return r.json()}).then(function(d){
       var mk=Object.keys(x.markers||{}).map(function(k){return k+'×'+x.markers[k]}).join('、');
       return '<tr><td>'+esc(x.platform)+'</td><td><span class="tag '+(x.egress==='phone'?'warn':'')+'">'+esc(x.egress||'—')+'</span></td>'+
         '<td class="num">'+x.runs+'</td><td class="num">'+mb(x.phone_mb)+'</td><td class="num">'+x.fail+'</td><td>'+esc(mk||'—')+'</td></tr>';
-    }),'近 7 天没有分片台账（埋点今晚批次起生效）');
+    }),'近 7 天没有分片台账（埋点今晚批次起生效）',[2,3,4]);
 
   var dom=d.domains||{}, hosts=dom.hosts||{}, hk=Object.keys(hosts).slice(0,15);
   document.getElementById('domains').innerHTML = hk.length ?
     '<div class="note">自 '+esc(dom.since||'—')+' 起累计 '+mb(dom.total_mb)+' MB / '+(dom.requests||0)+' 个连接</div>'+
     tbl(['域名','MB','连接数'], hk.map(function(h){
       return '<tr><td>'+esc(h)+'</td><td class="num">'+mb(hosts[h].mb)+'</td><td class="num">'+hosts[h].req+'</td></tr>';
-    })) : '<div class="empty">代理还没有统计（重启代理后才有；--stats 可命令行看）</div>';
+    }),'',[1,2]) : '<div class="empty">代理还没有统计（重启代理后才有；--stats 可命令行看）</div>';
 
   document.getElementById('stages').innerHTML=tbl(['阶段','次数','MB','耗时(分)'],
     (d.stages_today||[]).map(function(s){
       return '<tr><td>'+esc(s.stage)+'</td><td class="num">'+s.runs+'</td><td class="num">'+mb(s.mb)+'</td><td class="num">'+mb(s.minutes)+'</td></tr>';
-    }),'今日还没有阶段打点');
+    }),'今日还没有阶段打点',[1,2,3]);
 
   document.getElementById('recent').innerHTML=tbl(['时间','平台','阶段','片','出口','手机 MB','rc','标记'],
     (d.chunk_recent||[]).map(function(r){
       return '<tr><td>'+esc((r.ts||'').slice(5))+'</td><td>'+esc(r.platform)+'</td><td>'+esc(r.stage)+'</td><td>'+esc(r.chunk)+
         '</td><td>'+esc(r.egress||'—')+'</td><td class="num">'+mb(r.phone_mb)+'</td><td class="num">'+esc(r.rc)+
         '</td><td>'+esc(r.marker||'—')+'</td></tr>';
-    }),'暂无');
+    }),'暂无',[5,6]);
 }).catch(function(e){
   document.querySelector('.sub').innerHTML='<span class="err">数据加载失败：'+esc(e)+'</span>';
 });

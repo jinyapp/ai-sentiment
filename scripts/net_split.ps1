@@ -49,9 +49,30 @@ function Start-Proxy {
     $env:TEMP = Join-Path $root ".tmp"
     $env:TMP = $env:TEMP
     New-Item -ItemType Directory -Force -Path (Split-Path $pidFile) | Out-Null
-    $p = Start-Process -FilePath $py -ArgumentList "pipeline\netbind.py --serve --port $port" `
-        -WorkingDirectory $root -WindowStyle Hidden -PassThru `
-        -RedirectStandardOutput $logFile -RedirectStandardError "$logFile.err"
+
+    # 2026-12-15：PS 5.1 的 Start-Process 重建环境块时用大小写不敏感字典，
+    # 若进程环境里同时有 http_proxy 与 HTTP_PROXY（外部代理工具 / 沙箱 / 某些
+    # 企业策略注入的常见形态），会直接抛
+    #   Start-Process : Item has already been added. Key in dictionary: 'HTTPS_PROXY'
+    # 结果就是代理永远起不来，而调用方只看得到「启动失败」。
+    # 代理进程本身不需要这些变量（它的出口由 --serve 绑定源地址决定），摘掉再还原。
+    $savedProxy = @{}
+    foreach ($k in @([System.Environment]::GetEnvironmentVariables().Keys |
+                     Where-Object { $_ -match '(?i)^(https?_proxy|all_proxy)$' })) {
+        $savedProxy[$k] = [System.Environment]::GetEnvironmentVariable($k)
+        [System.Environment]::SetEnvironmentVariable($k, $null)
+    }
+    try {
+        $p = Start-Process -FilePath $py -ArgumentList "pipeline\netbind.py --serve --port $port" `
+            -WorkingDirectory $root -WindowStyle Hidden -PassThru `
+            -RedirectStandardOutput $logFile -RedirectStandardError "$logFile.err"
+    } finally {
+        foreach ($k in $savedProxy.Keys) {
+            if ($null -ne $savedProxy[$k]) {
+                [System.Environment]::SetEnvironmentVariable($k, $savedProxy[$k])
+            }
+        }
+    }
     Set-Content -Path $pidFile -Value $p.Id -Encoding ascii
     Start-Sleep -Seconds 2
     if (Test-Port) {

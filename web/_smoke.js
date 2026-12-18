@@ -66,6 +66,43 @@ setTimeout(() => {
     "属地帖 KPI 副注用定向命中率（" + dOv.local_hit_rate + "）");
   A(!dOv.channels || kpiTxt.indexOf("本地定向") >= 0, "采集总量 KPI 副注含渠道分桶");
 
+  // 口径速查块（2026-12-16）：五个 KPI 分母各不相同，算式必须写在页面上可直接看到，
+  // 不能只挂在 title 悬停里（用户反馈「解释能不能在页面体现」）。
+  // 这几条断言盯住「算式主体在、分母说清、易误读点有显式警告」。
+  const cal = d.getElementById("caliber");
+  A(!!cal, "口径速查块存在（#caliber）");
+  const calRows = d.querySelectorAll("#caliber-body .cal-row");
+  A(calRows.length === 6, "口径速查 6 条（实际 " + calRows.length + "）");
+  const calTxt = (d.getElementById("caliber-body") || {}).textContent || "";
+  // 分母/分子跟着当期数据走（原先写死 221/312，换期就误报——属烟测本身的漂移）
+  const calLocal = ((dOv.channels || {}).local || {});
+  const hitNum = calLocal.local, hitDen = calLocal.posts;
+  A(hitNum == null || (calTxt.indexOf(hitNum + " / " + hitDen) >= 0 || calTxt.indexOf("/ " + hitDen) >= 0),
+    "定向命中给出分子/分母算式（" + hitNum + " / " + hitDen + "）");
+  A(hitNum == null ||
+    (calTxt.indexOf("/ " + (dOv.local_posts || "")) >= 0 ||
+     calTxt.indexOf("≠ " + hitNum + "/" + (dOv.local_posts || "")) >= 0),
+    "点明定向命中分母不是属地帖总数（" + (dOv.local_posts || "?") + "）");
+  A(calTxt.indexOf("平台侧标称") >= 0, "评论覆盖率给出平台标称分母（区分已采/全网）");
+  A(calTxt.indexOf("评论维度") >= 0 && calTxt.indexOf("帖子维度") >= 0, "负面率两种维度并列给出");
+  A(calTxt.indexOf("≠ 负面事件") >= 0 || calTxt.indexOf("不是 1:1") >= 0,
+    "负面帖与负面事件给出非 1:1 说明");
+  // 伴随桶（2026-12-16）：采集量 34 与属地数 6 曾被写成同一个词「伴随」，用户必然分不清。
+  // 现在 KPI 副注每桶都写「采集N·属地M」，口径块另有专条解释同名地标词为何属地率极低。
+  const pairedS = (dOv.channels || {}).paired || {};
+  if (pairedS.posts) {
+    A(calTxt.indexOf("需伴随地标") >= 0, "口径块用全称「需伴随地标」而非简写「伴随」");
+    A(calTxt.indexOf("→ 判属地") >= 0, "伴随桶给出「采集 N → 属地 M」流向");
+    A(calTxt.indexOf("全国重名") >= 0 || calTxt.indexOf("重名") >= 0, "说明地标词全国重名需锚点");
+    const kpi2 = d.querySelectorAll("#kpis .kpi")[1].querySelector(".n").textContent;
+    A(/·属地/.test(kpi2), "采集总量副注每桶都带「·属地M」（实际：" + kpi2.slice(0, 40) + "…）");
+  }
+  // 折叠块默认收起（不打断阅读），但必须可展开、且内容非空
+  A(cal.open === false, "口径速查默认收起");
+  cal.open = true;
+  A(d.querySelectorAll("#caliber-body .cal-row").length === 6, "展开后 6 条仍在");
+  cal.open = false;
+
   // 区域热力（2026-10-28）：10 区县 path 全渲染；点击区县出事件明细
   const geoPaths = d.querySelectorAll("#geo-map .geo-path");
   A(geoPaths.length === 10, "区域图 10 区县 path（实际 " + geoPaths.length + "）");
@@ -75,6 +112,10 @@ setTimeout(() => {
   if (geoRow0) {
     geoRow0.click();
     A(!d.getElementById("geo-detail").hidden, "点击区县行出事件明细");
+    // 「已选」浮标（2026-12-14）：明细在地图下方，没有浮标用户以为点击无效
+    const gp = d.querySelector("#geo-map .geo-picked");
+    A(gp && gp.classList.contains("on") && gp.textContent.indexOf("已选") >= 0,
+      "点击后地图出现「已选 X」浮标（" + (gp ? gp.textContent : "无") + "）");
     d.getElementById("geo-detail").hidden = true;
   }
 
@@ -211,6 +252,24 @@ setTimeout(() => {
   const briefTab = d.querySelector('.tabs button[data-view="briefs"]');
   briefTab.dispatchEvent(new w.Event("click", { bubbles: true }));
   A(d.getElementById("view-briefs").hidden === false, "切到批次简报视图");
+  // 事件聚合明细表的「链接」列 [打开](https://...) 必须渲染成可点开的 <a>，
+  // 且 5 列表头与 5 个数据单元格对齐（2026-12-16：旧版 6 表头 5 数据导致「发布时间」列显示热度）。
+  const briefHtml = (d.getElementById("b-body") || {}).innerHTML || "";
+  const briefAnyLink = briefHtml.indexOf("[打开](http") >= 0 || /\[[^\]]+\]\(https?:\/\//.test(briefHtml);
+  if (briefAnyLink) {
+    const openAnchors = d.querySelectorAll('#b-body a[href^="http"]');
+    A(openAnchors.length > 0, "批次简报 [打开](url) 渲染成可点开的外链 <a>");
+    A(briefHtml.indexOf("[打开](http") < 0, "批次简报无残留的原始 markdown 链接文本");
+    const tbl = d.querySelector("#b-body table");
+    if (tbl) {
+      const thN = tbl.querySelectorAll("thead th").length;
+      const firstRowTd = tbl.querySelector("tbody tr");
+      if (firstRowTd) {
+        A(thN === firstRowTd.querySelectorAll("td").length,
+          "批次简报表头列数 == 数据单元格数（" + thN + "）");
+      }
+    }
+  } else { SKIP("批次简报无 [打开](url) 样例，跳过链接渲染断言"); }
   const repTab = d.querySelector('.tabs button[data-view="report"]');
   repTab.dispatchEvent(new w.Event("click", { bubbles: true }));
   A(d.getElementById("view-report").hidden === false, "切回日报视图");
@@ -272,6 +331,18 @@ setTimeout(() => {
   A((d.getElementById("side-meta").textContent || "").indexOf("同城") < 0,
     "侧栏 meta 不含同城热搜口径");
 
+  // 目录完整性（2026-12-14）：央媒 / 区域热力 / 热词云图原先不在目录里，
+  // 页面能滚到但点不到。这里按「section 可见 ⇒ 目录项存在且可见」逐节校验。
+  console.log("== 本期目录覆盖全部可见章节 ==");
+  ["trend", "neg", "hot", "words", "ledger", "central", "geo", "insight"].forEach(id => {
+    const sec = d.getElementById(id);
+    const link = d.querySelector('.side a[href="#' + id + '"]');
+    if (!sec) { A(false, "缺 section#" + id); return; }
+    if (sec.hidden) { A(!link || link.hidden, id + " 隐藏时目录项同步隐藏"); return; }
+    A(!!link && !link.hidden, id + " 可见 ⇒ 目录项在（" + (link ? link.textContent.trim() : "无") + "）");
+  });
+  A(d.querySelectorAll("#words .sec-h h2").length === 1, "热词云图有独立标题");
+
   console.log("== 热点事件卡 ==");
   const hotCards = d.querySelectorAll("#hot-body .ev");
   const hotData = (data.hot || {}).items || [];
@@ -319,14 +390,36 @@ setTimeout(() => {
   bigBtn.dispatchEvent(new w.Event("click", { bubbles: true }));   // 进入 wall
   A(d.getElementById("view-wall").hidden === false, "进入大屏视图");
   A(d.body.classList.contains("wall"), "body.wall 生效（顶栏隐藏、全屏布局）");
+  // 低热度折叠（2026-12-18）：综合热度 < 100 的事件不进滚动区，收进面板底部 details。
+  // 默认期（常是当日 3 条）恰好可能全低于 100 → 主榜是空态提示，卡片都在折叠区。
+  const FOLD = 100;
+  const dayNeg = data.negative.items || [];
+  const expMain = dayNeg.filter(e => !(Number(e.score) >= 0 && Number(e.score) < FOLD));
+  const expLow = dayNeg.filter(e => Number(e.score) >= 0 && Number(e.score) < FOLD);
   const wNeg = d.querySelectorAll("#w-neg-list .w-ev");
-  A(wNeg.length === (data.negative.items || []).length * 2,
-    "负面大卡数 == 数据条数×2（无缝滚动复制）");
-  // 取数据里第一条事件名做校验（不写死某期的事件名）
-  const wNegTxt = d.getElementById("w-neg-list").textContent || "";
+  A(wNeg.length === expMain.length * 2,
+    "负面大卡数 == 主榜(热度≥" + FOLD + ")条数×2（实际 " + wNeg.length + " / 主榜 " + expMain.length + "）");
+  const wLowBox = d.getElementById("w-neg-low");
+  A(!!wLowBox && wLowBox.hidden === (expLow.length === 0),
+    "低热度折叠区显隐与条数一致（低热 " + expLow.length + " 条）");
+  if (expLow.length) {
+    A(d.querySelectorAll("#w-neg-low-body .w-ev").length === expLow.length,
+      "折叠区卡片数 == 低热度条数（不复制滚动）");
+    A((wLowBox.querySelector("summary").textContent || "").indexOf(String(expLow.length)) >= 0,
+      "折叠 summary 写明条数「另有 N 个…」");
+    A((wLowBox.textContent || "").indexOf("综合热度低于 " + FOLD) >= 0,
+      "折叠 summary 写明门槛「综合热度低于 " + FOLD + "」");
+  }
+  if (!expMain.length && expLow.length) {
+    A((d.getElementById("w-neg-list").textContent || "").indexOf("已折叠在下方") >= 0,
+      "主榜全被折叠时给空态提示（不让人以为是 0 起）");
+  }
+  // 事件名都得在（主榜或折叠区），不写死某期的事件名
+  const wNegTxt = (d.getElementById("w-neg-list").textContent || "") +
+    ((d.getElementById("w-neg-low") || {}).textContent || "");
   const firstNegName = ((data.negative.items || [])[0] || {}).name || "";
   A(!firstNegName || wNegTxt.indexOf(firstNegName.slice(0, 8)) >= 0,
-    "负面大卡含事件名（" + firstNegName.slice(0, 12) + "）");
+    "负面事件含事件名（" + firstNegName.slice(0, 12) + "）");
   A(d.querySelectorAll("#w-hot-list .w-hot-it").length === Math.min(14, ((data.hot||{}).items||[]).length) * 2,
     "热点列表条数 == min(14, 数据)×2");
   // 2026-11-16：大屏撤掉微博热搜播报条（单独展示评论/热搜没有事件语境，没有意义）
@@ -357,7 +450,7 @@ setTimeout(() => {
     items: [
       { name: "合成事件甲", sentiment: "负面", risk: "高", owner: "市住建局",
         suggestion: "联系市住建局核实处置，两小时内反馈口径", source: "多帖归组",
-        platforms: "微博", score: 88, first_ts: "2026-10-28T09:12:00",
+        platforms: "微博", score: 188, first_ts: "2026-10-28T09:12:00",
         life: "新增", eid: "e1", day_index: 1, cum_posts: 12, post_count: 5,
         new_posts: 12, prev_posts: 4,
         cm_analysis: { total: 520, judged: 200, neg_share: 0.46, risk_signal: "高",
@@ -365,7 +458,7 @@ setTimeout(() => {
           demands: [] },
         posts: [], comments: [] },
       { name: "合成事件乙", sentiment: "负面", risk: "高", owner: "",
-        suggestion: "", source: "单帖", platforms: "微博", score: 40,
+        suggestion: "", source: "单帖", platforms: "微博", score: 140,
         first_ts: "2026-10-28T10:00:00", life: "-", eid: null, day_index: 1,
         cum_posts: 1, post_count: 1, posts: [], comments: [] },
     ] };
@@ -517,6 +610,19 @@ setTimeout(() => {
       "日期栏标注窗口（近7天）");
     A((d.getElementById("w-neg-list").textContent || "").length > 0,
       "近7天窗口下负面事件列表已渲染（可能为空态文案）");
+    // 回归（2026-12-18）：大屏列表必须跟着窗口走。原先 renderWall 里二次
+    // `var negItems = ng.items` 把窗口事件覆盖回当日 3 条，切近7天时 KPI 说 29 起、
+    // 列表却只有 3 张。这里用 __AGG__ 的窗口事件数直接对齐主榜+折叠区。
+    const aggW = (w.__AGG__ || {})["d7"];
+    if (aggW && aggW.events) {
+      const expMainW = aggW.events.filter(e => !(Number(e.score) >= 0 && Number(e.score) < FOLD)).length;
+      const expLowW = aggW.events.filter(e => Number(e.score) >= 0 && Number(e.score) < FOLD).length;
+      A(d.querySelectorAll("#w-neg-list .w-ev").length === expMainW * 2,
+        "近7天主榜卡数 == 窗口事件按热度≥" + FOLD + "过滤后×2（" +
+        d.querySelectorAll("#w-neg-list .w-ev").length + " / " + expMainW * 2 + "）");
+      A(d.querySelectorAll("#w-neg-low-body .w-ev").length === expLowW,
+        "近7天折叠区卡数 == 窗口低热条数（" + expLowW + "）");
+    }
     const rg1 = d.querySelector('#w-range .w-rg[data-r="d1"]');
     rg1.dispatchEvent(new w.Event("click", { bubbles: true }));
     A(Array.from(d.querySelectorAll("#w-kpis .w-kpi .h"))
@@ -566,6 +672,37 @@ setTimeout(() => {
   d.dispatchEvent(new w.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   A(d.getElementById("view-wall").hidden === true && !d.body.classList.contains("wall"), "Esc 退出大屏 → 回到日报视图");
   A(d.getElementById("view-report").hidden === false, "退出后日报视图恢复");
+
+  // ===== 热度快速上升 → 下方事件卡（2026-12-16）=====
+  // 回归点：条目与事件卡的事件名来自不同字段（name_latest vs name），
+  // 旧实现按「名称前 12 字」匹配，12-13/14/15 三期全部点不动。改为 eid 锚定后必须真能跳到。
+  console.log("== 热度快速上升 → 事件卡跳转 ==");
+  {
+    const hrSec = d.getElementById("hot-rise");
+    const rows = d.querySelectorAll("#hr-body .hr-row");
+    if (!rows.length) {
+      SKIP("当期无 hot_rise 条目，跳过跳转断言");
+    } else {
+      A(!!hrSec && hrSec.hidden === false, "hot_rise 有条目时区块可见");
+      const eid = rows[0].getAttribute("data-hr-eid");
+      A(!!eid, "条目带 data-hr-eid（" + eid + "）");
+      // 该 eid 必须真能在下方事件卡里找到（否则点了还是没反应）
+      const card = eid ? d.querySelector('#neg-list .ev[data-eid="' + eid + '"], #hot-body .ev[data-eid="' + eid + '"]') : null;
+      A(!!card, "data-hr-eid 能在负面/热点列表里命中事件卡");
+      if (card) {
+        card.classList.remove("open");
+        rows[0].dispatchEvent(new w.Event("click", { bubbles: true }));
+        A(card.classList.contains("open"), "点条目 → 对应事件卡展开");
+      }
+      // 全部条目逐条验证，避免只修好第一条
+      let allHit = 0;
+      rows.forEach(r => {
+        const e = r.getAttribute("data-hr-eid");
+        if (e && d.querySelector('#neg-list .ev[data-eid="' + e + '"], #hot-body .ev[data-eid="' + e + '"]')) allHit++;
+      });
+      A(allHit === rows.length, "全部 " + rows.length + " 条条目都能锚定到事件卡（命中 " + allHit + "）");
+    }
+  }
 
 
   console.log("");

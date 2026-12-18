@@ -1,0 +1,385 @@
+{
+  "template": {
+    "_readme": "版式写死，配方可选，内容随数据。layoutLibrary 固定九种版式，recipes 定义每类母题用哪几段，episode 由 build_episode.py 生成。",
+    "meta": {
+      "series": "太原这周去哪",
+      "aspect": "9:16",
+      "size": "1080x1920",
+      "platform": [
+        "douyin",
+        "xiaohongshu"
+      ]
+    },
+    "brand": {
+      "ink": "#1A2B4A",
+      "accent": "#C4553B",
+      "paper": "#F7F5F1",
+      "muted": "#758092",
+      "line": "#DDE0E4",
+      "fontFamily": "Noto Sans SC",
+      "titleWeight": 800,
+      "rule": "深色封面配浅色内页，accent 只给倒计时和结论，单屏强调不超过两处",
+      "forbid": [
+        "渐变背景",
+        "超过三色的配色",
+        "装饰性 emoji",
+        "未经采样的数字"
+      ]
+    },
+    "layoutLibrary": [
+      {
+        "id": "title",
+        "desc": "开场大字，三行以内，一角放倒计时或关键词标"
+      },
+      {
+        "id": "timeline",
+        "desc": "横向条按剩余天数排，条长即天数，urgent 条用 accent 闪一次"
+      },
+      {
+        "id": "matrix",
+        "desc": "多维权圆点矩阵，色深表强弱，不写分数"
+      },
+      {
+        "id": "compare",
+        "desc": "左右对照，左官方口径右用户实测，中间一条竖线"
+      },
+      {
+        "id": "quote",
+        "desc": "用户原话卡，大字引语加昵称，一个字都不改"
+      },
+      {
+        "id": "heat",
+        "desc": "时段热力，横轴 07:00 到 21:00，色深表人多"
+      },
+      {
+        "id": "route",
+        "desc": "路线卡，路径加耗时，最多两卡"
+      },
+      {
+        "id": "list",
+        "desc": "避坑清单，左侧竖线加条目，三条以内"
+      },
+      {
+        "id": "outro",
+        "desc": "收尾一句加行动号召"
+      }
+    ],
+    "recipes": [
+      {
+        "id": "exhibition_roundup",
+        "name": "展期盘点",
+        "source": "official",
+        "duration": 60,
+        "scenes": [
+          "title",
+          "timeline",
+          "matrix",
+          "route",
+          "list",
+          "outro"
+        ]
+      },
+      {
+        "id": "experience_review",
+        "name": "体验复盘",
+        "source": "ugc",
+        "duration": 60,
+        "scenes": [
+          "title",
+          "heat",
+          "quote",
+          "list",
+          "outro"
+        ]
+      },
+      {
+        "id": "official_vs_real",
+        "name": "官方对实际",
+        "source": "official+ugc",
+        "duration": 60,
+        "scenes": [
+          "title",
+          "timeline",
+          "compare",
+          "quote",
+          "list",
+          "outro"
+        ]
+      },
+      {
+        "id": "crowd_avoidance",
+        "name": "人流避堵",
+        "source": "ugc",
+        "duration": 45,
+        "scenes": [
+          "title",
+          "heat",
+          "matrix",
+          "list",
+          "outro"
+        ]
+      }
+    ],
+    "export": {
+      "mp4": {
+        "fps": 30,
+        "bitrate": "8Mbps",
+        "safeArea": "上下各留 220px 给平台 UI"
+      },
+      "stills": {
+        "format": "png",
+        "sizes": [
+          "1080x1920"
+        ]
+      },
+      "hashtags": [
+        "太原",
+        "太原看展",
+        "太原周末去哪儿",
+        "山西博物院",
+        "免费展览"
+      ]
+    }
+  },
+  "episode": {
+    "id": "01",
+    "publishDate": "2026-12-11",
+    "window": "近30天",
+    "recipe": "official_vs_real",
+    "data": {
+      "timeline": [
+        {
+          "name": "中国古建看山西 · 光影艺术展",
+          "venue": "山西博物院",
+          "endDate": "2026-12-22",
+          "daysLeft": 11,
+          "free": true,
+          "urgent": true
+        },
+        {
+          "name": "玉出江汉 · 石家河遗址出土文物展",
+          "venue": "山西青铜博物馆",
+          "endDate": "2027-01-03",
+          "daysLeft": 23,
+          "free": true,
+          "urgent": false
+        },
+        {
+          "name": "寻找最初的中国 · 文明探源展",
+          "venue": "山西博物院",
+          "endDate": "2027-02-21",
+          "daysLeft": 72,
+          "free": true,
+          "urgent": false
+        },
+        {
+          "name": "明清服饰展",
+          "venue": "山西博物院",
+          "endDate": "2027-02-21",
+          "daysLeft": 72,
+          "free": true,
+          "urgent": false
+        },
+        {
+          "name": "力群版画艺术展",
+          "venue": "山西博物院",
+          "endDate": "2027-02-21",
+          "daysLeft": 72,
+          "free": true,
+          "urgent": false
+        },
+        {
+          "name": "太原历史陈列 · 常设展",
+          "venue": "太原市博物馆",
+          "endDate": null,
+          "daysLeft": null,
+          "free": true,
+          "urgent": false
+        }
+      ],
+      "compare": [
+        {
+          "name": "山西博物院",
+          "exhibitions": [
+            "中国古建看山西 · 光影艺术展",
+            "寻找最初的中国 · 文明探源展",
+            "明清服饰展",
+            "力群版画艺术展"
+          ],
+          "official": {
+            "booking": "required",
+            "price": 0,
+            "endDate": "2026-12-22"
+          },
+          "real": {
+            "ugcCount": 18,
+            "crowdHit": 0.1,
+            "sentiment": 0.94,
+            "avgPhotos": 5.6
+          },
+          "gap": "与官方口径接近"
+        },
+        {
+          "name": "山西青铜博物馆",
+          "exhibitions": [
+            "玉出江汉 · 石家河遗址出土文物展"
+          ],
+          "official": {
+            "booking": "none",
+            "price": 0,
+            "endDate": "2027-01-03"
+          },
+          "real": {
+            "ugcCount": 2,
+            "crowdHit": 0.5,
+            "sentiment": 1.0,
+            "avgPhotos": 15.0
+          },
+          "gap": "样本偏少"
+        },
+        {
+          "name": "太原市博物馆",
+          "exhibitions": [
+            "太原历史陈列 · 常设展"
+          ],
+          "official": {
+            "booking": "none",
+            "price": 0,
+            "endDate": "常设"
+          },
+          "real": {
+            "ugcCount": 4,
+            "crowdHit": 0.0,
+            "sentiment": 0.75,
+            "avgPhotos": 4.8
+          },
+          "gap": "与官方口径接近"
+        },
+        {
+          "name": "晋商博物院",
+          "exhibitions": [
+            "天下晋商 · 常设展"
+          ],
+          "official": {
+            "booking": "none",
+            "price": 0,
+            "endDate": "常设"
+          },
+          "real": {
+            "ugcCount": 4,
+            "crowdHit": 0.0,
+            "sentiment": 1.0,
+            "avgPhotos": 5.0
+          },
+          "gap": "与官方口径接近"
+        }
+      ],
+      "heat": [
+        {
+          "hour": 7,
+          "weight": 0.2
+        },
+        {
+          "hour": 8,
+          "weight": 0.0
+        },
+        {
+          "hour": 9,
+          "weight": 1.0
+        },
+        {
+          "hour": 10,
+          "weight": 0.0
+        },
+        {
+          "hour": 11,
+          "weight": 0.2
+        },
+        {
+          "hour": 12,
+          "weight": 0.0
+        },
+        {
+          "hour": 13,
+          "weight": 0.2
+        },
+        {
+          "hour": 14,
+          "weight": 0.0
+        },
+        {
+          "hour": 15,
+          "weight": 0.0
+        },
+        {
+          "hour": 16,
+          "weight": 0.0
+        },
+        {
+          "hour": 17,
+          "weight": 0.0
+        },
+        {
+          "hour": 18,
+          "weight": 0.0
+        },
+        {
+          "hour": 19,
+          "weight": 0.2
+        },
+        {
+          "hour": 20,
+          "weight": 0.0
+        },
+        {
+          "hour": 21,
+          "weight": 0.0
+        }
+      ],
+      "quotes": [
+        {
+          "text": "晋侯鸟尊是山西博物馆的镇馆之宝，三千多年的古韵一看就惊艳。",
+          "platform": "dy",
+          "score": 18,
+          "exhibitContext": true
+        }
+      ],
+      "warnings": [],
+      "stats": {
+        "ugcTotal": 566,
+        "poiWithSample": 3,
+        "reliableEnough": true,
+        "crowdHotspots": [
+          {
+            "venue": "SPJ",
+            "hit": 10
+          },
+          {
+            "venue": "MYSJ",
+            "hit": 7
+          },
+          {
+            "venue": "TYGC",
+            "hit": 4
+          },
+          {
+            "venue": "JC",
+            "hit": 4
+          },
+          {
+            "venue": "山西博物院",
+            "hit": 2
+          }
+        ],
+        "note": "样本充足"
+      },
+      "footer": "展期来自各馆公开信息，出行前请再核对一次。数据为公开内容聚合统计，仅反映讨论热度，不代表实际客流。"
+    },
+    "copy": {
+      "title": "太原这周 6 个展，我劝你只跑 2 个",
+      "sub": "中国古建看山西 快撤了",
+      "badge": "距闭展 11 天",
+      "voice": "先看快结束的那个，剩下的按路线合并成两次"
+    }
+  }
+}

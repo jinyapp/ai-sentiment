@@ -22,6 +22,7 @@ from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # 管道默认 cp936 → 父进程 utf-8 读会乱码
 sys.path.insert(0, str(ROOT / "pipeline"))
 
 from collect_social import MC_DIR, _build_cmd, _xhs_cookie  # noqa: E402

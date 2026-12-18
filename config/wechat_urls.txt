@@ -1,0 +1,7 @@
+# 公众号文章清单：一行一个 mp.weixin.qq.com/s/... 单篇链接，# 开头为注释
+# 加链接：python pipeline/wechat_watch.py --add "https://mp.weixin.qq.com/s/xxxx"
+# 先看解析对不对：python pipeline/wechat_watch.py --dry-run
+# 确认没问题再入库：python pipeline/wechat_watch.py
+#
+# 说明：这里放的是「具体文章链接」，不是公众号 ID（给 ID 爬不了）。
+# 看到太原相关的公众号文章 → 微信里点分享→复制链接 → 粘到这里即可。

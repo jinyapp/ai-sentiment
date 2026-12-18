@@ -1,0 +1,32 @@
+{
+  "_readme": "版式写死，配方可选，内容随数据。layoutLibrary 固定九种版式，recipes 定义每类母题用哪几段，episode 由 build_episode.py 生成。",
+  "meta": {"series": "太原这周去哪", "aspect": "9:16", "size": "1080x1920", "platform": ["douyin", "xiaohongshu"]},
+  "brand": {
+    "ink": "#1A2B4A", "accent": "#C4553B", "paper": "#F7F5F1", "muted": "#758092", "line": "#DDE0E4",
+    "fontFamily": "Noto Sans SC", "titleWeight": 800,
+    "rule": "深色封面配浅色内页，accent 只给倒计时和结论，单屏强调不超过两处",
+    "forbid": ["渐变背景", "超过三色的配色", "装饰性 emoji", "未经采样的数字"]
+  },
+  "layoutLibrary": [
+    {"id": "title", "desc": "开场大字，三行以内，一角放倒计时或关键词标"},
+    {"id": "timeline", "desc": "横向条按剩余天数排，条长即天数，urgent 条用 accent 闪一次"},
+    {"id": "matrix", "desc": "多维权圆点矩阵，色深表强弱，不写分数"},
+    {"id": "compare", "desc": "左右对照，左官方口径右用户实测，中间一条竖线"},
+    {"id": "quote", "desc": "用户原话卡，大字引语加昵称，一个字都不改"},
+    {"id": "heat", "desc": "时段热力，横轴 07:00 到 21:00，色深表人多"},
+    {"id": "route", "desc": "路线卡，路径加耗时，最多两卡"},
+    {"id": "list", "desc": "避坑清单，左侧竖线加条目，三条以内"},
+    {"id": "outro", "desc": "收尾一句加行动号召"}
+  ],
+  "recipes": [
+    {"id": "exhibition_roundup", "name": "展期盘点", "source": "official", "duration": 60, "scenes": ["title", "timeline", "matrix", "route", "list", "outro"]},
+    {"id": "experience_review", "name": "体验复盘", "source": "ugc", "duration": 60, "scenes": ["title", "heat", "quote", "list", "outro"]},
+    {"id": "official_vs_real", "name": "官方对实际", "source": "official+ugc", "duration": 60, "scenes": ["title", "timeline", "compare", "quote", "list", "outro"]},
+    {"id": "crowd_avoidance", "name": "人流避堵", "source": "ugc", "duration": 45, "scenes": ["title", "heat", "matrix", "list", "outro"]}
+  ],
+  "export": {
+    "mp4": {"fps": 30, "bitrate": "8Mbps", "safeArea": "上下各留 220px 给平台 UI"},
+    "stills": {"format": "png", "sizes": ["1080x1920"]},
+    "hashtags": ["太原", "太原看展", "太原周末去哪儿", "山西博物院", "免费展览"]
+  }
+}

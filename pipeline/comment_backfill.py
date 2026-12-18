@@ -26,7 +26,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import risk_control as rc_ctl  # noqa: E402
 from collect_social import crawl_by_ids, ingest_platform  # noqa: E402
-from crawl_common import full_soft_stop_hit  # noqa: E402
+from crawl_common import detail_id_form, full_soft_stop_hit  # noqa: E402
 
 
 def select_targets(conn, candidate_ids, platforms: list[str], per_platform: int | None = None,
@@ -35,8 +35,11 @@ def select_targets(conn, candidate_ids, platforms: list[str], per_platform: int 
                    ) -> dict[str, dict[str, list[str]]]:
     """从本批候选帖（新增 ID 集合）里挑「值得补评论」的，**按档位分组**返回。
 
-    返回 {platform: {"premium": [...], "normal": [...]}}；ID 形态与
-    hot_items_by_platform 一致：wb/dy 裸帖 ID，xhs 完整笔记 URL（缺 URL 跳过）。
+    返回 {platform: {"premium": [...], "normal": [...]}}；ID 形态由
+    `crawl_common.detail_id_form` 统一决定：
+      - 要完整 URL：xhs / bili / ks / zhihu —— 它们的 core 用 `parse_video_info_from_url`、
+        `judge_zhihu_url` 解析，喂裸 ID 会**静默失败**（缺 URL 则跳过该帖并计数）；
+      - 裸帖 ID：wb / dy / tt / tieba。
 
     两档的唯一差别是**单帖评论上限**（2026-11-09 P2-4）：
       - premium：analyses.risk ≥ premium_risk_min 或 互动（赞+评+转）≥ premium_heat_min
@@ -77,7 +80,7 @@ def select_targets(conn, candidate_ids, platforms: list[str], per_platform: int 
                    AND p.platform IN ({",".join("?" * len(platforms))})
                  ORDER BY hot_score DESC""",
             part + [min_cc] + list(platforms)).fetchall()
-    skipped_xhs_nourl = 0
+    skipped_nourl: dict[str, int] = {}
     for r in (dict(x) for x in rows):
         pf = r["platform"]
         tier = ("premium" if ((r["risk"] or 0) >= risk_min
@@ -85,17 +88,14 @@ def select_targets(conn, candidate_ids, platforms: list[str], per_platform: int 
         bucket = out.setdefault(pf, {"premium": [], "normal": []})
         if len(bucket[tier]) >= (per_prem if tier == "premium" else per):
             continue
-        raw_id = str(r["id"])
-        suffix = raw_id.split(":", 1)[1] if ":" in raw_id else raw_id
-        if pf == "xhs":
-            if not r.get("url"):
-                skipped_xhs_nourl += 1
-                continue
-            bucket[tier].append(r["url"])
-        else:
-            bucket[tier].append(suffix)
-    if skipped_xhs_nourl:
-        print(f"[comment] xhs 有 {skipped_xhs_nourl} 帖缺 URL，跳过评论补齐")
+        form = detail_id_form(pf, r["id"], r.get("url"))
+        if form is None:
+            skipped_nourl[pf] = skipped_nourl.get(pf, 0) + 1
+            continue
+        bucket[tier].append(form)
+    if skipped_nourl:
+        print(f"[comment] 缺 URL 跳过评论补齐：{skipped_nourl}"
+              f"（这些平台 detail 模式只认完整 URL，裸 ID 无效）")
     return {pf: b for pf, b in out.items() if b["premium"] or b["normal"]}
 
 

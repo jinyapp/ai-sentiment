@@ -75,6 +75,13 @@ $we = (Get-Date).Date.AddHours(20).AddMinutes(30).ToString("yyyy-MM-dd HH:mm:ss"
 # 重采回路只喂已经热的帖，入库时数字低的帖永远轮不到，于是报告里 89% 的「低热」其实是
 # 「我们没去数」。放在 report 之前：进榜前先把数字读一遍。预算 300 帖 ≈ 3 分钟。
 & $py (Join-Path $root "pipeline\stats_refresh.py") --days 3 --limit 300 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
+# 2026-12-17：事件领域归档（纯确定性、零 LLM、全量刷新）。events.py 归组后新事件没有
+# domains，台账按「文旅/娱乐」筛就会漏掉当天新事。放这里是因为它必须在 events.py 之后、
+# 且要跟报告同期。全量 710 条约 0.3 秒，不必只算增量。
+& $py (Join-Path $root "scripts\classify_domains.py") --apply 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
+# 地点热度（scripts\place_heat.py）**故意不挂这里**：它是查询时现算
+# （近 7 天 3500 帖做地名抽取约 0.5 秒），不落库。这样改 config\places.yaml
+# 立即生效，不用等下一批。台账页的「地点热度」面板直连它。
 
 & $py (Join-Path $root "pipeline\report.py") 2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
 
@@ -105,5 +112,21 @@ if ($nodeExe) {
 } else {
     "=== 烟测跳过：未找到 node（装 Node LTS 后自动生效）===" | Out-File -Append -FilePath $logFile -Encoding utf8
 }
+
+# 2026-12-16 每日兜底：低覆盖高标称帖定向补评（原为每周一，改每天跑以便跨日爆帖及时补、失败次日再试）。
+# 判据见 scripts\backfill_event_comments.py --scan-low-coverage：属地帖 + 标称>=50 +
+# 入库/标称<30% + 缺口>=50 + 发布满2天（给主链 detail 留采集窗口）；排除 dy/tt
+# （comment_count 口径不可信 / 无 detail 通道）。连续3次无增长判 exhausted 不再扫。
+# 分层并行（总预算 60min）：深挖层缺口>=2000 且「有事件归属 OR 负面情绪」（价值门槛，
+#   挡掉标称十几万的营销/宣传帖）、3帖/天、5000封顶/30min、7天轮转让位；
+#   广覆盖层缺口<2000、5帖/天、800封顶/30min、不受价值门槛限制。层预算由层内条数共享。
+# 价值门槛每天随 event_posts/analyses 重算，动态不永久；连续3天因风控(rc=4)整片跳过会告警。
+# 排在每天晚报与烟测之后，用独立预算，不抢占当日主链；失败只丢评论，不改变晚报结果。
+"=== 每日低覆盖补采 start $(Get-Date -Format 'HH:mm:ss') ===" | Out-File -Append -FilePath $logFile -Encoding utf8
+& $py (Join-Path $root "scripts\backfill_event_comments.py") --scan-low-coverage `
+    --max-posts 5 --max-per-post 800 --budget-min 60 --max-ratio 0.3 --min-age-days 2 --exhaust-after 3 `
+    --deep-gap 2000 --deep-slots 3 --deep-cap 5000 --deep-repeat-days 7 --deep-value-gate on --deep-budget-min 30 --wide-budget-min 30 `
+    2>&1 | Out-File -Append -FilePath $logFile -Encoding utf8
+"=== 每日低覆盖补采 end $(Get-Date -Format 'HH:mm:ss') ===" | Out-File -Append -FilePath $logFile -Encoding utf8
 
 "=== 结束 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Out-File -Append -FilePath $logFile -Encoding utf8

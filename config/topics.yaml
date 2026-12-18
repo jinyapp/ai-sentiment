@@ -144,6 +144,10 @@ settings:
   - xhs
   - dy
   - tt
+  - bili
+  - zhihu
+  - ks
+  - tieba
   morning_top_n: 10
   max_posts_per_topic: 50
   max_comments_per_post: 10

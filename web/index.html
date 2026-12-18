@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>太原舆情 · 日报</title>
+<title>AI全网太原舆情监测感知系统 · 日报</title>
 <style>
   :root{
     --bg:#f4f3ef; --panel:#ffffff; --panel-2:#faf9f6; --line:#e3e0d8; --line-strong:#cfcbc0;
@@ -69,6 +69,17 @@
   .tabs button:hover{color:var(--ink)}
   .tabs button.on{background:var(--panel);color:var(--ink);font-weight:600;
         box-shadow:0 1px 2px rgba(0,0,0,.08)}
+  /* 二级导航（2026-12-14）：日报页此前没有通往治理台/采集/流量/词表/公告的入口，
+     每次都要手敲地址。与 web/console.js 的 cbar 指向同一组页面，改链接时两处都要动。 */
+  .xnav{border-top:1px solid var(--line);background:var(--panel-2)}
+  .xnav-in{max-width:1180px;margin:0 auto;padding:0 24px;display:flex;gap:2px;
+        overflow-x:auto;scrollbar-width:none}
+  .xnav-in::-webkit-scrollbar{display:none}
+  .xnav a{padding:6px 10px;font-size:12.5px;color:var(--ink-2);white-space:nowrap;
+        text-decoration:none;border-bottom:2px solid transparent;flex:none}
+  .xnav a:hover{color:var(--ink);background:var(--panel);text-decoration:none}
+  .xnav a.xh{color:var(--ink-3)}
+  .xnav a.xh:hover{color:var(--accent)}
   .pillbar{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 14px}
   .pillbar button{border:1px solid var(--line-strong);background:var(--panel);color:var(--ink-2);
         font:inherit;font-size:12.5px;padding:3px 11px;border-radius:20px;cursor:pointer}
@@ -79,7 +90,10 @@
   .wrap{max-width:1180px;margin:0 auto;padding:24px 24px 80px;display:grid;
         grid-template-columns:170px minmax(0,1fr);gap:36px;align-items:start}
   .wrap.no-side{grid-template-columns:minmax(0,1fr)}
-  .side{position:sticky;top:76px}
+  /* 2026-12-14：sticky 侧栏原先没底色，滚动时正文从目录文字后面透出来，
+     看起来像「目录压住了表格」。补底色 + z-index，并给自己留内边距。 */
+  .side{position:sticky;top:76px;z-index:10;background:var(--bg);
+        padding-bottom:14px;align-self:start}
   .side h6{margin:0 0 10px;font-size:11px;letter-spacing:1.4px;text-transform:uppercase;color:var(--ink-3);font-weight:600}
   .side a{
     display:flex;justify-content:space-between;gap:8px;padding:6px 8px;margin-left:-8px;
@@ -110,6 +124,47 @@
   .kpi .n{font-size:11px;color:var(--ink-3)}
   .kpi.is-neg .v{color:var(--neg)}
   .kpi.is-ok .v{color:var(--pos)}
+
+  /* ---------- 口径速查（2026-12-16）：把 KPI 每个数的算式摊开在页面上 ----------
+     起因：71%(221/312) 与属地 417、「覆盖 93%」与平台标称 5910、负面 33% 与负面占比 10%
+     这几组数各自分母不同，只藏在 title 悬停里读者看不到，容易被读成互相矛盾。
+     做成可折叠块：默认收起（不打断阅读），点开逐条给「分子/分母/算法」。 */
+  .caliber{margin:-14px 0 26px;border:1px solid var(--line);border-radius:var(--radius);
+    background:var(--panel-2);overflow:hidden}
+  .caliber>summary{
+    padding:9px 14px;cursor:pointer;user-select:none;font-size:12.5px;
+    color:var(--ink-2);font-weight:600;list-style:none;display:flex;align-items:center;gap:8px;
+  }
+  .caliber>summary::-webkit-details-marker{display:none}
+  .caliber>summary::before{content:"▸";color:var(--ink-3);font-size:11px;transition:transform .15s}
+  .caliber[open]>summary::before{transform:rotate(90deg)}
+  .caliber>summary:hover{background:var(--panel);color:var(--ink)}
+  .caliber>summary .cbt{margin-left:auto;font-weight:400;color:var(--ink-3);font-size:11.5px}
+  .caliber-body{padding:2px 14px 12px;border-top:1px solid var(--line)}
+  .cal-row{display:grid;grid-template-columns:112px 1fr;gap:10px;padding:9px 0;
+    border-bottom:1px dashed var(--line);align-items:start}
+  .cal-row:last-child{border-bottom:none}
+  .cal-k{font-size:12px;font-weight:650;color:var(--ink-2);line-height:1.5}
+  .cal-v{font-size:12.5px;color:var(--ink-2);line-height:1.65;min-width:0}
+  .cal-v .fml{font-family:var(--mono);font-size:12px;background:var(--panel);
+    border:1px solid var(--line);border-radius:4px;padding:1px 6px;color:var(--ink);
+    display:inline-block;margin:1px 6px 1px 0}
+  /* 相邻两个算式块（评论维度/帖子维度）并排时留出间隔，否则会贴成一串读不清 */
+  .cal-v .fml + .fml{margin-left:0}
+  .cal-v b{color:var(--ink);font-weight:700}
+  .cal-v .warnx{color:var(--warn);font-weight:650}
+  .cal-v .negx{color:var(--neg);font-weight:650}
+  .cal-v .muted{color:var(--ink-3)}
+  .cal-v .note{display:block;margin-top:3px;font-size:11.5px;color:var(--ink-3)}
+  @media (max-width:600px){
+    .cal-row{grid-template-columns:1fr;gap:3px}
+    .cal-k{font-size:11.5px}
+  }
+  @media print{
+    /* 打印时展开：纸面上没法点开折叠块，口径必须留在纸上 */
+    .caliber>summary::before{display:none}
+    .caliber-body{display:block !important}
+  }
 
   /* ---------- 评论区情绪（P2-2 抽样）卡已移除（2026-11-16）：评论分析统一走
      事件级聚合（event_comments.py → 事件卡内 wCmBlock），样式见 .ev-body .cm-* ---------- */
@@ -160,7 +215,7 @@
   .badge.hot{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 45%,transparent);background:var(--warn-soft)}
   .badge.src{color:var(--ink-3)}
   /* 词云（2026-10-28）：文档频率口径，字号映射帖数，三档 tab */
-  #wc-wrap{margin-top:20px;padding-top:14px;border-top:1px dashed var(--line)}
+  #wc-wrap{margin-top:6px}
   .wc-tabs{display:flex;align-items:center;gap:8px;margin-bottom:10px}
   .wc-tab{border:1px solid var(--line-strong);background:var(--panel-2);color:var(--ink-2);
     border-radius:999px;padding:2px 12px;font-size:12px;cursor:pointer;font-family:var(--sans)}
@@ -194,9 +249,20 @@
   .geo-row .bar{flex:1;height:8px;border-radius:4px;background:var(--panel-2);overflow:hidden}
   .geo-row .bar i{display:block;height:100%;border-radius:4px;background:var(--neg);opacity:.75}
   .geo-row .v{flex:0 0 7.5em;text-align:right;color:var(--ink-3);font-family:var(--mono);font-size:12px;white-space:nowrap}
-  .geo-detail{margin-top:14px;padding:12px 14px;border:1px solid var(--line);border-radius:var(--radius);
-    background:var(--panel-2);font-size:13px}
-  .geo-detail .d-h{font-weight:600;margin-bottom:6px}
+  .geo-detail{margin-top:14px;padding:12px 14px 12px 16px;border:1px solid var(--line);
+    border-left:3px solid var(--neg);border-radius:var(--radius);
+    background:var(--panel-2);font-size:13px;scroll-margin-top:96px;animation:geoIn .18s ease-out}
+  @keyframes geoIn{from{opacity:0;transform:translateY(-6px)}to{opacity:1;transform:none}}
+  /* 地图上的「已选」浮标（2026-12-14）：明细在下方 700px 处，点完地图原本毫无反馈，
+     用户以为没反应。浮标 + 自动滚动两条一起上。 */
+  .geo-picked{position:absolute;left:10px;top:10px;z-index:4;display:none;
+    background:var(--neg);color:#fff;border-radius:999px;padding:3px 11px;font-size:12px;
+    box-shadow:0 2px 10px rgba(0,0,0,.16)}
+  .geo-picked.on{display:inline-block}
+  .geo-detail .d-h{font-weight:600;margin-bottom:6px;display:flex;align-items:center;gap:6px}
+  .geo-detail .d-x{margin-left:auto;border:1px solid var(--line-strong);background:var(--panel);
+    color:var(--ink-2);border-radius:5px;padding:1px 8px;font-size:12px;cursor:pointer;font-family:inherit}
+  .geo-detail .d-x:hover{border-color:var(--ink);color:var(--ink)}
   .geo-detail .d-ev{padding:4px 0;border-top:1px dashed var(--line)}
   .geo-detail .d-ev:first-of-type{border-top:none}
 
@@ -274,10 +340,20 @@
     background:var(--panel);padding:10px 12px}
   .zero-box summary{cursor:pointer;font-size:13px;color:var(--ink-2)}
   .zero-box summary b{color:var(--ink)}
+  /* 低热度负面事件折叠块（2026-12-18）：内部仍是完整事件卡，首张去掉上边距 */
+  .zero-box.neg-low-box{padding-bottom:12px}
+  .neg-low-body{margin-top:10px}
+  .neg-low-body > .ev:last-child{margin-bottom:0}
   .ev-dup{color:var(--ink-3);border-bottom:1px dashed var(--line-strong);margin-left:3px;font-size:11.5px}
 
   /* ---------- 表格 ---------- */
   .tbl-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:var(--radius);background:var(--panel)}
+  /* 批次简报事件聚合（2026-12-16）：摘要行可点 → 跳到下方「事件 N」详情块 */
+  #b-body table.ev-sum tbody tr{cursor:pointer}
+  #b-body table.ev-sum tbody tr:hover td{background:var(--panel-2)}
+  #b-body p.ev-detail{scroll-margin-top:12px;border-radius:var(--radius)}
+  #b-body p.ev-flash{animation:evflash 1.2s ease-out}
+  @keyframes evflash{0%{background:rgba(214,158,46,.30)}100%{background:transparent}}
   table{width:100%;border-collapse:collapse;font-size:13px}
   thead th{
     text-align:left;font-weight:600;font-size:11px;letter-spacing:.6px;color:var(--ink-3);
@@ -306,6 +382,10 @@
   .lg-st.on{color:var(--neg);font-weight:600}
   .lg-st.cool{color:var(--ink-3)}
   .lg-hm{color:var(--ink-3);font-size:11px;font-family:var(--mono)}
+  /* 地点列（2026-12-11）：解决「太原柳巷火灾」到底是柳巷街道还是柳巷商圈的歧义 */
+  .lg-place{color:var(--ink-2);font-size:12px;max-width:150px;line-height:1.4}
+  /* 事发列（2026-12-11）：与首现分列，未知写「未标注」，避免把采集日当事发日 */
+  .lg-occ{font-family:var(--mono);font-size:12px;color:var(--ink-2);white-space:nowrap}
   .lg-rec{font-family:var(--mono);font-size:11.5px;color:var(--ink-3);white-space:nowrap}
   /* 台账行下钻：点开看这个事件每天的关键节点（2026-12-04） */
   tr.lg-row{cursor:pointer}
@@ -710,6 +790,19 @@
   .w-scroll:hover .w-inner{animation-play-state:paused}
   @keyframes wup{from{transform:translateY(0)}to{transform:translateY(-50%)}}
   .w-empty{padding:26px;text-align:center;color:#5C6B6E;font-size:14px}
+  /* 大屏低热度不良事件折叠（2026-12-18）：综合热度 < 100 的事件不进滚动区，
+     收进面板底部 details（默认收起）。滚动区只放主榜卡片，避免低热事件占版面。 */
+  .w-neg-low{flex:none;border-top:1px dashed #1E3236;margin:0}
+  .w-neg-low > summary{cursor:pointer;list-style:none;padding:7px 14px;font-size:12px;
+    color:#7C8C8F;letter-spacing:.5px;user-select:none}
+  .w-neg-low > summary::-webkit-details-marker{display:none}
+  .w-neg-low > summary::before{content:"▸ ";color:#34D399;font-size:11px}
+  .w-neg-low[open] > summary::before{content:"▾ "}
+  .w-neg-low > summary b{color:#E8F0EF;font-family:var(--mono);font-weight:700}
+  .w-neg-low > summary:hover{color:#B9C6C8}
+  .w-neg-low-body{max-height:150px;overflow-y:auto;padding-bottom:4px}
+  .w-neg-low-body::-webkit-scrollbar{width:5px}
+  .w-neg-low-body::-webkit-scrollbar-thumb{background:#22363B;border-radius:3px}
 
   /* 负面事件：时间线卡片，左侧色条按风险分级 */
   .w-ev{margin:8px 10px;padding:10px 14px 10px 14px;border-radius:4px;position:relative;
@@ -853,6 +946,27 @@
     color:var(--neg);align-items:flex-start;line-height:1.7;
   }
   .empty.gate b{font-weight:700}
+  /* 热度快速上升（2026-12-14）：条目做成可点的行，右侧标注「骤起/升温 ×N」 */
+  .hr-row{
+    display:flex;gap:10px;align-items:center;padding:9px 12px;margin-bottom:6px;
+    background:var(--warn-soft);border:1px solid color-mix(in srgb,var(--warn) 28%,transparent);
+    border-radius:var(--radius);font-size:13px;cursor:pointer;
+  }
+  .hr-row:hover{border-color:var(--warn);background:color-mix(in srgb,var(--warn) 12%,transparent)}
+  .hr-row .hr-nm{font-weight:600;color:var(--ink);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .hr-row .hr-tag{color:var(--warn);font-weight:700;font-family:var(--mono);font-size:12px;flex:none}
+  .hr-row .hr-meta{color:var(--ink-3);font-size:11.5px;flex:none}
+  /* 事件卡里的专项报告入口（2026-12-14） */
+  .prof-entry{
+    display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:7px 10px;margin:8px 0;
+    background:var(--accent-soft,var(--panel-2));border:1px solid color-mix(in srgb,var(--accent) 30%,var(--line));
+    border-radius:var(--radius);font-size:12.5px;
+  }
+  .prof-entry a{color:var(--accent);font-weight:650;text-decoration:none}
+  .prof-entry a:hover{text-decoration:underline}
+  .prof-entry .prof-ic{font-size:13px}
+  .prof-entry .prof-v{color:var(--ink-3);border:1px solid var(--line);border-radius:9px;padding:0 7px;font-size:11px}
+  .prof-entry .prof-f{color:var(--ink-3);font-size:10.5px;font-family:var(--mono);opacity:.75;width:100%}
   .kpi.is-na .v{color:var(--ink-3)}
   .kpi.is-na .n{color:var(--neg);font-weight:600}
   .foot-note{font-size:12px;color:var(--ink-3);margin-top:10px;line-height:1.75}
@@ -943,7 +1057,7 @@
 
 <header class="top">
   <div class="top-in">
-    <div class="brand"><b>太原舆情 · 日报</b><span>AI-SENTIMENT DAILY</span></div>
+    <div class="brand"><b>AI全网太原舆情监测感知系统</b><span>AI-SENTIMENT DAILY</span></div>
     <div class="tabs">
       <button data-view="report" class="on">日报</button>
       <button data-view="briefs">批次简报</button>
@@ -956,15 +1070,30 @@
       <span class="stamp" id="stamp"></span>
     </div>
   </div>
+  <nav class="xnav" aria-label="系统导航">
+    <div class="xnav-in">
+      <a href="/gov.html" title="事件台账、合并、别名、复核">事件治理</a>
+      <a href="/crawl.html" title="采集批次与平台状态">采集运行</a>
+      <a href="/traffic.html" title="出口 IP 与分流">流量与出口</a>
+      <a href="/words.html" title="关键词/主题词表">词表看板</a>
+      <a href="/bulletin.html" title="对外公告与处置">公告台账</a>
+      <a href="/event-profile/event-explorer.html" title="单事件深度画像（四轨/生命周期）">专项画像</a>
+      <a href="/event-profile/event-lifecycle.html" title="按事件铺开时间轴：苗头到冷却，每点可回原文">事件生命周期</a>
+    </div>
+  </nav>
 </header>
 
 <div class="wrap">
   <nav class="side">
     <h6>本期目录</h6>
     <a href="#trend">近期趋势</a>
+    <a href="#hot-rise" id="side-hr" hidden>热度快速上升 <em id="c-hr">0</em></a>
     <a href="#neg">负面舆情事件 <em id="c-neg">0</em></a>
     <a href="#hot">热点事件 <em id="c-hot">0</em></a>
-    <a href="#ledger">事件台账 <em id="c-ledger">0</em></a>
+    <a href="#words" id="side-wc" hidden>热词云图 <em id="c-wc-n">0</em></a>
+    <a href="#ledger" id="side-lg">事件台账 <em id="c-ledger">0</em></a>
+    <a href="#central" id="side-ct" hidden>央媒看太原 <em id="c-ct">0</em></a>
+    <a href="#geo" id="side-geo" hidden>区域热力 <em id="c-geo2">0</em></a>
     <a href="#insight">风险研判</a>
     <div class="meta" id="side-meta"></div>
   </nav>
@@ -972,14 +1101,29 @@
   <main id="main">
     <div id="view-report">
     <div class="doc-head">
-      <h1 id="doc-title">太原舆情日报</h1>
+      <h1 id="doc-title">AI全网太原舆情监测感知系统 · 日报</h1>
       <div class="sub" id="doc-sub"></div>
     </div>
 
     <div class="empty warn" id="no-data" hidden style="margin-bottom:18px"></div>
     <div class="empty gate" id="ana-gate" hidden style="margin-bottom:18px"></div>
 
+    <!-- 热度快速上升（2026-12-14）：规则识别的当日骤起/升温事件，与「二次发酵」互补 -->
+    <section id="hot-rise" hidden style="margin-bottom:18px">
+      <div class="sec-h"><span class="num">▲</span><h2>热度快速上升</h2>
+        <span class="cnt" id="hr-cnt"></span></div>
+      <div class="sec-note">判据（规则识别，不用模型）：<b>升温</b> = 近 7 天有 ≥3 天有帖形成中位数基线，当日新帖 ≥ max(5 帖, 基线 × 2)；<b>骤起</b> = 事件首日就是当日且 ≥10 帖。只报负面/高风险事件（正面高热不报），综述类不报，且当日必须有采集。点条目跳到下方事件详情。</div>
+      <div id="hr-body"></div>
+    </section>
+
     <div class="kpis" id="kpis"></div>
+
+    <!-- 口径速查（2026-12-16）：KPI 五个数分母各不相同，这里逐条给算式。
+         内容由 renderCaliber() 按当期真实数字生成，不是写死的文案。 -->
+    <details class="caliber" id="caliber">
+      <summary>这几个数怎么算的<span class="cbt">分子 / 分母 / 口径 · 点击展开</span></summary>
+      <div class="caliber-body" id="caliber-body"></div>
+    </details>
 
     <section id="trend">
       <div class="sec-h"><span class="num">01</span><h2>近期趋势</h2>
@@ -1003,7 +1147,7 @@
     <section id="neg">
       <div class="sec-h"><span class="num">02</span><h2>负面舆情事件</h2>
         <span class="cnt" id="neg-cnt"></span></div>
-      <div class="sec-note">按「太原属地 ∧ 情感负面/争议」筛选，综合热度 = 互动 + 报道加权 + 热榜加权。</div>
+      <div class="sec-note" id="neg-note">按「太原属地 ∧ 情感负面/争议」筛选，综合热度 = 互动 + 报道加权 + 热榜加权。</div>
       <div id="neg-list"></div>
     </section>
 
@@ -1012,7 +1156,15 @@
         <span class="cnt" id="hot-cnt"></span></div>
       <div class="sec-note">事件来源三类：多帖归组（模型把多篇稿件合成一个事件）· 热搜话题 · 单帖。同一帖只归属一条事件。</div>
       <div id="hot-body"></div>
-      <div id="wc-wrap" hidden>
+    </section>
+
+    <!-- 热词云图（2026-12-14）：原先挂在「热点事件」里当附属块，既没有自己的标题，
+         也不在本期目录里，等于半个隐形板块。独立成节 + 进目录。 -->
+    <section id="words" hidden>
+      <div class="sec-h"><span class="num">04</span><h2>热词云图</h2>
+        <span class="cnt" id="wc-cnt"></span></div>
+      <div class="sec-note">取当日属地帖正文分词后的文档频率（多少条帖提到该词），已剔除属地背景词、平台交互噪声、公文套话与泛义虚词。点词看提到它的原帖。</div>
+      <div id="wc-wrap">
         <div class="wc-tabs">
           <button class="wc-tab on" data-k="all" type="button">全部</button>
           <button class="wc-tab" data-k="neg" type="button">负面</button>
@@ -1024,23 +1176,24 @@
     </section>
 
     <section id="ledger">
-      <div class="sec-h"><span class="num">04</span><h2>事件台账</h2>
+      <div class="sec-h"><span class="num">05</span><h2>事件台账</h2>
         <span class="cnt" id="ledger-cnt"></span></div>
-      <div class="sec-note">近 7 天出现过、尚未平息的事件：从第一天出现在采集里开始算，「已持续」按自然日计。
-        状态口径 —— 🔥 发酵中＝当日仍有新帖；🌡 降温中＝当日无新帖但 3 天内有。降温不等于了结。
-        「累计帖」= 归入该事件的多帖聚合量，不是全网讨论量，单条散帖不成事件。</div>
+      <div class="sec-note">近 7 天有帖、尚未平息的事件：「已持续」按采集自然日计；高风险事件观察期 14 天，不会 3 天无帖就退出本表。
+        状态口径 —— 🔥 发酵中＝当日仍有新帖；🌡 降温中＝当日无新帖但观察期内。降温不等于了结。
+        「累计帖」= 归入该事件的多帖聚合量，不是全网讨论量，单条散帖不成事件。
+        ⚠️「事发」与「首现」是两回事：事发＝事件真实发生时间（未知则显示「未标注」，不用首现顶替），首现＝本系统第一次采到的日子。旧案被重提时两者可差数月（如金屋大厦 3 月起火、11 月才因批捕进入舆情），此时「已持续」只反映我们跟了多久。</div>
       <div id="ledger-body"></div>
     </section>
 
     <section id="central">
-      <div class="sec-h"><span class="num">05</span><h2>央媒看太原</h2>
+      <div class="sec-h"><span class="num">06</span><h2>央媒看太原</h2>
         <span class="cnt" id="central-cnt"></span></div>
       <div class="sec-note">口径：央媒驻晋机构（央广网·山西 / 新华网·山西 / 人民网·山西 / 中新网·山西）稿件中，标题或正文命中太原属地词的部分；仅发稿地电头（「新华网太原X月X日电」）不计。与社媒帖综合计入上方事件，本节只做央媒单口径陈列。</div>
       <div id="central-body"></div>
     </section>
 
     <section id="geo">
-      <div class="sec-h"><span class="num">06</span><h2>区域热力</h2>
+      <div class="sec-h"><span class="num">07</span><h2>区域热力</h2>
         <span class="cnt" id="geo-cnt"></span>
         <span class="geo-mode" id="geo-mode" title="切换统计口径"></span></div>
       <div class="sec-note" id="geo-note">滚动 7 天窗口（与顶部 KPI 的当日口径不同）· 区县词直接命中 &gt; 地标折算；未定位帖不硬归，比例见脚注。颜色越深 = 负面帖越多，点击区县看事件与相关帖。</div>
@@ -1055,7 +1208,7 @@
     </section>
 
     <section id="insight">
-      <div class="sec-h"><span class="num">07</span><h2>网友观点与风险研判</h2></div>
+      <div class="sec-h"><span class="num">08</span><h2>网友观点与风险研判</h2></div>
       <div class="md" id="insight-body"></div>
     </section>
 
@@ -1081,7 +1234,7 @@
     <div id="view-wall" hidden>
       <div class="w-stage" id="w-stage">
         <header class="w-top">
-          <div class="w-brand"><b>太原舆情 · 态势大屏</b><span>TAIYUAN SENTIMENT RADAR</span></div>
+          <div class="w-brand"><b>AI全网太原舆情监测感知系统</b><span>TAIYUAN SENTIMENT RADAR</span></div>
           <div class="w-title"><i></i><b>属地舆情 · 实时态势</b><i></i></div>
           <div class="w-topright">
             <div class="w-range" id="w-range" title="统计窗口：热力图/情感结构为单期口径，其余随筛选聚合"></div>
@@ -1102,6 +1255,10 @@
               <button class="wp-btn" id="w-exp" type="button" title="把本期负面事件导出为 markdown">导出简报</button>
             </div>
             <div class="w-scroll" id="w-neg-scroll"><div class="w-inner" id="w-neg-list"></div></div>
+            <details class="w-neg-low" id="w-neg-low" hidden>
+              <summary></summary>
+              <div class="w-neg-low-body" id="w-neg-low-body"></div>
+            </details>
           </section>
           <div class="w-mid">
             <section class="wp">
@@ -1224,7 +1381,11 @@
       cmsHtml = '<div class="lbl">热门评论（' + cms.length + "）</div>" +
         '<div class="cms">' + head + "</div>" + more;
     }
-    return '<article class="ev' + srcClass(e.source) + '" data-i="' + i + '">' +
+    // data-eid（2026-12-16）：「热度快速上升」条目按下钻时用 eid 精确锚定。
+    // 原先只按事件名前 12 字匹配，而 hot_rise 用的是 name_latest（吕梁服刑人员**狱内**身亡），
+    // 事件卡用的是 name（吕梁服刑人员身亡），两边不同名 → 点击完全无反应。
+    return '<article class="ev' + srcClass(e.source) + '" data-i="' + i +
+      '" data-eid="' + (e.eid == null ? "" : e.eid) + '">' +
       '<div class="ev-h">' +
         '<span class="ev-i">' + String(i).padStart(2,"0") + "</span>" +
         '<div class="ev-main">' +
@@ -1267,6 +1428,16 @@
         (e.tl && e.tl.nodes && e.tl.nodes.length
           ? '<div class="lbl">关键节点（本系统采集时间）</div>' + tlHtml(e.tl)
           : "") +
+        // 专项报告（2026-12-14）：生命周期事件达「重大」门槛后由 event_bridge.py 自动出四轨专报，
+        // payload 的 e.profile 带 tag/md/verdicts；链接直达四轨页对应 case，无专报则不出现。
+        (e.profile && e.profile.tag
+          ? '<div class="prof-entry"><span class="prof-ic">📑</span>' +
+            '<a href="/event-profile/event-tracks.html#case=' + encodeURIComponent(e.profile.tag) +
+            '" target="_blank" rel="noopener">专项报告 · ' + esc(e.profile.tag) + "</a>" +
+            (e.profile.verdicts && e.profile.verdicts.length
+              ? '<span class="prof-v">' + e.profile.verdicts.length + " 条判定</span>" : "") +
+            '<span class="prof-f">' + esc(e.profile.md || "") + "</span></div>"
+          : "") +
         wTopicBlock(e.topic) +
         // 事件级评论聚合分析（2026-11-16）：event_comments.py 产出，复用大屏弹层的
         // wCmBlock（同 script 块函数声明提升可达）；浅色覆写见 .ev-body .cm-* 样式
@@ -1305,7 +1476,11 @@
     var inline = function(t){
       return esc(t)
         .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-        .replace(/`([^`]+)`/g, '<code style="font-family:var(--mono);font-size:12.5px">$1</code>');
+        .replace(/`([^`]+)`/g, '<code style="font-family:var(--mono);font-size:12.5px">$1</code>')
+        // 批次简报事件明细表的「链接」列是 [打开](https://...) —— 渲染成可点开的原帖链接
+        // (2026-12-16)；限定 https?:// 头，避免把别的方括号文本误当链接。
+        .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g,
+          '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
     };
     var closeUl = function(){ if(inUl){ out.push("</ul>"); inUl = false; } };
     var isRow = function(l){ return /^\s*\|/.test(l); };
@@ -1424,6 +1599,16 @@
       "所以不计入上面的负面事件。<b>互动为 0 不代表事情不严重</b>，举报投诉类内容往往在扩散前就是这个状态。</div>" +
       '<div class="tbl-wrap"><table><thead><tr><th>时间</th><th>平台</th><th>线索</th>' +
       "<th>风险</th><th>源帖</th></tr></thead><tbody>" + rows + "</tbody></table></div></details>";
+  }
+
+  /* 低热度负面事件折叠（2026-12-18）：综合热度 < 100 的事件不再占主榜版面，
+     收进 details 折叠块（仍用 evCard，能逐条展开看详情）。
+     只按综合热度一刀切：12-17 三张卡（88/58/32）里 58 那条是风险=高的多帖事件，
+     若为它开例外，主榜会出现「58 在上、88 被折」的反序，读者只会觉得排序坏了。 */
+  var NEG_FOLD_HEAT = 100;
+  function isLowHeatEvent(e){
+    var sc = Number(e && e.score);
+    return sc >= 0 && sc < NEG_FOLD_HEAT;
   }
 
   /* 低热度未进主榜的负面单帖（2026-12-08）：和 0 互动一样折叠，避免文案说「18 条
@@ -1874,7 +2059,7 @@
   function wcDrillModal(word, n){
     var title = '<div class="d-h"><b>「' + esc(word) + "」</b>" +
       '<span class="mute" style="font-weight:400;font-size:13px">' + (n || "?") +
-      ' 条属地帖提到</span><button class="d-x" type="button">✕ 关闭</button></div>';
+      ' 篇属地帖提到（同稿转发已合并）</span><button class="d-x" type="button">✕ 关闭</button></div>';
     dModalOpen(title + '<div class="pr-empty">明细加载中…</div>');
     drillEnsure(cur, function(drill){
       var panel = $("#d-modal .d-panel");
@@ -1894,14 +2079,22 @@
   }
 
   function renderWordcloud(wc){
-    var wrap = $("#wc-wrap");
-    if(!wc || !wc.words || !(wc.words.all || []).length){ wrap.hidden = true; return; }
-    wrap.hidden = false;
+    var sec = $("#words");
+    var nav = document.querySelector('nav.side a[href="#words"]');
+    var has = !!(wc && wc.words && (wc.words.all || []).length);
+    sec.hidden = !has;
+    if(nav) nav.hidden = !has;
+    if(!has){ return; }
     _wc = wc; _wcKey = "all";
     Array.prototype.forEach.call(document.querySelectorAll(".wc-tab"), function(b){
       b.classList.toggle("on", b.dataset.k === "all");
     });
-    $("#wc-note").textContent = "属地帖 " + wc.posts + " 条 · 文档频率（提到该词的帖数）· 字号越大提及越多";
+    var tot = (wc.words.all || []).length;
+    $("#wc-cnt").textContent = "词目 " + tot + " · 计词 " + wc.posts + " 篇" +
+      ((wc.posts_dupe || 0) ? "（已折叠 " + wc.posts_dupe + " 条转发）" : "");
+    var navc = $("#c-wc-n");
+    if(navc) navc.textContent = tot;
+    $("#wc-note").textContent = "文档频率口径（多少篇帖提到该词）· 同一篇稿的多号转发合并计 1 篇 · 字号越大提及越多";
     paintWordcloud();
   }
   function paintWordcloud(){
@@ -2045,8 +2238,10 @@
   function renderGeoMode(){
     var geo = _geoData[_geoMode] || _geoData.w7;
     var sec = $("#geo");
-    if(!geo || !geo.districts){ sec.hidden = true; return; }
+    var nav = document.querySelector('nav.side a[href="#geo"]');
+    if(!geo || !geo.districts){ sec.hidden = true; if(nav) nav.hidden = true; return; }
     sec.hidden = false;
+    if(nav) nav.hidden = false;
     var gm = $("#geo-mode");
     if(gm){
       gm.innerHTML = '<button data-m="w7" type="button" class="' + (_geoMode === "w7" ? "on" : "") +
@@ -2060,6 +2255,8 @@
     var pct = Math.round(100 * geo.attributed / Math.max(geo.total_local, 1));
     $("#geo-cnt").textContent = (_geoMode === "d1" ? "当日" : "近 " + geo.window.days + " 天") +
       " · 归因 " + pct + "% · 负面 " + totNeg;
+    var geoNavCnt = $("#c-geo2");
+    if(geoNavCnt) geoNavCnt.textContent = dlist.length;
     $("#geo-note").textContent = "统计窗口 " + geo.window.start + " ~ " + geo.window.end +
       " · 属地帖 " + geo.total_local + " 条，区县词直接命中 + 地标折算归因 " + geo.attributed +
       " 条（" + pct + "%），其余未定位（发帖人未提地名，不硬归）。颜色越深 = 负面帖越多。" +
@@ -2072,10 +2269,24 @@
         '<span class="v">帖' + x.posts + " · 负" + x.neg + "</span></div>";
     }).join("");
     var picked = null;
+    // 「已选」浮标：必须挂在 drawGeoMap 之后——它会重写 #geo-map 的 innerHTML
+    function pickChip(txt){
+      var box = $("#geo-map");
+      var c = box.querySelector(".geo-picked");
+      if(!c){
+        c = document.createElement("div");
+        c.className = "geo-picked";
+        box.appendChild(c);
+      }
+      if(txt === null){ c.classList.remove("on"); return; }
+      c.textContent = txt;
+      c.classList.add("on");
+    }
     var m = drawGeoMap($("#geo-map"), geo, false, function(name, c){
       if(picked) picked.classList.remove("on");
       picked = document.querySelector('.geo-row[data-d="' + name + '"]');
       if(picked) picked.classList.add("on");
+      pickChip("已选 " + name + " · 明细在下方 ↓");
       var det = $("#geo-detail");
       det.hidden = false;
       det.innerHTML = '<div class="d-h">' + esc(name) + " · 近 " + geo.window.days +
@@ -2092,8 +2303,17 @@
       var gx = det.querySelector(".geo-x");
       if(gx) gx.addEventListener("click", function(){
         det.hidden = true; det.innerHTML = "";
+        pickChip(null);
         if(picked){ picked.classList.remove("on"); picked = null; }
       });
+      // 明细在地图下方约 700px，点完不滚过去就等于「没反应」（2026-12-14 用户反馈）。
+      // 判据：面板顶部落在视口下半区就滚（它高 900+px，光露出 100px 也没用）；
+      // 已经在上半区说明用户自己滚到了，不打扰。
+      var dr = det.getBoundingClientRect();
+      if(dr.top > window.innerHeight * 0.45){
+        try{ det.scrollIntoView({ behavior: "smooth", block: "start" }); }
+        catch(e){ det.scrollIntoView(); }
+      }
       // 帖级下钻（2026-11-13 全量化）：区县 → 全部归因帖，分页/检索；当日口径只看当天。
       // gname 守卫：快速连点两个区县时，晚到的旧回调不得覆盖新选择
       det.dataset.gname = name;
@@ -2153,7 +2373,7 @@
     $c.textContent = (act ? "发酵中 " + act : "") +
       (act && cool ? " · " : "") + (cool ? "降温中 " + cool : "");
     $b.innerHTML = '<div class="tbl-wrap"><table><thead><tr>' +
-      "<th>事件</th><th>情感</th><th>风险</th><th>状态</th><th>首现</th><th>已持续</th><th>累计帖</th>" +
+      "<th>事件</th><th>地点</th><th>情感</th><th>风险</th><th>状态</th><th>事发</th><th>首现</th><th>已持续</th><th>累计帖</th>" +
       "<th>累计热度</th><th>峰值日</th><th>近 5 日新帖</th><th>代表帖</th>" +
       "</tr></thead><tbody>" +
       items.map(function(v, i){
@@ -2163,6 +2383,16 @@
         var fs = (v.first_seen || "").slice(11, 16);
         var first = esc(v.first_day || "") +
           (fs ? ' <span class="lg-hm">' + esc(fs) + "</span>" : "");
+        // 事发（2026-12-11）：未知就写「未标注」，绝不回落成首现日
+        var occ = "-";
+        if (v.occurred_at) {
+          occ = esc(v.occurred_precision === "minute" ? v.occurred_at.slice(0, 16) : v.occurred_at.slice(0, 10));
+          if (v.elapsed_days && v.elapsed_days > (v.day_index || 1) + 3) {
+            occ += '<span class="lg-hm"> 第' + v.elapsed_days + "天</span>";
+          }
+        } else {
+          occ = '<span class="lg-hm">未标注</span>';
+        }
         var recent = (v.recent || []).slice().reverse().map(function(r){
           return esc(String(r.day || "").slice(5)) + ":" + r.n;
         }).join(" · ") || "-";
@@ -2176,10 +2406,10 @@
         var hasTl = !!(v.tl && v.tl.nodes && v.tl.nodes.length);
         return "<tr class='lg-row" + (hasTl ? "" : " notl") + "' data-i='" + i + "'>" +
           "<td class='name'>" + (hasTl ? '<span class="lg-chev">▶</span> ' : "") +
-          esc(v.name || "") + "</td><td>" +
+          esc(v.name || "") + "</td><td class='lg-place'>" + esc(v.place || "-") + "</td><td>" +
           (v.sentiment ? sentBadge(v.sentiment) : "-") + "</td><td>" +
           (v.risk ? riskBadge(v.risk) : "-") + "</td><td>" + st +
-          "</td><td>" + first + "</td><td class='n' title='" +
+          "</td><td class='lg-occ'>" + occ + "</td><td>" + first + "</td><td class='n' title='" +
           ((v.day_index || 1) <= 1 ? "只有首现那一天有帖，未继续发酵" : "从首现到现在跨了 " + (v.day_index || 1) + " 天") +
           "'>" + ((v.day_index || 1) <= 1
             ? "<span class='badge od'>仅 1 天</span>"
@@ -2187,7 +2417,7 @@
           "<td class='n'>" + num(v.cum_posts) + "</td><td class='n'>" + num(v.cum_heat) +
           "</td><td>" + pk + "</td><td class='lg-rec'>" + recent + "</td><td>" + rep + "</td></tr>" +
           (hasTl
-            ? "<tr class='lg-det' id='lgd" + i + "' hidden><td colspan='9'>" + tlHtml(v.tl) + "</td></tr>"
+            ? "<tr class='lg-det' id='lgd" + i + "' hidden><td colspan='13'>" + tlHtml(v.tl) + "</td></tr>"
             : "");
       }).join("") + "</tbody></table></div>" +
       '<div class="sec-note" style="margin-top:8px">点事件名可展开该事件的每日节点：' +
@@ -2238,7 +2468,7 @@
     var sent = ov.sentiment || {};
     var negN = ng.count || 0;
 
-    $("#doc-title").textContent = (d.date || day) + " 太原舆情日报";
+    $("#doc-title").textContent = (d.date || day) + " AI全网太原舆情监测感知系统 · 日报";
     var isBackfill = d.backfilled ||
       ((d.window || {}).end || "").slice(11, 19) === "23:59:59";
     $("#doc-sub").innerHTML = "统计窗口 <b>" + esc((d.window||{}).start || "") + " ~ " +
@@ -2260,32 +2490,160 @@
     // 官媒/自媒体分栏（2026-11-06）：历史日期没有这个字段，整节隐藏而不是显示 0 条。
     var om = d.official_media;
     var hitRate = ov.local_hit_rate;
+    // 定向命中率的分母只有「本地定向词」这一桶（2026-10-27 口径），不等于属地帖总数：
+    // 12-15 是 221/312 = 71%，而四桶合计属地 417（本地定向 221 + 伴随 6 + 通用 190 + 媒体 0）。
+    // 不写清分母，读者会拿 221 去和 417 对，误以为丢了 196 条。
     var hitTxt = (hitRate == null)
       ? "本地定向词无采集"
-      : "定向命中 " + Math.round(100 * hitRate) + "%（属地 " + (chL.local || 0) + "/" + (chL.posts || 0) + "）";
+      : "定向命中 " + Math.round(100 * hitRate) + "%（本地定向词内 " + (chL.local || 0) + "/" +
+        (chL.posts || 0) + "）";
+    // 采集总量副注（2026-12-16 改）：原来只写「伴随 34」，而口径块里同一词写「伴随 6」（属地数），
+    // 两个数同名不同义，用户必然问「到底是 6 还是 34」。现在每个桶都写成「采集N·属地M」，
+    // 一眼能看出 34 是抓了多少、6 是其中几条真属太原。
+    var _bucket = function(c){ return (c.posts||0) + "·属地" + (c.local||0); };
     var funnelTxt = Object.keys(ch).length
-      ? "本地定向 " + ((ch.local||{}).posts||0) + " · 伴随 " + ((ch.paired||{}).posts||0) +
-        " · 通用 " + ((ch.generic||{}).posts||0) + " · 媒体 " + ((ch.media||{}).posts||0)
+      ? "本地定向 " + _bucket(ch.local||{}) + " · 需伴随地标 " + _bucket(ch.paired||{}) +
+        " · 通用主题 " + _bucket(ch.generic||{}) + " · 媒体账号 " + _bucket(ch.media||{})
       : "含非属地 " + num(ov.non_local_posts);
     var cmSample = ov.comment_sample || {};
+    // 两个百分比必须标注分母，否则「负面 33%」和下一张卡的「负面占比 10%」会被读成矛盾：
+    //   33% = 负面评论 441 / 已判评论 1348（评论维度，抽样）
+    //   10% = 负面帖   42 / 已分析属地帖 417（帖子维度，覆盖全量）
     var kpis = [
-      { k: "属地帖", v: num(ov.local_posts), n: hitTxt },
+      { k: "属地帖", v: num(ov.local_posts), n: hitTxt,
+        t: "四桶合计：本地定向 " + ((ch.local||{}).local||0) + " + 伴随 " + ((ch.paired||{}).local||0) +
+           " + 通用 " + ((ch.generic||{}).local||0) + " + 媒体 " + ((ch.media||{}).local||0) +
+           " = " + num(ov.local_posts) + "。定向命中率只算第一桶。" },
       { k: "采集总量", v: num(ov.posts), n: funnelTxt },
       { k: "相关评论", v: num(ov.comments), n: cmJudged
-          ? "已判情感 " + cmJudged + " 条（抽样，覆盖 " + Math.round(100 * (cmSample.cover || 0)) +
+          ? "已判情感 " + cmJudged + " 条（抽样，占已采 " + Math.round(100 * (cmSample.cover || 0)) +
             "%，非全量）· 负面 " + Math.round(100 * (cmSent.neg||0) / Math.max(cmJudged,1)) + "%"
-          : "仅属地帖 · 情感判别积累中" },
+          : "仅属地帖 · 情感判别积累中",
+        t: cmJudged
+          ? "评论维度：负面 " + (cmSent.neg||0) + " / 已判 " + cmJudged + " = " +
+            Math.round(100 * (cmSent.neg||0) / Math.max(cmJudged,1)) +
+            "%。\n覆盖率的两个分母别混：已判/已采 = " + cmJudged + "/" + num(ov.comments) +
+            " = " + Math.round(100 * (cmSample.cover || 0)) + "%（本卡显示的就是这个）；" +
+            "已判/平台标称 = " + cmJudged + "/" + num(ov.platform_comments || 0) +
+            "（平台折叠及未补采部分抓不到，差额不是「无人讨论」）。\n" +
+            "分母是评论数，不是帖子数，与下一张「负面占比」不同口径。"
+          : "" },
       gateBad
         ? { k: "负面事件", v: "—", n: "分析不可用 · 未判", cls: "is-na" }
-        : { k: "负面事件", v: num(negN), n: "多帖 " + (ng.multi||0) + " · 热搜 " + (ng.topic||0) + " · 单帖 " + (ng.single||0), cls: negN ? "is-neg" : "is-ok" },
+        : { k: "负面事件", v: num(negN), n: "多帖 " + (ng.multi||0) + " · 热搜 " + (ng.topic||0) + " · 单帖 " + (ng.single||0), cls: negN ? "is-neg" : "is-ok",
+            t: "事件维度：一个事件可含多条帖。不含折叠的 " + num(ng.hidden_total) + " 条单帖线索（0 互动或热度 <30）。" },
       gateBad
         ? { k: "负面占比", v: "—", n: "仅 " + num(gate.analyzed) + " 条样本，不可外推", cls: "is-na" }
-        : { k: "负面占比", v: negPct + "%", n: (sent.neg||0) + " 负 / " + (sent.neu||0) + " 中 / " + (sent.pos||0) + " 正", cls: negPct >= 20 ? "is-neg" : "" }
+        : { k: "负面占比", v: negPct + "%", n: (sent.neg||0) + " 负 / " + (sent.neu||0) + " 中 / " + (sent.pos||0) + " 正", cls: negPct >= 20 ? "is-neg" : "",
+            t: "帖子维度：负面帖 " + (sent.neg||0) + " / 已分析属地帖 " + num(ov.analyzed) + " = " +
+               negPct + "%。与「相关评论」的负面比例分母不同。" }
     ];
     $("#kpis").innerHTML = kpis.map(function(x){
-      return '<div class="kpi ' + (x.cls||"") + '"><div class="k">' + x.k +
+      return '<div class="kpi ' + (x.cls||"") + '"' + (x.t ? ' title="' + esc(x.t) + '"' : "") +
+        '><div class="k">' + x.k +
         '</div><div class="v">' + x.v + '</div><div class="n">' + esc(x.n) + "</div></div>";
     }).join("");
+
+    /* ---- 口径速查（2026-12-16）：五个 KPI 的分母各不相同，把算式摊在页面上 ----
+       全部按当期真实数字生成。分母为 0 / 分析闸失效时给「不可算」而不是硬凑 0，
+       否则折叠块里会出现 0/0 这种看着像真的假数。 */
+    (function renderCaliber(){
+      var box = $("#caliber-body");
+      if(!box) return;
+      var chAll = ch.local || {}, chP = ch.paired || {},
+          chG = ch.generic || {}, chM = ch.media || {};
+      var platCm = Number(ov.platform_comments || 0);
+      var rows = [];
+
+      rows.push({
+        k: "属地帖 " + num(ov.local_posts),
+        v: "四个采集渠道桶相加，<b>不是</b>网络上的属地帖总量："
+          + '<span class="fml">本地定向 ' + (chAll.local||0) + ' + 需伴随地标 ' + (chP.local||0)
+          + ' + 通用主题 ' + (chG.local||0) + ' + 媒体账号 ' + (chM.local||0) + ' = ' + num(ov.local_posts) + '</span>'
+          + '<span class="note">判定依据是帖文正文是否含太原属地词（is_shudi_text），不看采集关键词。</span>'
+      });
+
+      // 「需伴随地标」单独一行（2026-12-16）：这一桶最容易看错——采集量 34 与属地数 6 常被当成两个数打架。
+      rows.push({
+        k: "需伴随地标 " + (chP.local||0) + " / " + (chP.posts||0),
+        v: '<span class="fml">采集 ' + (chP.posts||0) + ' 帖 → 判属地 ' + (chP.local||0) + ' 帖</span>'
+          + '<span class="note">这一类词<b>只能用地标名去搜</b>（双塔、汾河、滨河东西路、龙城大街、解放路、城中村、太重…），'
+          + '而地标名<b>全国重名</b>，所以判定规则要求同帖再出现一个太原锚点（太原／并州／晋阳…）才算属地。'
+          + (chP.posts
+              ? '本期 ' + (chP.posts||0) + ' 帖里只有 ' + (chP.local||0) + ' 帖带了锚点，'
+                + '其余多是同名的外地或无关内容（如球队「双塔」阵容、银川拜寺口双塔、'
+                + '歌曲《汾河湾》、外地限行提示），抓回来但不算太原。'
+              : "")
+          + '<span class="warnx">所以这一桶的属地率天然极低（历史实测 0%~41%，中位约 11%），'
+          + '它的作用是「用便宜地标词多捞一遍」，不是数据缺失。</span></span>'
+      });
+
+      rows.push({
+        k: "定向命中 " + (hitRate == null ? "—" : Math.round(100*hitRate) + "%"),
+        v: hitRate == null
+          ? "本期没有「本地定向词」采集，比率不可算（不是 0%）。"
+          : '<span class="fml">' + (chAll.local||0) + ' / ' + (chAll.posts||0) + ' = '
+            + Math.round(100*hitRate) + '%</span>'
+            + '<span class="note"><span class="warnx">分母只有第一桶（本地定向词）</span>，'
+            + '所以 <b>≠ ' + (chAll.local||0) + '/' + num(ov.local_posts) + '</b>。'
+            + '四桶性质不同（本地定向词必然含地名；通用主题词按「太原 X」搜也返回全国内容），'
+            + '混算会让这个数随当天跑了哪批词在 6%~76% 之间跳，读不出趋势，'
+            + '所以只报第一桶，其余三桶只列条数。</span>'
+      });
+
+      rows.push({
+        k: "已判情感 " + num(cmJudged) + " 条",
+        v: cmJudged
+          ? '<span class="fml">' + num(cmJudged) + ' / ' + num(ov.comments) + ' = '
+            + Math.round(100 * (cmSample.cover || 0)) + '%（已采范围内）</span>'
+            + (platCm
+                ? '<span class="note"><span class="negx">别把 '
+                  + Math.round(100 * (cmSample.cover || 0)) + '% 当成全网覆盖</span>：'
+                  + '分母是<b>库内实际抓到的 ' + num(ov.comments) + ' 条评论</b>。'
+                  + '平台侧标称共 <b>' + num(platCm) + '</b> 条，'
+                  + num(cmJudged) + '/' + num(platCm) + ' ≈ '
+                  + Math.round(100 * cmJudged / Math.max(platCm,1)) + '%。'
+                  + '差额是平台折叠、需登录、已删除或本轮未补采的部分，'
+                  + '<b>不代表无人讨论</b>。</span>'
+                : "")
+          : "本期评论尚未判情感，覆盖率不可算。"
+      });
+
+      rows.push({
+        k: "负面 " + (cmJudged ? Math.round(100*(cmSent.neg||0)/Math.max(cmJudged,1)) + "%" : "—")
+          + " / 负面占比 " + (gateBad ? "—" : negPct + "%"),
+        v: (cmJudged
+              ? '<span class="fml">评论维度：' + (cmSent.neg||0) + ' / ' + num(cmJudged) + ' = '
+                + Math.round(100*(cmSent.neg||0)/Math.max(cmJudged,1)) + '%</span>'
+              : "")
+            + (gateBad ? "" :
+                '<span class="fml">帖子维度：' + (sent.neg||0) + ' / ' + num(ov.analyzed) + ' = '
+                + negPct + '%</span>')
+            + '<span class="note"><span class="warnx">两个百分比分母不同，不是矛盾</span>：'
+            + '前者算的是<b>评论</b>里有多少条负面（一条负面帖可以带几十条中性评论）；'
+            + '后者算的是<b>帖子</b>里有多少条负面。看情绪用前者，看风险面用后者。</span>'
+      });
+
+      rows.push({
+        k: (gateBad ? "负面事件 —" : "负面事件 " + num(negN)),
+        v: gateBad
+          ? "分析链异常（覆盖不足），事件数<b>未判</b>，显示 0 不代表没有负面。"
+          : '<span class="fml">多帖 ' + (ng.multi||0) + ' + 热搜 ' + (ng.topic||0)
+            + ' + 单帖 ' + (ng.single||0) + ' = ' + num(negN) + ' 个事件</span>'
+            + '<span class="note"><span class="warnx">负面帖 ' + (sent.neg||0)
+            + ' 条 ≠ 负面事件 ' + negN + ' 个</span>，两者不是 1:1：'
+            + '① 一个事件可含多条帖（见各卡「本期 N 帖」）；'
+            + '② 另有 <b>' + num(ng.hidden_total || 0) + '</b> 条负面单帖线索被折叠、不计入事件数'
+            + '（其中 0 互动 ' + num((ng.zero_heat||{}).count) + ' 条、热度低于 30 的 '
+            + num((ng.low_heat||{}).count) + ' 条，见本节底部可展开）；'
+            + '③ 事件主体经研判不在太原的进「关注事件」，也不算本地负面。</span>'
+      });
+
+      box.innerHTML = rows.map(function(r){
+        return '<div class="cal-row"><div class="cal-k">' + r.k + '</div>' +
+          '<div class="cal-v">' + r.v + '</div></div>';
+      }).join("");
+    })();
 
     $("#c-neg").textContent = gateBad ? "未判" : negN;
     var aggHot = (ht.multi || 0) + (ht.topic || 0);
@@ -2326,9 +2684,52 @@
       $gate.innerHTML = "";
     }
 
+    // 热度快速上升（2026-12-14）：payload.hot_rise.items 由 pipeline/hot_rise.py 出报时算好，
+    // 前端只渲染不计算。点条目滚到下方对应事件卡（eid 锚定，名称兜底）。
+    var hr = d.hot_rise || {}, hrItems = hr.items || [];
+    var $hr = $("#hot-rise");
+    $hr.hidden = !hrItems.length;
+    // 换期清掉上一期留下的「未进主榜」提示（挂日提示条不随重渲染消失）
+    var _hrTip = document.getElementById("hr-tip");
+    if(_hrTip) _hrTip.textContent = "";
+    if(hrItems.length){
+      $("#hr-cnt").textContent = hrItems.length + " 个事件";
+      $("#side-hr").hidden = false;
+      $("#c-hr").textContent = hrItems.length;
+      $("#hr-body").innerHTML = hrItems.map(function(x){
+        var mult = (x.kind === "升温" && x.mult)
+          ? "×" + x.mult : "";
+        var tag = (x.kind || "") + (mult ? " " + mult : "");
+        var meta = x.new_posts != null
+          ? ("当日 " + x.new_posts + " 帖" + (x.base_posts != null ? " / 基线 " + x.base_posts : ""))
+          : "";
+        return '<div class="hr-row" data-hr-name="' + esc(x.name || "") +
+          '" data-hr-eid="' + (x.event_id == null ? "" : x.event_id) + '">' +
+          '<span class="hr-nm">' + esc(x.name || "") + "</span>" +
+          '<span class="hr-meta">' + esc(meta) + "</span>" +
+          '<span class="hr-tag">' + esc(tag) + "</span></div>";
+      }).join("");
+    } else {
+      $("#side-hr").hidden = true;
+      $("#hr-body").innerHTML = "";
+    }
+
     var negItems = ng.items || [];
     $("#neg-cnt").textContent = negN ? negN + " 个事件" : "";
     if(gateBad) $("#neg-cnt").textContent = "未判 · 分析覆盖不足";
+    // 负面帖数 ↔ 事件数的换算关系写清楚（2026-12-16）：TOP KPI 的「负面占比 X%」分子是
+    // 负面**帖**（12-15 = 42），本节数是负面**事件**（7），两者不是同一层级，差 6 倍很正常——
+    // 一个事件可含几十条帖，也会有负面帖落不进任何事件（0 互动/低热单独折叠）。
+    var negLowN = negItems.filter(isLowHeatEvent).length;
+    var negNoteEl = $("#neg-note");
+    if(negNoteEl){
+      negNoteEl.innerHTML = "按「太原属地 ∧ 情感负面/争议」筛选，综合热度 = 互动 + 报道加权 + 热榜加权。"
+        + (gateBad || !negN ? "" : "<br><b>口径</b>：本节 " + negN + " 个<b>事件</b>来自当日 "
+          + num(sent.neg) + " 条负面<b>帖</b>——一个事件可含多条帖（见各卡「本期 N 帖」），"
+          + (negLowN ? "其中 " + negLowN + " 个综合热度低于 " + NEG_FOLD_HEAT +
+            " 的已折叠在下方（仍计入事件数）；" : "")
+          + "另有 " + num(ng.hidden_total || 0) + " 条 0 互动/低热负面单帖单列折叠，不计入事件数。");
+    }
     if(!negItems.length){
       $("#neg-list").innerHTML = noData
         ? '<div class="empty mute">该日期库内无采集数据，无法判断是否存在负面事件（不代表为零）。</div>'
@@ -2338,10 +2739,24 @@
               '<b>这不是「无负面」。</b></span></div>'
             : '<div class="empty">✅ 本窗口无太原属地负面事件（情感负面/争议 ∧ 事件主体在本地）。</div>');
     } else {
+      var negMain = [], negFolded = [];
+      negItems.forEach(function(e, i){
+        var card = evCard(e, i + 1);
+        if(isLowHeatEvent(e)) negFolded.push(card); else negMain.push(card);
+      });
       $("#neg-list").innerHTML = (gateBad
           ? '<div class="foot-note" style="color:var(--neg);font-weight:600">' +
             "⚠️ 以下事件取自部分已分析的帖子，覆盖不全，仅供参考，不构成当期结论。</div>" : "") +
-        negItems.map(function(e,i){ return evCard(e, i+1); }).join("") +
+        negMain.join("") +
+        (!negMain.length && negFolded.length
+          ? '<div class="empty mute">本期没有综合热度 ≥ ' + NEG_FOLD_HEAT + ' 的负面事件；' +
+            '热度更低的 ' + negFolded.length + " 个已折叠在下方，可展开逐条看（不等于无负面）。</div>"
+          : "") +
+        (negFolded.length
+          ? '<details class="zero-box neg-low-box"><summary>另有 <b>' + negFolded.length +
+            "</b> 个综合热度低于 " + NEG_FOLD_HEAT + " 的负面事件（展开看明细）</summary>" +
+            '<div class="neg-low-body">' + negFolded.join("") + "</div></details>"
+          : "") +
         (function(){
           var ht2 = ng.hidden_total;
           var zc = (ng.zero_heat && ng.zero_heat.count) || 0;
@@ -2371,6 +2786,8 @@
 
     // 央媒看太原：有 official_media 字段才显示（历史日期无此字段 → 整节隐藏）
     $("#central").hidden = !om;
+    var ctNav = document.querySelector('nav.side a[href="#central"]');
+    if(ctNav) ctNav.hidden = !om;
     if(om){
       // 档位构成（2026-11-06 加省媒后）：央媒/省媒/市媒三段都列出来，
       // 否则「官媒 53 条」看不出里面有多少是省级党报口径。
@@ -2381,6 +2798,8 @@
       $("#central-cnt").textContent = staleTxt + (om.local_posts
         ? "官媒 " + om.local_posts + " 条" + (parts ? "（" + parts + "）" : "") +
           " · 央媒涉太原 " + (om.central || []).length + " 条" : "");
+      var ctCnt = $("#c-ct");
+      if(ctCnt) ctCnt.textContent = (om.central || []).length;
       $("#central-body").innerHTML = centralTable(om);
     }
 
@@ -2413,10 +2832,60 @@
         esc(x.label) + " · " + esc(x.mtime) + "</button>";
     }).join("");
     $("#b-body").innerHTML = mdLite(b.md);
+    bindBriefEventJump();
     $("#b-foot").textContent = "本份生成于 " + b.mtime + " · 完整文件：reports/" + day + "-" + b.label + "-简报.md";
     Array.prototype.forEach.call($("#b-pills").querySelectorAll("button"), function(btn){
       btn.addEventListener("click", function(){ renderBriefs(day, Number(btn.dataset.i)); });
     });
+  }
+
+  // 批次简报「事件聚合」摘要表行 → 跳到下方对应的「事件 N」详情块（2026-12-16）。
+  // 摘要表与详情块同为 events[:10] 且按热度降序，第 i 行 ↔ 第 i 个详情，一一对应。
+  // 详情标题形如 "<p><strong>事件 1 · 名称</strong>（...）"，用 data-ev-i 打标后锚点跳转。
+  function bindBriefEventJump(){
+    var body = $("#b-body"), tables = body.querySelectorAll("table"), sum = null;
+    for(var t=0;t<tables.length;t++){
+      var ths=tables[t].querySelectorAll("thead th"), h="";
+      for(var j=0;j<ths.length;j++) h+=ths[j].textContent;
+      if(h.indexOf("总热度")>=0 && h.indexOf("帖数")>=0){ sum=tables[t]; break; }
+    }
+    if(!sum) return;
+    sum.classList.add("ev-sum");
+    // 存量简报详情块只有 5 个（旧生成器上限），摘要表却可能有 8 行——给个说明，
+    // 免得点第 6~8 行「没反应」被当成又坏了。新批次生成器已是 Top10，详情=摘要。
+    var detCount = 0, allP = body.querySelectorAll("p");
+    for(var q=0;q<allP.length;q++) if(/^\s*事件\s+\d+\s+·/.test(allP[q].textContent||"")) detCount++;
+    var sumCount = sum.querySelectorAll("tbody tr").length;
+    if(sumCount > detCount){
+      var note = document.createElement("div");
+      note.style.cssText = "font-size:11.5px;color:var(--ink-3);margin:6px 0 2px";
+      note.textContent = "说明：本份简报生成时详情仅展开前 " + detCount +
+        " 个事件（新批次已改为按热度展开 Top10），后 " + (sumCount - detCount) +
+        " 个只有摘要、无明细；完整文件见页面底部路径。";
+      sum.parentNode.insertBefore(note, sum.nextSibling);
+    }
+    var rows = sum.querySelectorAll("tbody tr");
+    // 详情标题按出现顺序编号（第一个「事件 1 ·」= 详情 1）
+    var dets = [], ps = body.querySelectorAll("p");
+    for(var k=0;k<ps.length;k++){
+      if(/^\s*事件\s+\d+\s+·/.test(ps[k].textContent||"")) dets.push(ps[k]);
+    }
+    for(var r=0;r<rows.length;r++){
+      (function(row, n){
+        var tgt = dets[n-1];
+        if(!tgt) return;
+        if(!tgt.id) tgt.id = "brief-ev-" + n;
+        tgt.classList.add("ev-detail");
+        row.setAttribute("title", "点击跳转到下方「事件 " + n + "」详情");
+        row.addEventListener("click", function(e){
+          if(e.target && e.target.tagName === "A") return;   // 原帖链接不劫持
+          var el = document.getElementById("brief-ev-" + n);
+          if(!el) return;
+          el.scrollIntoView({behavior:"smooth", block:"center"});
+          el.classList.remove("ev-flash"); void el.offsetWidth; el.classList.add("ev-flash");
+        });
+      })(rows[r], r+1);
+    }
   }
 
   function bindCards(){
@@ -2436,6 +2905,65 @@
     btn.textContent = open
       ? "展开更多评论（" + rest.querySelectorAll(".cm").length + "）"
       : "收起评论";
+  });
+  // 热度快速上升条目 → 展开下方对应事件卡（2026-12-14；2026-12-16 改按 eid 锚定）
+  // 旧实现按「事件名前 12 字」互查，但两处名字来自不同字段：hot_rise 取 events.name_latest
+  // （「吕梁服刑人员狱内身亡」），事件卡取 name（「吕梁服刑人员身亡」）——12-13/14/15 三期
+  // 全部匹配失败，点了没有任何反应。现在优先用 eid（两边同源），名称兜底（单帖事件无 eid）。
+  document.addEventListener("click", function(ev){
+    var row = ev.target.closest ? ev.target.closest(".hr-row") : null;
+    if(!row) return;
+    var eid = row.getAttribute("data-hr-eid") || "";
+    var nm = row.getAttribute("data-hr-name") || "";
+    var cards = document.querySelectorAll("#neg-list .ev, #hot-body .ev");
+    var target = null;
+    if(eid){
+      for(var j=0;j<cards.length;j++){
+        if(cards[j].getAttribute("data-eid") === eid){ target = cards[j]; break; }
+      }
+    }
+    if(!target && nm){
+      // 名称兜底：去掉空白后互为子串即算命中（截断/重述会改尾巴，但主干一致）
+      var bare = nm.replace(/\s+/g, "");
+      for(var i=0;i<cards.length;i++){
+        var t = cards[i].querySelector(".ev-t");
+        var ct = ((t && t.textContent) || "").replace(/\s+/g, "");
+        if(ct && (bare.indexOf(ct) >= 0 || ct.indexOf(bare) >= 0 ||
+                  bare.slice(0, 8) === ct.slice(0, 8))){
+          target = cards[i]; break;
+        }
+      }
+    }
+    if(!target){
+      // 兜底（2026-12-16）：事件可能因「主榜只留前 10 个」没渲染成卡片（或本期不进负面/热点）。
+      // 这种情况下旧代码直接 return，点击毫无反馈，看起来和坏了没区别。
+      // 现在滚到负面章节并挂一条说明，明确告知去哪看，而不是静默失败。
+      var sec = document.getElementById("neg");
+      if(sec) sec.scrollIntoView({behavior:"smooth", block:"start"});
+      var tip = document.getElementById("hr-tip");
+      if(!tip){
+        tip = document.createElement("div");
+        tip.id = "hr-tip";
+        tip.className = "foot-note";
+        tip.style.color = "var(--warn)";
+        var body = document.getElementById("hr-body");
+        if(body) body.parentNode.insertBefore(tip, body.nextSibling);
+      }
+      if(tip){
+        tip.textContent = "「" + nm + "」本期未进入负面主榜（可能被主榜前 10 条截断，"
+          + "或落在下方折叠的低互动/低热线索里），请在本节按事件名查找。";
+      }
+      return;
+    }
+    target.classList.add("open");
+    // 低热度事件收在 details 折叠块里（2026-12-18）：点「热度快速上升」跳转前先把外层展开，
+    // 否则目标卡虽被加 open 但整块仍 hidden，看起来像跳转失效。
+    var _anc = target.parentNode;
+    while(_anc){
+      if(_anc.tagName === "DETAILS") _anc.open = true;
+      _anc = _anc.parentNode;
+    }
+    target.scrollIntoView({behavior:"smooth", block:"center"});
   });
 
   /* ================= 路由 / 导航 ================= */
@@ -2885,7 +3413,7 @@
     if(x) x.addEventListener("click", wModalClose);
   }
   function wWordModal(word, n){
-    var title = '<div class="w-md-h"><b>「' + esc(word) + "」· " + (n || "?") + ' 条属地帖提到</b>' +
+    var title = '<div class="w-md-h"><b>「' + esc(word) + "」· " + (n || "?") + ' 篇属地帖提到</b>' +
       '<button class="w-md-x" id="w-md-x" type="button">✕ 关闭</button></div>';
     wModalRawHTML(title + '<div class="w-empty">明细加载中…</div>');
     drillEnsure(_wallDay || cur, function(drill){
@@ -3012,7 +3540,7 @@
       L.push("");
     });
     L.push("---");
-    L.push("*由太原舆情态势大屏导出 · " + new Date().toLocaleString("zh-CN") + " · 正式版见当日晚报*");
+    L.push("*由AI全网太原舆情监测感知系统态势大屏导出 · " + new Date().toLocaleString("zh-CN") + " · 大屏导出，非正式晚报*");
     return L.join("\n");
   }
   /* 区县筛选（P1 2026-10-28）：点区县 → 左侧负面列表只看该区县事件；再点同区县或点面板头
@@ -3497,7 +4025,9 @@
     }
 
     // 区域热力（图 + 排行）；点击区县 → 联动高亮负面事件卡（热力图是单期口径，不随筛选变）
-    var negItems = ng.items || [];
+    // 注意：这里不能再声明 negItems——上面的 negItems 已是窗口口径（win.events），
+    // 2026-12-18 前误在此处 `var negItems = ng.items || []` 把窗口列表覆盖回当日 3 条，
+    // 导致切近7天时 KPI 显示 29 起、左侧列表却只有 3 张（大屏窗口筛选形同虚设）。
     renderWallGeo(d, negItems);
     renderWallSent(ov, gateBad);
     $("#w-geo-tip").textContent = win
@@ -3520,16 +4050,46 @@
     // 区县筛选（P1）：pairs 保留原始下标，卡片序号不重排、弹层映射不漂移
     var pairs = wallGeoFilterPairs(negItems) ||
       negItems.map(function(e, ix){ return { e: e, ix: ix }; });
+    // 低热度折叠（2026-12-18，与日报同口径 NEG_FOLD_HEAT）：综合热度 < 100 的事件
+    // 不再进自动滚动区（否则大屏两三张低热卡占掉整块版面、滚动还是空转），
+    // 收进面板底部 details，默认收起、点开可看同款卡片（data-ix 保留原始下标）。
+    var wallMain = [], wallLow = [];
+    pairs.forEach(function(o){
+      if(isLowHeatEvent(o.e)) wallLow.push(o); else wallMain.push(o);
+    });
     if(_wallGeoFilter && !gateBad)
-      $("#w-neg-n").textContent = " " + pairs.length + " / " + negItems.length + " 个";
-    var negHtml = pairs.length
-      ? pairs.map(function(o){ return wallEvCard(o.e, o.ix); }).join("")
-      : (gateBad
-          ? '<div class="w-empty" style="color:#FF9AA2">🔴 分析链异常，负面事件<b>未判</b>（不是 0）</div>'
+      $("#w-neg-n").textContent = " " + pairs.length + " / " + negItems.length + " 个" +
+        (wallLow.length ? " · 低热 " + wallLow.length + " 折" : "");
+    var negHtml;
+    if(wallMain.length){
+      negHtml = wallMain.map(function(o){ return wallEvCard(o.e, o.ix); }).join("");
+    } else {
+      negHtml = (gateBad
+        ? '<div class="w-empty" style="color:#FF9AA2">🔴 分析链异常，负面事件<b>未判</b>（不是 0）</div>'
+        : wallLow.length
+          ? '<div class="w-empty">本期无综合热度 ≥ ' + NEG_FOLD_HEAT + ' 的负面事件；' +
+            wallLow.length + " 个低热事件已折叠在下方" +
+            (_wallGeoFilter ? "（" + esc(_wallGeoFilter) + "）" : "") +
+            "，点开可看</div>"
           : '<div class="w-empty">' + (_wallGeoFilter
               ? "「" + esc(_wallGeoFilter) + "」本期无属地负面事件"
               : "本窗口无属地负面事件") + "</div>");
+    }
     $("#w-neg-list").innerHTML = negHtml + negHtml;   // 复制一份配合 translateY(-50%) 无缝循环
+    var $low = $("#w-neg-low"), $lowB = $("#w-neg-low-body");
+    if($low){
+      if(wallLow.length){
+        $low.hidden = false;
+        $low.querySelector("summary").innerHTML =
+          "另有 <b>" + wallLow.length + "</b> 个综合热度低于 " + NEG_FOLD_HEAT +
+          " 的负面事件（展开看明细）";
+        $lowB.innerHTML = wallLow.map(function(o){ return wallEvCard(o.e, o.ix); }).join("");
+      } else {
+        $low.hidden = true; $low.open = false;
+        $low.querySelector("summary").innerHTML = "";
+        $lowB.innerHTML = "";
+      }
+    }
     // 面板头筛选状态（P1）：有筛选才显示「仅看：X ✕」，点它恢复全量
     var $fc = $("#w-flt-clear");
     if($fc){
@@ -3628,6 +4188,14 @@
     var ix = Number(card.getAttribute("data-ix"));   // 原始下标（复制列表 / 区县筛选都不漂移）
     if(!isNaN(ix)) wModalOpen(ix % _wallNeg.length);
   });
+  // 低热度折叠区的卡片同样可点开下钻（data-ix 与主榜同源，取模映射回 _wallNeg）
+  $("#w-neg-low").addEventListener("click", function(ev){
+    if(!wallOn) return;
+    var card = ev.target.closest ? ev.target.closest(".w-ev") : null;
+    if(!card || !_wallNeg.length) return;
+    var ix = Number(card.getAttribute("data-ix"));
+    if(!isNaN(ix)) wModalOpen(ix % _wallNeg.length);
+  });
   // 下钻扩展（2026-11-13）：KPI 卡 / 热点榜 / 词云 / 热搜条（播报条复制两份 → 取模映射）
   $("#w-kpis").addEventListener("click", function(ev){
     if(!wallOn) return;
@@ -3648,6 +4216,8 @@
       _geoMode = b.getAttribute("data-m");
       var det = $("#geo-detail");
       det.hidden = true; det.innerHTML = ""; delete det.dataset.gname;
+      var pc = document.querySelector("#geo-map .geo-picked");
+      if(pc) pc.classList.remove("on");
       renderGeoMode();
     }
   });
@@ -3704,8 +4274,9 @@
     if(ev.key === "ArrowRight") step(-1);
   });
 
-  // 目录高亮
-  var secIds = ["trend","neg","hot","insight"], links = {};
+  // 目录高亮（2026-12-14：补上 words/ledger/central/geo/hot-rise，
+  // 原先只有四节会被点亮，滚到央媒/热力时目录一片死灰）
+  var secIds = ["hot-rise","trend","neg","hot","words","ledger","central","geo","insight"], links = {};
   secIds.forEach(function(id){
     links[id] = document.querySelector('.side a[href="#' + id + '"]');
   });
